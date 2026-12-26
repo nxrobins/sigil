@@ -18,8 +18,11 @@
 //!   - `sigil_inspect_uses(source)`    parsed `use` decls per module (for
 //!     parse-aware verification — used by the bench's stdlib-usage check)
 
+mod model_io;
+
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -183,7 +186,7 @@ fn main() -> Result<()> {
     let compiler_context = CompilerContext::default();
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut out = stdout.lock();
+    let mut workers = None;
     let mut reader = stdin.lock();
 
     loop {
@@ -202,7 +205,7 @@ fn main() -> Result<()> {
                         data: None,
                     },
                 );
-                write_response(&mut out, &err_response)?;
+                write_response(&mut stdout.lock(), &err_response)?;
                 continue;
             }
             Frame::Line(bytes) => bytes,
@@ -218,7 +221,7 @@ fn main() -> Result<()> {
                         data: None,
                     },
                 );
-                write_response(&mut out, &err_response)?;
+                write_response(&mut stdout.lock(), &err_response)?;
                 continue;
             }
         };
@@ -239,7 +242,7 @@ fn main() -> Result<()> {
                         data: None,
                     },
                 );
-                write_response(&mut out, &err_response)?;
+                write_response(&mut stdout.lock(), &err_response)?;
                 continue;
             }
         };
@@ -254,11 +257,31 @@ fn main() -> Result<()> {
             }
         };
 
-        let response = match dispatch(&request, &compiler_context) {
+        // Only the negotiated extension may complete out of order. Keep
+        // all compilation and certificate checks on the compiler thread.
+        let result = match request.method.as_str() {
+            "sigil/enableIO" if workers.is_none() => {
+                model_io::Workers::start(&request.params).map(|pool| {
+                    let result = json!({"version": 1, "slots": pool.slots});
+                    workers = Some(pool);
+                    result
+                })
+            }
+            "sigil/forgeIO" if workers.is_some() => {
+                let pool = workers.as_ref().expect("checked above");
+                match pool.submit(&id, &request.params, &compiler_context) {
+                    Ok(None) => continue,
+                    Ok(Some(text)) => Ok(Value::String(text)),
+                    Err(e) => Err(e),
+                }
+            }
+            _ => dispatch(&request, &compiler_context),
+        };
+        let response = match result {
             Ok(result) => ok_response(id, result),
             Err(err) => error_response(id, err),
         };
-        write_response(&mut out, &response)?;
+        write_response(&mut stdout.lock(), &response)?;
     }
 
     Ok(())
@@ -636,6 +659,32 @@ fn require_solver_verified_from_env() -> bool {
 }
 
 fn tool_sigil_forge(args: &Value, context: &CompilerContext) -> Result<String, RpcError> {
+    match prepare_forge(args, context, false)? {
+        Prepared::Refused(text) => Ok(text),
+        Prepared::Ready(job) => execute_job(*job),
+    }
+}
+
+enum Prepared {
+    Refused(String),
+    Ready(Box<ForgeJob>),
+}
+
+struct ForgeJob {
+    compile_result: Arc<sigil_compiler::CompileResult>,
+    input: String,
+    fuel: u64,
+    grants: IoGrants,
+    start: Instant,
+    compile_ms: u64,
+}
+
+fn prepare_forge(
+    args: &Value,
+    context: &CompilerContext,
+    concurrent: bool,
+) -> Result<Prepared, RpcError> {
+    let start = Instant::now();
     let args: ForgeArgs = serde_json::from_value(args.clone())
         .map_err(|e| RpcError::invalid_params(format!("sigil_forge args: {e}")))?;
     if args
@@ -646,6 +695,11 @@ fn tool_sigil_forge(args: &Value, context: &CompilerContext) -> Result<String, R
     {
         return Err(RpcError::invalid_params(
             "http_timeout_ms must be 1..=60000",
+        ));
+    }
+    if concurrent && !model_io::eligible(&args) {
+        return Err(RpcError::invalid_params(
+            "expected a bounded HTTP-only ephemeral forge",
         ));
     }
     let bound_context;
@@ -663,18 +717,13 @@ fn tool_sigil_forge(args: &Value, context: &CompilerContext) -> Result<String, R
         None => context,
     };
     let source_name = "<mcp>".to_owned();
-    let start = Instant::now();
 
     // P2: enforce the advertised 64 KB tool-source cap at the MCP entry point.
     // `compile_tool` applies no size limit; the 8 MiB JSON frame cap is a
     // transport bound, NOT the compiler's intended source limit, so the cap has
     // to be wired in explicitly here (S001 on overflow).
     // Compile-time errors short-circuit with a check-shaped envelope.
-    let compile_result = match compile_tool_with_limits_and_context(
-        &args.source,
-        &CompileLimits::default(),
-        context,
-    ) {
+    let compile_result = match model_io::compile(&args.source, context) {
         Ok(result) => result,
         Err(err) => {
             let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -693,7 +742,8 @@ fn tool_sigil_forge(args: &Value, context: &CompilerContext) -> Result<String, R
                         "partial": true,
                     }
                 }
-            }));
+            }))
+            .map(Prepared::Refused);
         }
     };
     let compile_ms = start.elapsed().as_millis() as u64;
@@ -702,8 +752,8 @@ fn tool_sigil_forge(args: &Value, context: &CompilerContext) -> Result<String, R
     // build (the default) skips the Z3 flow-sensitive obligations, so without
     // this gate `sigil_forge` executes tools whose refinement / capability-flow
     // checks never ran (e.g. a `Range { lo, hi } where lo <= hi` violated by
-    // construction). Gate on the freshly-derived `solver_verified` — it comes
-    // from this compile, not a caller-supplied cert, so it cannot be forged —
+    // construction). Gate on the compiler-derived `solver_verified` — it comes
+    // from this process, never a caller-supplied certificate —
     // default-closed, with the same `SIGIL_ALLOW_UNVERIFIED_CERT=1` override the
     // CLI honors.
     if require_solver_verified_from_env() && !compile_result.solver_verified {
@@ -728,7 +778,7 @@ fn tool_sigil_forge(args: &Value, context: &CompilerContext) -> Result<String, R
                     "partial": true,
                 }
             }
-        }));
+        })).map(Prepared::Refused);
     }
 
     // Build I/O grants from the agent-supplied descriptors.
@@ -842,15 +892,29 @@ fn tool_sigil_forge(args: &Value, context: &CompilerContext) -> Result<String, R
                     "partial": true,
                 }
             }
-        }));
+        })).map(Prepared::Refused);
     }
 
-    let envelope = match execute_ephemeral(
-        &compile_result.wasm,
-        args.input.as_bytes(),
-        args.fuel,
-        &grants,
-    ) {
+    Ok(Prepared::Ready(Box::new(ForgeJob {
+        compile_result,
+        input: args.input,
+        fuel: args.fuel,
+        grants,
+        start,
+        compile_ms,
+    })))
+}
+
+fn execute_job(job: ForgeJob) -> Result<String, RpcError> {
+    let ForgeJob {
+        compile_result,
+        input,
+        fuel,
+        grants,
+        start,
+        compile_ms,
+    } = job;
+    let envelope = match execute_ephemeral(&compile_result.wasm, input.as_bytes(), fuel, &grants) {
         Ok(tool_result) => {
             let total_ms = start.elapsed().as_millis() as u64;
             let output_text = std::str::from_utf8(&tool_result.output)
@@ -863,7 +927,7 @@ fn tool_sigil_forge(args: &Value, context: &CompilerContext) -> Result<String, R
                 "data": {
                     "wasm_bytes": compile_result.wasm.len(),
                     "function_count": compile_result.function_count,
-                    "fuel_budget": args.fuel,
+                    "fuel_budget": fuel,
                     "fuel_consumed": tool_result.fuel_consumed,
                     "output_bytes": tool_result.output.len(),
                     "output_text": output_text,

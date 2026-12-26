@@ -375,7 +375,64 @@ enum HttpProgress {
     Done(Result<Vec<u8>, u32>),
 }
 
-/// Issue `http_fetch` and read the response body on a detached worker thread,
+type HttpTask = Box<dyn FnOnce() + Send>;
+
+/// A reusable transport thread for a dedicated, serial execution worker.
+/// Keep the watchdog on the execution thread, even for slow or stalled
+/// peers. A stuck transport cannot trigger creation of extra threads.
+pub struct HttpWorker(std::sync::mpsc::SyncSender<HttpTask>);
+
+thread_local! {
+    static HTTP_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const {std::cell::Cell::new(None)};
+    static HTTP_WORKER: std::cell::OnceCell<HttpWorker> = const {std::cell::OnceCell::new()};
+}
+
+impl HttpWorker {
+    pub fn new() -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<HttpTask>(1);
+        std::thread::Builder::new()
+            .name("sigil-http-io".into())
+            .spawn(move || {
+                while let Ok(work) = rx.recv() {
+                    work();
+                }
+            })?;
+        Ok(Self(tx))
+    }
+
+    /// Opt only the current execution thread into transport reuse.
+    pub fn install(self) {
+        HTTP_WORKER.with(|worker| assert!(worker.set(self).is_ok()));
+    }
+}
+
+/// Cap all HTTP operations on this thread at the same instant, including
+/// time spent in module instantiation or a previous operation. Nesting can
+/// only shorten the deadline. Restore on unwinding as well as normal exit.
+pub fn with_http_deadline<T>(end: std::time::Instant, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::time::Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HTTP_DEADLINE.set(self.0);
+        }
+    }
+    let old = HTTP_DEADLINE.get();
+    let _restore = Restore(old);
+    HTTP_DEADLINE.set(Some(old.map_or(end, |prior| prior.min(end))));
+    run()
+}
+
+fn dispatch_http(work: HttpTask) -> bool {
+    HTTP_WORKER.with(|slot| match slot.get() {
+        Some(worker) => worker.0.try_send(work).is_ok(),
+        None => std::thread::Builder::new()
+            .name("sigil-http-shim".into())
+            .spawn(work)
+            .is_ok(),
+    })
+}
+
+/// Issue `http_fetch` and read the response body on a transport worker,
 /// bounding EACH PHASE (every redirect hop, then the body read) by
 /// `HTTP_WATCHDOG_TIMEOUT` wall-clock via the `HttpProgress` heartbeat, and the
 /// number of windows by the same hop budget `http_fetch` itself enforces. A
@@ -411,6 +468,13 @@ fn http_fetch_body_bounded(
     let deadline = grants
         .http_timeout_ms
         .map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
+    let deadline = match HTTP_DEADLINE.get() {
+        Some(end) => Some(deadline.map_or(end, |limit| limit.min(end))),
+        None => deadline,
+    };
+    if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+        return Err(502);
+    }
     let grants = grants.clone();
     let (tx, rx) = std::sync::mpsc::channel();
 
@@ -423,38 +487,34 @@ fn http_fetch_body_bounded(
     }
 
     let worker_tx = tx.clone();
-    let spawned = std::thread::Builder::new()
-        .name("sigil-http-shim".to_owned())
-        .spawn(move || {
-            // Release the slot when the worker exits, however it exits.
-            struct SlotGuard;
-            impl Drop for SlotGuard {
-                fn drop(&mut self) {
-                    OUTSTANDING_HTTP_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                }
-            }
-            let _slot = SlotGuard;
-            let result = http_fetch(
-                method,
-                url,
-                body.as_deref(),
-                &grants,
-                &headers,
-                &worker_tx,
-                deadline,
-            )
-            .and_then(|response| {
-                // Fresh window for the body read: headers arrived, the
-                // hop's window no longer applies.
-                let _ = worker_tx.send(HttpProgress::Hop);
-                read_http_body(response, deadline)
-            });
-            let _ = worker_tx.send(HttpProgress::Done(result));
+    struct SlotGuard;
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            OUTSTANDING_HTTP_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    // Move the guard with the job. Failed dispatch drops it too.
+    let permit = SlotGuard;
+    let spawned = dispatch_http(Box::new(move || {
+        let _slot = permit;
+        let result = http_fetch(
+            method,
+            url,
+            body.as_deref(),
+            &grants,
+            &headers,
+            &worker_tx,
+            deadline,
+        )
+        .and_then(|response| {
+            // Fresh window for the body read: headers arrived, the
+            // hop's window no longer applies.
+            let _ = worker_tx.send(HttpProgress::Hop);
+            read_http_body(response, deadline)
         });
-    if spawned.is_err() {
-        // Thread exhaustion must degrade to a tool error, not unwind through
-        // the wasmtime host closure and take the host process down.
-        OUTSTANDING_HTTP_WORKERS.fetch_sub(1, Ordering::SeqCst);
+        let _ = worker_tx.send(HttpProgress::Done(result));
+    }));
+    if !spawned {
         return Err(502u32);
     }
     drop(tx);
@@ -1187,18 +1247,19 @@ fn store_data(fuel_budget: u64, grants: &IoGrants, memory_budget: usize) -> Ephe
 /// `Store`/`Instance`/`Linker`, so execution stays fully ephemeral (no state
 /// leaks across calls — only the read-only compiled code is shared).
 ///
-/// Bounded to a SINGLE entry (replaced when the bytes differ) so a long-lived
+/// Bounded to eight small modules (FIFO eviction) so a long-lived
 /// host that runs many distinct tools cannot grow this cache without bound.
 fn engine_and_module(wasm_bytes: &[u8]) -> Result<(Engine, Module), ToolError> {
-    /// The single cached entry: the exact wasm bytes plus the compiled pair.
+    /// Each entry holds the exact wasm bytes and compiled pair.
     type CachedModule = (Vec<u8>, Engine, Module);
-    static CACHE: OnceLock<Mutex<Option<CachedModule>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    static CACHE: OnceLock<Mutex<std::collections::VecDeque<CachedModule>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()));
     let mut slot = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((bytes, engine, module)) = slot.as_ref()
-        && bytes.as_slice() == wasm_bytes
+    if let Some((_, engine, module)) = slot
+        .iter()
+        .find(|(bytes, _, _)| bytes.as_slice() == wasm_bytes)
     {
         return Ok((engine.clone(), module.clone()));
     }
@@ -1232,7 +1293,12 @@ fn engine_and_module(wasm_bytes: &[u8]) -> Result<(Engine, Module), ToolError> {
     let module = Module::from_binary(&engine, &binary).map_err(|e| ToolError::Trapped {
         message: e.to_string(),
     })?;
-    *slot = Some((wasm_bytes.to_vec(), engine.clone(), module.clone()));
+    if wasm_bytes.len() <= 1024 * 1024 {
+        if slot.len() == 8 {
+            slot.pop_front();
+        }
+        slot.push_back((wasm_bytes.to_vec(), engine.clone(), module.clone()));
+    }
     Ok((engine, module))
 }
 
