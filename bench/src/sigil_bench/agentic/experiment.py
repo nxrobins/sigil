@@ -23,6 +23,7 @@ from sigil_bench.tasks import TaskSpec, load_tasks
 
 from . import registry
 from .backends import Backend, ScriptedBackend, close_backend, make_dryrun_turns
+from .ceiling import task_server
 from .loop import CellResult, run_cell
 from .prompt import SYSTEM_PROMPT_TEMPLATE
 
@@ -106,11 +107,16 @@ def run_experiment(cfg: ExperimentConfig, *, log: Callable[[str], None] = print)
         "anthropic_effort": cfg.anthropic_effort if cfg.anthropic_thinking else None,
         "check_capability_use": cfg.check_capability_use,
         "mcp_binary": str(cfg.mcp_binary),
+        # Each cell's server holds the model's forges to its task's declared grants (R825).
+        "grant_policy": "per-task ceiling",
         "env_file_loaded": cfg.env_file_loaded,
         "system_prompt_sha256_16": _prompt_hash(),
     }
     (run_dir / "run_config.json").write_text(json.dumps(run_config, indent=2), encoding="utf-8")
 
+    # The harness's own server: it sends each task's declared grants itself, so it grants
+    # whatever is asked. No model's request reaches it; each cell gets a server of its own,
+    # held to its task's ceiling (`task_server`, below).
     mcp_factory = _make_mcp_factory(cfg.mcp_binary)
 
     # Ground truth is deterministic per task — capture it ONCE here (a single
@@ -146,6 +152,9 @@ def run_experiment(cfg: ExperimentConfig, *, log: Callable[[str], None] = print)
                 )
 
             for task in tasks:
+                cell_server = task_server(
+                    cfg.mcp_binary, task, cfg.repo_root, default_fuel=cfg.fuel
+                )
                 for run_index in range(cfg.runs):
                     cell_no += 1
                     backend = _backend_for_cell(cfg, spec, task, shared_backend)
@@ -156,7 +165,7 @@ def run_experiment(cfg: ExperimentConfig, *, log: Callable[[str], None] = print)
                         provider=spec.provider,
                         backend=backend,
                         task=task,
-                        mcp_factory=mcp_factory,
+                        mcp_factory=cell_server,
                         repo_root=cfg.repo_root,
                         max_check_attempts=cfg.max_check_attempts,
                         max_model_turns=cfg.max_model_turns,

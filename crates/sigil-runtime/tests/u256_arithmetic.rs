@@ -544,3 +544,20 @@ fn hex_max_u256_plus_one_reverts() {
         let one: u256 = 1;\n    let r: u256 = max + one;\n    return 0 - 1;";
     expect_revert_fuel(body, DIV_FUEL);
 }
+
+#[test]
+fn wide_literal_without_a_u256_annotation_computes() {
+    // IR-01 d: the audit's FNV-1a step, whose wide literal types the binding as
+    // u256 without naming the type. `u256.sigil` used to be injected only for a
+    // `u256` type name, so lowering found no `u256_mul` and panicked. The product
+    // 14695981039346656037 * 1099511628211 is exact in u256; its low two limbs,
+    // each taken mod 10^6, read back as computed independently.
+    let code = decode(
+        "    let mut h = 14695981039346656037;\n\
+         \x20   h = h * 1099511628211;\n\
+         \x20   let lo: u64 = u256_limb(h, 0);\n\
+         \x20   let hi: u64 = u256_limb(h, 1);\n\
+         \x20   return 0 - ((lo % 1000000).as_i64() * 1000000 + (hi % 1000000).as_i64());",
+    );
+    assert_eq!(code, 167455729822);
+}

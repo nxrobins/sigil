@@ -1,0 +1,9 @@
+#[ring(outer)] #[trusted] module tool;
+effect NetIO;
+
+extern "C" fn http_post_hdrs(url: i32, n: i32, body: i32, b: i32, fields: i32, h: i32) -> i64 ! { FFI, Unsafe };
+
+pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { NetIO, Alloc, FFI, Unsafe } {
+    let result: i64 @Internal = http_post_hdrs(input_ptr, 22, input_ptr + 22, 2, input_ptr + 24, input_len - 24);
+    return result;
+}

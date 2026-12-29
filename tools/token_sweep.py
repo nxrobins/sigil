@@ -143,7 +143,11 @@ def files_to_sweep(root: Path) -> list[str]:
         rules = load_private_rules(manifest)
 
         def disposition(path: str) -> str | None:
-            return next((d for prefix, d in rules if path.startswith(prefix)), None)
+            for prefix, rule in rules:
+                matches = path == prefix[1:] if prefix.startswith("=") else path.startswith(prefix)
+                if matches:
+                    return rule
+            return None
 
         paths = [p for p in paths if disposition(p) == "KEEP"]
     return paths
@@ -222,6 +226,15 @@ def self_test() -> int:
     with tempfile.TemporaryDirectory() as scratch:
         (Path(scratch) / "one.txt").write_text("nothing\n", encoding="utf-8")
         checks.append(("a near-empty tree refuses instead of passing vacuously", sweep(Path(scratch)) == 2))
+        root = Path(scratch)
+        (root / "export").mkdir()
+        (root / "export/keep-manifest.tsv").write_text(
+            "EXCLUDE\tx/a\tprivate\nKEEP\t=x/a\tnamed input\n", encoding="utf-8"
+        )
+        (root / "x").mkdir()
+        (root / "x/a").touch()
+        (root / "x/a.bak").touch()
+        checks.append(("only the named input is swept", files_to_sweep(root) == ["x/a"]))
     failed = [name for name, ok in checks if not ok]
     for name, ok in checks:
         print(f"  {'ok  ' if ok else 'FAIL'} {name}")

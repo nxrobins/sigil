@@ -156,6 +156,62 @@ fn f(i: i64 @SecretCT) -> i64 @SecretCT ! {} {
     assert_has_code(&err, "T024");
 }
 
+/// CT005 covers a slice BOUND too (round 10, M6 ADDRESS LABEL): `&a[lo..hi]`
+/// puts the element at `lo` at the slice's base, so a `@SecretCT` bound is a
+/// secret-dependent address exactly as `a[lo]` is. Until round 10 the taint
+/// pass had no rule here — an unannotated `let` happened to reject the slice's
+/// own label with T001, and the formal kernel refused the first access through
+/// the slice on its base's label, the selection round 10 withdraws for
+/// aggregate bases — so the bound is checked where it is computed. The slice
+/// is declared `@SecretCT` so no T001 masks the set.
+#[test]
+fn ct005_slice_with_secret_ct_start_rejected() {
+    reject_with_exact_codes(
+        "ct005_slice_start.sigil",
+        r#"#[ring(outer)] module ext;
+fn f(s: i64 @SecretCT, a: [i64; 8] @Public) -> i64 @SecretCT ! {} {
+    let sl: &[i64] @SecretCT = &a[s..];
+    return sl[0];
+}
+"#,
+        &["T024"],
+        "a @SecretCT slice start is a secret-dependent address (CT005)",
+    );
+}
+
+#[test]
+fn ct005_slice_with_secret_ct_end_rejected() {
+    reject_with_exact_codes(
+        "ct005_slice_end.sigil",
+        r#"#[ring(outer)] module ext;
+fn f(s: i64 @SecretCT, a: [i64; 8] @Public) -> i64 @SecretCT ! {} {
+    let sl: &[i64] @SecretCT = &a[0..s];
+    return sl[0];
+}
+"#,
+        &["T024"],
+        "a @SecretCT slice end is a secret-dependent address (CT005)",
+    );
+}
+
+/// The clean twin: public bounds over a public array, beside a `@SecretCT`
+/// value the element is then combined with. The rule keys on the BOUND's
+/// label; the element's use is ordinary CT arithmetic.
+#[test]
+fn ct005_slice_with_public_bounds_accepted() {
+    compile_named_module(
+        "ct005_slice_public.sigil",
+        r#"#[ring(outer)] module ext;
+fn f(s: i64 @SecretCT, a: [i64; 8] @Public) -> i64 @SecretCT ! {} {
+    let sl: &[i64] = &a[2..6];
+    let x: i64 @SecretCT = sl[1] + s;
+    return x;
+}
+"#,
+    )
+    .expect("public slice bounds are a public address; only the bound's label is checked");
+}
+
 // ── CT006 — secret-dependent address ──
 
 #[test]
@@ -567,6 +623,23 @@ fn ct009_short_circuit_with_secret_ct_left_operand_rejected() {
             "a @SecretCT left operand controlled a short-circuit (CT009)",
         );
     }
+}
+
+/// Like `if` (CT001), a @SecretCT left operand is refused before the right operand is analysed, so
+/// the right operand's own diagnostics — here a call checked under a @SecretCT pc, which taints its
+/// @Public argument — are not reported beside T020 (FG-2 review: the operand now runs in the live
+/// environment, which must never hold a @SecretCT pc).
+#[test]
+fn ct009_short_circuit_refuses_before_the_right_operand() {
+    let source = "#[ring(outer)] module ext;\n\
+         fn pub_sink(x: i64 @Public) -> i64 @Public {\n    return x;\n}\n\
+         fn g(c: bool @SecretCT) -> bool @SecretCT ! {} {\n    return c && (pub_sink(1) > 0);\n}\n";
+    reject_with_exact_codes(
+        "ct009_refuse_before_rhs.sigil",
+        source,
+        &["T020"],
+        "a @SecretCT left operand must stop the short-circuit before its right operand (CT009)",
+    );
 }
 
 #[test]

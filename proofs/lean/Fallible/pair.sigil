@@ -1,0 +1,41 @@
+module tool;
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn digit(x: i64) -> Result<i64, i64> {
+    if x < 48 {
+        return Err(1);
+    } else {
+        if x > 57 {
+            return Err(2);
+        } else {
+            return Ok(x - 48);
+        }
+    }
+}
+
+fn pair(a: i64, b: i64) -> Result<i64, i64> {
+    let high = digit(a)?;
+    let low = digit(b)?;
+    return Ok(identity::<i64>(high) * 10 + low);
+}
+
+pub fn tool_main(p: i64, n: i64) -> i64 ! { Alloc } {
+    if n < 2 {
+        return p * 4294967296;
+    } else {
+        let r = pair(load8(p), load8(p + 1));
+        match r {
+            Ok(v) => {
+                let out = alloc(1);
+                store8(out, v);
+                return out * 4294967296 + 1;
+            },
+            Err(e) => {
+                return p * 4294967296;
+            }
+        }
+    }
+}

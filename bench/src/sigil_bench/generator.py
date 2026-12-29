@@ -314,11 +314,24 @@ def _build_user_message(
         lines.append("## Required effects on `tool_main`")
         lines.append(f"`! {{ {', '.join(task.required_effects)} }}`")
     grants = task.required_grants.to_mcp()
+    # A capability grant differs in kind from the I/O grants: the host hands the entry one
+    # capability of each listed TYPE, so the source declares the type and takes it as an entry
+    # parameter after the two inputs (the required signature shows where). The I/O grants (paths,
+    # hosts, keys) are host configuration the source never names.
+    caps = grants.pop("caps", [])
     if grants:
         lines.append("")
         lines.append("## Host-supplied grants (informational — do NOT mention in source)")
         for kind, items in grants.items():
             lines.append(f"- `{kind}`: {items}")
+    if caps:
+        lines.append("")
+        lines.append("## Host-granted capabilities (declare each in source)")
+        for cap in caps:
+            lines.append(
+                f"- `{cap}`: declare `cap type {cap} {{}}` and take it as an entry parameter "
+                "after the two inputs, as the required signature shows"
+            )
 
     if not transcript:
         lines.append("")

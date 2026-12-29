@@ -4,8 +4,11 @@
 //! fixture behaves according to its declared expectation. Three contracts are
 //! supported:
 //!
-//! * `// expect-error: <substring>` — compilation MUST fail; one of the
-//!   diagnostic messages must contain the substring (case-insensitive). Such
+//! * `// expect-error: <needle>[, <needle>...]` — compilation MUST fail, and for
+//!   every comma-separated needle some diagnostic's code or message must
+//!   contain it (case-insensitive); one needle is the original contract, and a
+//!   comma-set lets a header name the exact code set the fixture emits, which
+//!   the gating lane's `solver_off_refinement_contracts.rs` compares exactly. Such
 //!   fixtures must also have a `// MUTATION_SITE` line; after deleting that
 //!   line the program must compile cleanly. The mutation check is what makes
 //!   the corpus test the *attack* rather than incidental properties of the
@@ -69,11 +72,11 @@ struct Fixture {
 
 #[derive(Debug, Clone)]
 enum Expectation {
-    /// Compilation must fail; one diagnostic message contains the substring
+    /// Compilation must fail; every needle matches some diagnostic's code or message
     /// (case-insensitive). Mutation contract: there must be a single line
     /// containing `// MUTATION_SITE`; after deletion the program must
     /// compile cleanly.
-    Error { substring: String },
+    Error { needles: Vec<String> },
     /// Compilation must succeed; the named probe is then run against the AIR.
     Shape { probe: String },
     /// Compilation must succeed. No further assertions.
@@ -120,7 +123,11 @@ fn parse_expectation(source: &str) -> Option<Expectation> {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("// expect-error:") {
             return Some(Expectation::Error {
-                substring: rest.trim().to_string(),
+                needles: rest
+                    .split(',')
+                    .map(|needle| needle.trim().to_string())
+                    .filter(|needle| !needle.is_empty())
+                    .collect(),
             });
         }
         if let Some(rest) = trimmed.strip_prefix("// expect-shape:") {
@@ -140,26 +147,28 @@ fn parse_expectation(source: &str) -> Option<Expectation> {
 
 fn run_fixture(fixture: &Fixture) {
     match &fixture.expectation {
-        Expectation::Error { substring } => {
+        Expectation::Error { needles } => {
             let err = match compile_module(&fixture.source) {
                 Err(e) => e,
                 Ok(_) => panic!(
-                    "fixture `{}` declared `expect-error: {substring}` but compiled cleanly",
+                    "fixture `{}` declared `expect-error: {needles:?}` but compiled cleanly",
                     fixture.name
                 ),
             };
-            let needle = substring.to_lowercase();
-            let matched = err.diagnostics().iter().any(|d| {
-                d.code().to_string().to_lowercase().contains(&needle)
-                    || d.message().to_lowercase().contains(&needle)
-            });
-            assert!(
-                matched,
-                "fixture `{}`: no diagnostic matched `{substring}` in code or message. \
-                 Diagnostics: {:?}",
-                fixture.name,
-                collect_messages(&err)
-            );
+            for needle in needles {
+                let lowered = needle.to_lowercase();
+                let matched = err.diagnostics().iter().any(|d| {
+                    d.code().to_string().to_lowercase().contains(&lowered)
+                        || d.message().to_lowercase().contains(&lowered)
+                });
+                assert!(
+                    matched,
+                    "fixture `{}`: no diagnostic matched `{needle}` in code or message. \
+                     Diagnostics: {:?}",
+                    fixture.name,
+                    collect_messages(&err)
+                );
+            }
 
             // Production budgets must decide every corpus query. A C004 means
             // either the measured budget is no longer sufficient or the query

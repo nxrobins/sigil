@@ -1,0 +1,30 @@
+// A `Result` built with the `Ok(..)` / `Err(..)` shortcut and with `Result::Err(..)`, read by `match`, by `?` and by the stdlib `unwrap_or`: every one tags `Ok` 0 and `Err` 1, the stdlib enum's variant order (LT-01).
+module tool;
+
+fn get(r: Result<i64, i64>) -> i64 {
+    match r {
+        Ok(v) => { return 100 + v; },
+        Err(e) => { return 200 + e; },
+    }
+    return 0;
+}
+
+fn bump(r: Result<i64, i64>) -> Result<i64, i64> {
+    let v: i64 = r?;
+    return Ok(100 + v);
+}
+
+fn pick(flag: bool) -> Result<i64, i64> {
+    if flag {
+        return Ok(3);
+    }
+    return Result::Err(4);
+}
+
+pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {
+    let a: i64 = get(bump(pick(true)));
+    let b: i64 = get(bump(pick(false)));
+    let c: Result<i64, i64> = Err(5);
+    let d: i64 = c.unwrap_or(7);
+    return 0 - (a * 1000000 + b * 1000 + d);
+}

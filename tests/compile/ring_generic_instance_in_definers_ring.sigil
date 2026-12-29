@@ -1,0 +1,15 @@
+// Test: inner module FIRST, then an outer tool calling its OWN generic. The instance is filed into the first module of its definer's ring (LG-5, docs/specs/lexical-generics.md), so the lowered call stays in the outer ring and the program compiles and emits both modules; p2b/tworing refused this layout with R007 because the instance was filed under the first module and took its ring (#768).
+module first;
+fn dummy() -> i64 {
+    return 0;
+}
+#[ring(outer)]
+module tool;
+fn ident<T>(x: T) -> T {
+    return x;
+}
+pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 {
+    let v: i64 = 42;
+    let w: i64 = ident(v);
+    return w;
+}

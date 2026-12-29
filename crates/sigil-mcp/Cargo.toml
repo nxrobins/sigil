@@ -9,6 +9,7 @@ name = "sigil-mcp"
 path = "src/main.rs"
 
 [features]
+functional-pilot = ["solver", "sigil-runtime/functional-pilot"]
 # Enable the full Z3-backed verification path. OFF by default (no z3 in the TCB);
 # a release build should enable it so compiled/executed programs are checked
 # with the solver rather than structurally only. Requires z3 dev headers.

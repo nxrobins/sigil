@@ -71,7 +71,57 @@ pub fn parse(source: &SourceFile) -> (Program, Vec<Diagnostic>) {
 /// [`crate::source::SourceMap`].
 pub fn parse_with_id(source: &SourceFile, source_id: SourceId) -> (Program, Vec<Diagnostic>) {
     let (tokens, diagnostics) = lex_with_id(source, source_id);
-    Parser::new(tokens, diagnostics, source_id).parse_program()
+    on_stack_of(PARSER_STACK_BYTES, move || {
+        Parser::new(tokens, diagnostics, source_id).parse_program()
+    })
+}
+
+/// The stack the recursive descent runs on, in bytes: one the parser provisions
+/// for itself, whatever thread called it.
+///
+/// `MAX_EXPR_DEPTH` bounds the descent in nesting levels, and a level is not a
+/// fixed number of bytes: it is about 16 native frames, whose size depends on
+/// the construct and on the build. Measured on the debug build at the cap
+/// (2026-11-11, 35 nesting shapes, KB = 1,024 bytes): constructor and
+/// method-call nests need 8,520 KB, calls 7,768 KB, array literals 7,745 KB,
+/// f-string holes 7,425 KB, blocks at most 2,760 KB, types at most 1,884 KB.
+/// The CLI's main thread has 8,176 KB and a default Rust thread 2,048 KB, so
+/// on the caller's stack the cap was not a bound: 121 nested `E::V(...)`, a
+/// LEGAL depth, overflowed the debug CLI and ended the process, and through
+/// `sigil-mcp` the server (IR-01 class k). 64 MiB is 7.7 times the measured
+/// worst case; `the_descent_to_the_cap_fits_a_quarter_of_the_parser_stack`
+/// holds a 4x margin. The pages are committed only as the descent touches them.
+///
+/// This covers the parser alone. The type checker provisions its own stack
+/// the same way (`CHECK_STACK_BYTES`, SO-1, car C7); at the deepest legal
+/// nesting the costliest shape measured there (nested method calls) fits
+/// 6,656 KB and overflows 6,144 KB on the debug build. The passes after the
+/// checker still walk the tree on the caller's stack, so a host that compiles
+/// off its main thread must give that thread a stack too: with 1 MiB, a deeply
+/// nested program can still end the debug build by a signal in one of them.
+const PARSER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Run `descent` on a fresh thread with a `bytes` stack and return its result.
+///
+/// Failure direction: if the OS will not start the thread, this panics instead
+/// of descending on a stack of unknown size -- no stack, no parse. A panic
+/// inside the descent is re-raised on the caller's thread, never swallowed
+/// (ET-Z6 forbids catching one in this crate).
+fn on_stack_of<T: Send + 'static>(bytes: usize, descent: impl FnOnce() -> T + Send + 'static) -> T {
+    let worker = std::thread::Builder::new()
+        .name("sigil-parser".to_owned())
+        .stack_size(bytes)
+        .spawn(descent)
+        .unwrap_or_else(|error| {
+            panic!(
+                "the parser runs only on a stack it provisions, and the OS refused a \
+                 {bytes}-byte thread: {error}"
+            )
+        });
+    match worker.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 /// Wall 4 Step 6 commit #2: enum-variant payload form tracker.
@@ -313,12 +363,49 @@ struct Parser {
     /// call by `parse_ident_led_expr` to stamp `MethodCallExpr::colon_spelled`;
     /// reset at the start of every path parse.
     last_path_colon_spelled: bool,
+    /// What this source file's array-repeat literals have expanded to so far,
+    /// in the units of [`ARRAY_REPEAT_BUDGET`]. Only an accepted literal
+    /// spends; a refused one leaves it unchanged.
+    array_repeat_spent: usize,
 }
+
+/// The budget on array-repeat expansion, per source file (IR-02; owner
+/// decision c, 2026-11-10: "a budget on `N`, sized from the largest count in
+/// the tree, checked where the count is parsed").
+///
+/// `[elem; N]` is expanded where it is parsed into N cloned nodes, and every
+/// later pass pays for each one: measured on the debug build, about 9 KB of
+/// memory per element and time that grows faster than N (4,096 elements:
+/// 0.4 s, 57 MB; 65,535: 23 s, 625 MB). The count's own range (0..=65535, the
+/// array TYPE's) did not bound that, and a bound on each literal alone would
+/// not either: the cost follows the file's TOTAL (sixteen literals of 256 cost
+/// what one of 4,096 does), and a 64 KB source holds thousands of literals.
+/// So the budget is on the total.
+///
+/// Unit: one per element, plus one per byte of a string element (each copy of
+/// a string copies its bytes; an element is a single literal, so nothing else
+/// has a size). A literal costs `N` times its element.
+///
+/// Size: the largest count in the tree is 256 (`stdlib/sigil/bounded_vec_i64`,
+/// `bounded_pair_vec_i64`) and the largest total in one file 656; 4,096 is
+/// sixteen times the one and six times the other. The worst the budget admits,
+/// measured on the debug build: 0.4 s and 57 MB for 4,096 scalars, 1.7 s and
+/// 112 MB for 4,096 empty strings, and 4.3 s and 198 MB for
+/// `let a: [u256; 4096] = [0; 4096]` -- the cost follows the element's TYPE,
+/// which the parser does not see.
+///
+/// Failure direction: a literal that would take the file over the budget is
+/// REFUSED with a source diagnostic (T239) at its count, and is not expanded.
+/// The self-hosted parser applies the same rule (`selfhost/parser.sigil`,
+/// `P_ARRAY_REPEAT_BUDGET`).
+const ARRAY_REPEAT_BUDGET: usize = 4096;
 
 /// Maximum expression nesting depth before the parser bails with S007.
 /// Set to Rust's own default `recursion_limit` (128): comfortably above any
-/// hand-written or generated expression, and safely below the stack-overflow
-/// threshold on the smallest (debug) build's main-thread stack.
+/// hand-written or generated expression. The stack the descent to this depth
+/// needs is `PARSER_STACK_BYTES`' business: the parser runs on its own stack,
+/// because on the debug build's main thread this cap was NOT below the
+/// overflow threshold for every construct (IR-01 class k).
 const MAX_EXPR_DEPTH: usize = 128;
 
 impl Parser {
@@ -333,6 +420,7 @@ impl Parser {
             expr_depth: 0,
             depth_exceeded: false,
             last_path_colon_spelled: false,
+            array_repeat_spent: 0,
         }
     }
 
@@ -973,8 +1061,19 @@ impl Parser {
                     // closed. `parse_item` is also what guarantees progress here
                     // — `synchronize_item` never consumes an item start, which
                     // is precisely how this loop used to spin forever.
+                    //
+                    // It is also a DESCENT: a nested `actor` comes back here
+                    // through `parse_item`, so the call takes a nesting level
+                    // like any other. Unguarded, 8,000 `actor A{` (64 KB)
+                    // overflowed the parser's own stack: the stack only moved
+                    // the threshold, the cap is what bounds (F1 review 1, B1).
+                    // Past the cap `enter_nesting` reports S007 once and moves
+                    // the cursor to the end of input, which ends this loop.
                     let before = self.cursor;
-                    let _ = self.parse_item();
+                    if self.enter_nesting() {
+                        let _ = self.parse_item();
+                        self.exit_nesting();
+                    }
                     if self.cursor == before {
                         self.advance();
                     }
@@ -4504,6 +4603,8 @@ impl Parser {
                         // reach this arm, so T156's fail-closed `::` handling
                         // is unaffected.
                         colon_spelled: false,
+                        // A `.`-spelled method segment carries no turbofish.
+                        type_args: Vec::new(),
                         span,
                     });
                 } else {
@@ -4593,8 +4694,9 @@ impl Parser {
         let first = self.parse_expr()?;
 
         // Array-repeat form `[elem; N]`. Mirrors the type-position `[T; N]`
-        // grammar exactly: a strict `IntLit` count in 0..=65535 (T239 on any
-        // deviation). It desugars HERE, at parse time, into an `N`-element
+        // grammar: a strict `IntLit` count in 0..=65535 (T239 on any
+        // deviation), and, because it EXPANDS, held to the file's
+        // `ARRAY_REPEAT_BUDGET` as well (T239). It desugars HERE, at parse time, into an `N`-element
         // `ArrayLit`, so there is no new AST node and no new type-check / AIR
         // path — downstream sees an ordinary array literal. The repeated
         // element MUST be a literal so that cloning it `N` times is identical
@@ -4638,6 +4740,30 @@ impl Parser {
                 ));
                 return None;
             }
+            // The budget, checked here, before anything is expanded
+            // (`ARRAY_REPEAT_BUDGET`). Saturating: a count is at most 65535 and
+            // a string at most the source, but the sum must not wrap.
+            let unit = match &first {
+                Expr::Literal(LiteralExpr {
+                    literal: Literal::Str(text),
+                    ..
+                }) => 1 + text.len(),
+                _ => 1,
+            };
+            let total = self
+                .array_repeat_spent
+                .saturating_add(count.saturating_mul(unit));
+            if total > ARRAY_REPEAT_BUDGET {
+                self.diagnostics.push(Diagnostic::error(
+                    codes::T239,
+                    format!(
+                        "array-repeat literals in this file would expand to {total} units; the budget is {ARRAY_REPEAT_BUDGET} per source file. `[elem; N]` is expanded into N copies when it is parsed (one unit per element, plus one per byte of a string element). Use a smaller count, or fill a `Vec` in a loop."
+                    ),
+                    Some(count_tok.span),
+                ));
+                return None;
+            }
+            self.array_repeat_spent = total;
             let end = self.expect_rbracket("expected `]` to close array-repeat literal")?;
             let elements = vec![first; count];
             return Some(Expr::ArrayLit(ArrayLitExpr {
@@ -5012,8 +5138,15 @@ impl Parser {
 
     fn parse_effect_decl(&mut self) -> Option<EffectDecl> {
         let start = self.advance().span; // consume 'effect'
-        let (name, end_span) = self.expect_ident("expected effect name")?;
+        let (name, name_span) = self.expect_ident("expected effect name")?;
         let mut ops = Vec::new();
+        // The marker form's span ends at the effect NAME (byte-identical with the
+        // legacy form); the operation-bearing form's ends at its `}`, so the
+        // operations — children of the declaration in the parser differential's
+        // projection — nest inside it (ET-P6). The self-hosted `parser.sigil`
+        // mirror does the same. A missing `}` keeps the name's end (and its
+        // diagnostic), as before.
+        let mut end_span = name_span;
         // `effect Name;` (bare marker) OR
         // `effect Name { fn op(params) -> Ty; .. }` (operation-bearing, EH0).
         if self.at_semicolon() {
@@ -5031,11 +5164,10 @@ impl Parser {
                 }
                 ops.push(self.parse_effect_op()?);
             }
-            self.expect_rbrace("expected `}` to close effect declaration");
+            if let Some(close) = self.expect_rbrace("expected `}` to close effect declaration") {
+                end_span = close;
+            }
         }
-        // Span ends at the effect NAME — byte-identical with the legacy form and
-        // the self-hosted `parser.sigil` mirror (the operation list does not
-        // extend the decl span). See parser_differential parity.
         Some(EffectDecl {
             name,
             ops,
@@ -5488,9 +5620,17 @@ impl Parser {
             "split" => self.parse_split_expr(target).map(Some),
             "draw" => self.parse_draw_expr(target).map(Some),
             _ if self.at_lparen() => {
-                // Only treat as method call if `(` follows — otherwise it's field access
-                self.parse_method_call_expr(target, method_name, colon_spelled)
-                    .map(Some)
+                // Only treat as method call if `(` follows — otherwise it's field access.
+                // The turbofish `parse_path_from_first` collected on the last segment
+                // rides along: dropping it here lost `m::f::<i64>(x)`'s type arguments
+                // before the checker ever saw them (LG-1).
+                self.parse_method_call_expr(
+                    target,
+                    method_name,
+                    colon_spelled,
+                    callee.type_args.clone(),
+                )
+                .map(Some)
             }
             _ => Some(None), // Fall through to field access handling
         }
@@ -5599,6 +5739,7 @@ impl Parser {
         target: Path,
         method_name: &str,
         colon_spelled: bool,
+        type_args: Vec<TypeExpr>,
     ) -> Option<Expr> {
         let start = target.span;
         self.expect_lparen("expected `(` after method name")?;
@@ -5622,6 +5763,7 @@ impl Parser {
             method: method_name.to_owned(),
             args,
             colon_spelled,
+            type_args,
             span: start.join(end),
         }))
     }
@@ -6082,10 +6224,26 @@ impl Parser {
         self.tokens[index].span
     }
 
+    /// Consume the current token and return it. The end-of-input token is
+    /// ABSORBING: at `Eof` this returns `Eof` and the cursor stays put, so
+    /// `cursor` never passes the last token and `current()` cannot index
+    /// outside the list (IR-01 class a: `impl T { pub` advanced once past
+    /// `Eof` from an error branch and the next `current()` panicked).
+    ///
+    /// Failure direction: a production that advances at `Eof` reads `Eof`
+    /// again and reports its expected-token diagnostic there; it never panics.
+    /// The price is that `advance` alone no longer proves progress, so every
+    /// loop must leave on `is_eof()` — `parser_recovery_properties.rs` sweeps
+    /// every cut of committed sources behind a deadline to hold that. Each raw
+    /// `self.cursor += 1` in this file sits under a match on a specific
+    /// non-`Eof` token (or an `!is_eof()` guard), so this is the only step
+    /// that can meet the end of the list.
     fn advance(&mut self) -> &Token {
-        let token = &self.tokens[self.cursor];
-        self.cursor += 1;
-        token
+        let index = self.cursor;
+        if index + 1 < self.tokens.len() {
+            self.cursor = index + 1;
+        }
+        &self.tokens[index]
     }
 
     fn at_item_start(&self) -> bool {
@@ -6401,5 +6559,90 @@ impl Parser {
 
     fn is_eof(&self) -> bool {
         self.at_eof()
+    }
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+
+    /// Nesting shapes whose descent is the costliest per level, each well past
+    /// the cap so the descent reaches it, with the codes each one ends in.
+    fn costly_shapes() -> Vec<(&'static str, String, Vec<codes::DiagnosticCode>)> {
+        let nest = |open: &str, close: &str| {
+            format!(
+                "module m;\nfn f(x: i64) -> i64 {{\nlet y = {}1{};\nreturn 0;\n}}\n",
+                open.repeat(400),
+                close.repeat(400)
+            )
+        };
+        // An expression nest stops at the cap (S007), and the block that holds
+        // it reports the input the cap skipped (P001).
+        let stopped = || vec![codes::S007, codes::P001];
+        // 129 actors are opened: the outermost, then one for each of the cap's
+        // 128 levels. Each actor after the first is refused as an item of an
+        // actor's body (P011), the 130th included, and that one is where the
+        // cap stops the descent (S007). The 129 that were opened then each
+        // lack their `}` (P001).
+        let mut nested_actors = vec![codes::P011; 129];
+        nested_actors.push(codes::S007);
+        nested_actors.extend([codes::P001; 129]);
+        vec![
+            ("enum constructor", nest("E::V(", ")"), stopped()),
+            ("method call", nest("x.m(", ")"), stopped()),
+            ("call", nest("g(", ")"), stopped()),
+            ("array literal", nest("[", "]"), stopped()),
+            ("f-string hole", nest("f\"{", "}\""), stopped()),
+            ("record literal", nest("R { a: ", " }"), stopped()),
+            // An ITEM that nests: the misplaced-item branch of an actor body
+            // (F1 review 1, B1). 8,000 levels, the input that overflowed the
+            // whole stack before this descent took nesting levels.
+            (
+                "nested actor",
+                format!("module m;\n{}", "actor A{".repeat(8_000)),
+                nested_actors,
+            ),
+        ]
+    }
+
+    /// `PARSER_STACK_BYTES` is sized from a measurement, so the measurement is
+    /// pinned: the descent to the cap must fit a QUARTER of the parser's stack
+    /// on this build. A production that makes a nesting level costlier fails
+    /// here -- by overflowing this thread, which aborts the test binary, the
+    /// same signal `parser_depth_cap.rs` relies on -- while the shipped stack
+    /// still has four times the room.
+    #[test]
+    fn the_descent_to_the_cap_fits_a_quarter_of_the_parser_stack() {
+        for (name, text, expected) in costly_shapes() {
+            let source = SourceFile::new("stack.sigil", text);
+            let (tokens, lexed) = lex_with_id(&source, SourceId::SYNTHETIC);
+            let (_program, diagnostics) = on_stack_of(PARSER_STACK_BYTES / 4, move || {
+                Parser::new(tokens, lexed, SourceId::SYNTHETIC).parse_program()
+            });
+            let emitted: Vec<codes::DiagnosticCode> =
+                diagnostics.iter().map(|d| d.code()).collect();
+            assert_eq!(
+                emitted, expected,
+                "{name}: the descent must reach the cap and end in exactly \
+                 these codes, S007 among them, or this test measures nothing"
+            );
+        }
+    }
+
+    /// The other half of the claim above: a panic in the descent is the
+    /// caller's panic, not a swallowed one.
+    #[test]
+    fn a_panic_on_the_parser_stack_reaches_the_caller() {
+        let outcome = std::thread::spawn(|| {
+            on_stack_of(PARSER_STACK_BYTES, || -> () {
+                panic!("planted in the descent")
+            })
+        })
+        .join();
+        let payload = outcome.expect_err("the planted panic must reach the caller");
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("planted in the descent")
+        );
     }
 }

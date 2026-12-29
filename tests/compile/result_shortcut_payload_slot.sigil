@@ -1,0 +1,57 @@
+// The `Ok(..)` / `Err(..)` shortcut lays its payload out at its slot's types, as `Result::Ok(..)` does (remediation defect ST-1): a tuple, an array and a nested `Option` payload, built in a return, an argument and an `Err`, read back exactly.
+module tool;
+
+fn read(r: Result<(i32, i64), i64>) -> i64 {
+    match r {
+        Ok(t) => {
+            let (a, b) = t;
+            return a.as_i64() * 1000 + b;
+        },
+        Err(e) => { return 999; },
+    }
+    return 0;
+}
+
+fn pair() -> Result<(i32, i64), i64> {
+    return Ok((1, 40));
+}
+
+fn arr() -> Result<[i32; 2], i64> {
+    return Ok([2, 50]);
+}
+
+fn opt() -> Result<Option<(i32, i64)>, i64> {
+    return Ok(Some((3, 60)));
+}
+
+fn fail() -> Result<i64, (i32, i64)> {
+    return Err((4, 70));
+}
+
+pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {
+    let mut total: i64 = read(pair()) + read(Ok((5, 80)));
+    match arr() {
+        Ok(a) => { total = total + a[0].as_i64() * 1000 + a[1].as_i64(); },
+        Err(e) => { return 0 - 1; },
+    }
+    match opt() {
+        Ok(o) => {
+            match o {
+                Some(t) => {
+                    let (a, b) = t;
+                    total = total + a.as_i64() * 1000 + b;
+                },
+                None => { return 0 - 2; },
+            }
+        },
+        Err(e) => { return 0 - 3; },
+    }
+    match fail() {
+        Ok(v) => { return 0 - 4; },
+        Err(t) => {
+            let (a, b) = t;
+            total = total + a.as_i64() * 1000 + b;
+        },
+    }
+    return 0 - total;
+}

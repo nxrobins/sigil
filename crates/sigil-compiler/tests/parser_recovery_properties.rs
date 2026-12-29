@@ -153,3 +153,176 @@ fn the_deadline_detector_actually_fires() {
         "run_within reported a terminating worker as timed out"
     );
 }
+
+// ── recovery at end of input (IR-01 class a, audit 2026-11-10) ───────────────
+//
+// `module m;\nimpl T { pub` (22 bytes) took the process down: the impl-block
+// loop consumed `pub`, found no `fn`, and its error branch advanced once more
+// — past the end-of-input token — so the next `current()` indexed outside the
+// token list. A spin and a panic are the same defect seen from the host: the
+// parse does not return. `run_within` reports both as `None` (a panicking
+// worker drops its sender), and the detector test below proves it does.
+
+/// The exact diagnostic codes of one compile, or `None` if it did not return.
+fn codes_within(source: &str) -> Option<Vec<String>> {
+    let source = source.to_string();
+    run_within(
+        move || match compile_named_module("recovery_prop".to_string(), source) {
+            Ok(_) => Vec::new(),
+            Err(err) => err
+                .diagnostics()
+                .iter()
+                .map(|d| d.code().as_str().to_string())
+                .collect(),
+        },
+    )
+}
+
+/// The audit's reproduction, and its siblings at the same site: every way the
+/// impl-block loop can meet the end of input.
+#[test]
+fn an_impl_block_cut_short_is_refused_not_a_panic() {
+    let cases: &[(&str, &[&str])] = &[
+        ("module m;\nimpl T { pub", &["P012", "P001"]),
+        // The error branch consumes the second `pub`, then meets the end.
+        ("module m;\nimpl T { pub pub", &["P012", "P001"]),
+        ("module m;\nimpl T {", &["P001"]),
+        ("module m;\nimpl T { 1", &["P012", "P001"]),
+        // One for the method's missing name, one for the missing `}`.
+        ("module m;\nimpl T { pub fn", &["P001", "P001"]),
+    ];
+    for (source, expected) in cases {
+        let codes = codes_within(source);
+        assert_eq!(
+            codes.as_deref(),
+            Some(
+                expected
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            ),
+            "`{}` must be refused with exactly these parse codes; `None` means \
+             the parse did not return (a panic or a spin)",
+            source.escape_debug()
+        );
+    }
+}
+
+/// Committed sources that between them reach every item kind the parser
+/// recovers in: enums and generic impl blocks, traits, an actor with a
+/// capability type, loops and matches, effects with handlers, f-strings.
+const CUT_SOURCES: &[(&str, &str)] = &[
+    (
+        "stdlib/sigil/option.sigil",
+        include_str!("../../../stdlib/sigil/option.sigil"),
+    ),
+    (
+        "stdlib/sigil/traits.sigil",
+        include_str!("../../../stdlib/sigil/traits.sigil"),
+    ),
+    (
+        "tests/compile/basic_actor.sigil",
+        include_str!("../../../tests/compile/basic_actor.sigil"),
+    ),
+    (
+        "tests/compile/data_cruncher.sigil",
+        include_str!("../../../tests/compile/data_cruncher.sigil"),
+    ),
+    (
+        "tests/fixtures/E008.sigil",
+        include_str!("fixtures/E008.sigil"),
+    ),
+    (
+        "tests/fixtures/T183.sigil",
+        include_str!("fixtures/T183.sigil"),
+    ),
+];
+
+/// What a cut is followed by: nothing, or one token that opens a production
+/// (so the parser commits to it and then meets the end of input).
+const CUT_TAILS: &[&str] = &[
+    "", " pub", " fn", " impl", " {", " (", " [", " <", " ,", " :", " =", " x", " f\"", " \"",
+    " @", " #", " |", " ::", " ->", " match", " if", " let", " for",
+];
+
+/// Parse every cut of `source` at a token boundary, followed by each tail.
+/// Returns the number of parses, or the first case that did not return.
+fn sweep_cuts(name: &'static str, source: &'static str) -> Result<usize, String> {
+    use sigil_compiler::{lexer, parser, source::SourceFile};
+
+    let file = SourceFile::new(name, source.to_string());
+    let (tokens, _) = lexer::lex(&file);
+    let cuts: Vec<usize> = tokens.iter().map(|t| t.span.start).collect();
+
+    // One worker per source. It names each case before parsing it, so a parse
+    // that never returns is attributed to its exact input.
+    let (tx, rx) = mpsc::channel::<Option<String>>();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            for cut in cuts {
+                for tail in CUT_TAILS {
+                    let text = format!("{}{}", &source[..cut], tail);
+                    if tx
+                        .send(Some(format!("{name} cut at byte {cut} + {tail:?}")))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = parser::parse(&SourceFile::new(name, text));
+                }
+            }
+            let _ = tx.send(None);
+        })
+        .expect("spawn sweep thread");
+
+    let mut parsed = 0usize;
+    let mut current = String::from("<no case started>");
+    loop {
+        match rx.recv_timeout(DEADLINE) {
+            Ok(Some(case)) => {
+                current = case;
+                parsed += 1;
+            }
+            Ok(None) => return Ok(parsed),
+            // Disconnected = the worker panicked; Timeout = it is spinning.
+            Err(cause) => return Err(format!("{current} ({cause})")),
+        }
+    }
+}
+
+/// The property behind the reproduction: wherever a source is cut, and
+/// whatever production the cut leaves half-open, the parser returns.
+#[test]
+fn every_cut_of_a_source_returns() {
+    let mut parsed = 0usize;
+    for (name, source) in CUT_SOURCES {
+        match sweep_cuts(name, source) {
+            Ok(n) => parsed += n,
+            Err(case) => panic!(
+                "the parser did not return on {case}. A panic means a production \
+                 read past the end-of-input token; a timeout means recovery \
+                 stopped consuming."
+            ),
+        }
+    }
+    // Anti-vacuity: a source list or tail list that silently emptied, or a
+    // lexer that returned no tokens, would pass above.
+    assert!(
+        parsed > 20_000,
+        "the cut sweep ran {parsed} parses — it covers less than it claims"
+    );
+}
+
+/// SC-P4, the other half of the detector: a worker that panics must be
+/// reported as not returning, or every `None`-means-failure assertion above
+/// would read a panic as a pass.
+#[test]
+fn a_panicking_worker_is_reported_as_not_returning() {
+    let outcome: Option<()> = run_within(|| panic!("planted panic: the detector must see this"));
+    assert_eq!(
+        outcome, None,
+        "run_within reported a panicking worker as having returned"
+    );
+}

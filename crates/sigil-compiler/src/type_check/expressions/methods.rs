@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use super::super::resolve::{
-    apply_subst, build_mono_impl_method_mangled_name, is_machine_integer_type, render_type,
-    type_compatible, unify,
+    apply_subst, build_mono_impl_method_mangled_name, fills_unknown_part, is_machine_integer_type,
+    render_type, type_compatible, unify, written_type_subst,
 };
 use super::super::statements::{self, check_function_block};
 use super::super::{
@@ -13,7 +13,9 @@ use super::super::{
     universe,
 };
 use super::{
-    infer_arg_with_expected, infer_call_expr, infer_expr, type_is_concrete, type_mentions_generic,
+    bind_and_check_effect_rows, check_resolved_argument, infer_arg_with_expected, infer_call_expr,
+    infer_expr, narrow_argument_to_instance_slot, render_unknown_parts, turbofish_type_args,
+    type_mentions_fn, type_mentions_generic, unknown_part_words,
 };
 use crate::ast::{Literal, MethodCallExpr};
 use crate::diagnostics::{Diagnostic, Severity, codes};
@@ -58,10 +60,13 @@ fn try_reroute_method_call_expr(
             // and route through `infer_call_expr`. The synthetic
             // CallExpr borrows `args` via clone to avoid lifetime
             // gymnastics; arg expressions are typically small and
-            // this only fires on the qualified-variant path.
+            // this only fires on the qualified-variant path. The turbofish the
+            // parser kept on the method segment rides along, so
+            // `Option::Some::<i64>(x)` reaches Fallback 2 exactly as the bare
+            // `Some::<i64>(x)` does (LG-1).
             let synthetic_callee = crate::ast::Path {
                 segments: vec![qualifier.clone(), expr.method.clone()],
-                type_args: vec![],
+                type_args: expr.type_args.clone(),
                 span: expr.span,
             };
             let synthetic_call = crate::ast::CallExpr {
@@ -241,10 +246,17 @@ pub(super) fn infer_method_call_expr(
             // P6/P7, pinned by `mono_poison_rejected_in_both_orderings`):
             // (1) the speculation threads the REAL tracker, so a discarded
             // run still populates the mono cache — safe ONLY because the
-            // discard always leaves T156 in the main buffer; (2) a commit
-            // may cache-hit a mono instance whose body-check errored at an
-            // EARLIER unshadowed site — safe ONLY because that first
-            // instantiation left its Error in the main buffer. A refactor
+            // discard always leaves T156 in the buffer of the typing around
+            // it: the main buffer, or inside a method-argument speculation
+            // an instance's pending report, which counts once a real use
+            // claims it, while an instance the discarded run made there
+            // keeps its own report (SR-034, `begin_speculation`); (2) a
+            // commit may cache-hit a mono instance whose body-check errored
+            // at an EARLIER unshadowed site — safe ONLY because that first
+            // instantiation left its Error in the main buffer, or in a
+            // pending report that this hit claims into the scratch (which
+            // then fails, so T156 rejects the call) or records for the
+            // instance around it, whose own claim delivers it. A refactor
             // that reorders/parallelizes function checking or dedups
             // diagnostics must re-establish both.
             if is_module && is_shadowed {
@@ -853,6 +865,7 @@ fn try_infer_builtin_method_expr(
                     method: "as_i64".to_string(),
                     args: vec![],
                     colon_spelled: false,
+                    type_args: vec![],
                     span: expr.span,
                 }),
             ),
@@ -1125,6 +1138,11 @@ fn infer_user_method_expr(
             if let Some(self_formal) = substituted_params.first() {
                 unify(self_formal, &receiver.ty, &mut method_bindings);
             }
+            // A speculation: work done once inside it would report into `sink` and
+            // never again, so it is kept: an instance's report until a real
+            // inference uses the instance, the work limit's until here
+            // (`begin_speculation`).
+            tracker.begin_speculation();
             let mut sink: Vec<Diagnostic> = Vec::new();
             for (i, arg) in expr.args.iter().enumerate() {
                 let formal = substituted_params.get(i + 1);
@@ -1141,6 +1159,7 @@ fn infer_user_method_expr(
                     unify(f, &typed.ty, &mut method_bindings);
                 }
             }
+            tracker.end_speculation(diagnostics);
             // Keep ONLY the method's own params — impl params were already
             // resolved, and a stray binding must not leak into the body.
             method_bindings.retain(|k, _| sig.method_type_params.iter().any(|p| p == k));
@@ -1267,7 +1286,24 @@ fn infer_user_method_expr(
             // N6-PRD: atomic check-and-insert via the cache.
             // `insert` returns true iff the value was NEW. On true:
             // build the mono body. On false: cache hit, skip.
-            if tracker.reserve_specialization(&mangled_callee, expr.span, diagnostics) {
+            // IK-1 (car C8): bound to this impl function as well as its arguments.
+            let generic = super::super::types::impl_function_label(&sig.qualified_name);
+            if tracker.reserve_specialization(
+                &mangled_callee,
+                &generic,
+                &mangle_args,
+                expr.span,
+                diagnostics,
+            ) {
+                // The body is checked once: inside a speculation its report is kept until a
+                // real inference uses the instance (`begin_speculation`).
+                let attempt = tracker.begin_creation(&mangled_callee);
+                let mut own = Vec::new();
+                let diagnostics: &mut Vec<Diagnostic> = if attempt.is_some() {
+                    &mut own
+                } else {
+                    &mut *diagnostics
+                };
                 // Look up method AST (N10-PRD: never silently fall back).
                 if let Some((impl_type_params_decl, method_def, method_module)) = universe
                     .generic_impl_methods
@@ -1290,6 +1326,20 @@ fn infer_user_method_expr(
                         tracker.depth -= 1;
                         // N7-PRD cache cleanup: remove the poisoned
                         // entry so retries don't see a stale name.
+                        tracker.cache.remove(&mangled_callee);
+                    } else if tracker.stack_reserve_low() {
+                        // SO-1 (car C7): one more instance body would not fit the checker's
+                        // stack. FAIL DIRECTION: closed (`stack_reserve_low`).
+                        diagnostics.push(Diagnostic::error(
+                            codes::T151,
+                            format!(
+                                "generic instances nest deeper than the type checker's stack \
+                                 holds, at depth {}: method `{}::{}`",
+                                tracker.depth, type_name, expr.method
+                            ),
+                            Some(expr.span),
+                        ));
+                        tracker.depth -= 1;
                         tracker.cache.remove(&mangled_callee);
                     } else {
                         // N9-PRD: arity defense before zip.
@@ -1360,10 +1410,18 @@ fn infer_user_method_expr(
                             // the immutable `tracker` borrow before the
                             // `&mut tracker` arg; fall back to the caller's sigs
                             // if the defining module is somehow unregistered.
+                            // LG-3: the body is re-checked in its DEFINER's scope — the
+                            // definer's sigs (CF-D9) and, through the tracker's scope
+                            // frame below, the definer's `use` scope and ring. The
+                            // fallback to the CHECKED module's scope for a name the
+                            // definer lacks is gone: it let a method body resolve names
+                            // in whichever module instantiated it first (SR-019). A
+                            // definer with no registered sigs is an I001, never the
+                            // caller's sigs.
                             let defining_sigs =
-                                tracker.workspace_sigs.get(method_module.as_str()).cloned();
+                                tracker.definer_sigs(&method_module, expr.span, diagnostics);
                             let method_context = TypeCheckContext::new(
-                                defining_sigs.as_ref().unwrap_or(function_sigs),
+                                &defining_sigs,
                                 actor_sigs,
                                 &method_module,
                                 universe,
@@ -1378,27 +1436,29 @@ fn infer_user_method_expr(
                             if routes_to_persistent {
                                 tracker.state_mono_depth += 1;
                             }
-                            // BUG-5b: an impl-method body takes its function
-                            // sigs from the DEFINER (CF-D9, above), but the call
-                            // resolver still consults the CHECKED module's `use`
-                            // scope and ring (`tracker.current_use_scope`), so a
-                            // name the definer lacks resolves in the caller's
-                            // scope. Round 3: the instance is governed by the
-                            // MEET of the definer and every resolving scope, not
-                            // the definer alone. If the defining sigs were ever
-                            // missing (unreachable: every AST module registers
-                            // its sigs), the caller's sigs are used above, and the
-                            // caller's module joins the meet — fails CLOSED.
-                            // Round 2: published for the lift site too, so a
-                            // closure lifted out of this body gets the same home.
-                            let sigs_module = if defining_sigs.is_some() {
-                                method_module.as_str()
-                            } else {
-                                module_name
-                            };
-                            let home = tracker.instance_home(&method_module, sigs_module);
-                            let saved_instance_home =
-                                tracker.current_instance_home.replace(home.clone());
+                            // LG-2/LG-4: the instance's declared row is the
+                            // closure-inference fallback for its body (a closure
+                            // lifted here must not inherit the CALLER's row), and
+                            // the definer is published for the lift site so such a
+                            // closure is homed with the instance. Both are restored
+                            // after the body.
+                            let mono_row = resolve_effect_row(&method_def.effects, universe);
+                            let frame = tracker.enter_instance_scope(
+                                &method_module,
+                                mono_row.clone(),
+                                expr.span,
+                                diagnostics,
+                            );
+                            let saved_instance_definer = tracker
+                                .current_instance_definer
+                                .replace(method_module.clone());
+                            // The types the body writes take the substitution its
+                            // signature took, the impl's and the method's own
+                            // (`resolve_written_type`); restored with the definer below.
+                            let saved_instance_subst = std::mem::replace(
+                                &mut tracker.current_instance_subst,
+                                written_type_subst(&subst),
+                            );
                             let body = check_function_block(
                                 &mono_params,
                                 &substituted_ret,
@@ -1430,7 +1490,9 @@ fn infer_user_method_expr(
                                 super::super::BodyKind::Free,
                             );
 
-                            tracker.current_instance_home = saved_instance_home;
+                            tracker.current_instance_definer = saved_instance_definer;
+                            tracker.current_instance_subst = saved_instance_subst;
+                            tracker.leave_instance_scope(frame);
 
                             if routes_to_persistent {
                                 tracker.state_mono_depth -= 1;
@@ -1439,10 +1501,12 @@ fn infer_user_method_expr(
                             // N13-PRD: tracker.functions append-only.
                             // N11-PRD: export_name = mangled_callee so
                             // wasm emission resolves the call.
-                            // BUG-5b: the effect and ring walks key the
-                            // instance on its governing home (the meet above),
-                            // not on `modules[0]` where it is filed.
-                            tracker.instance_homes.insert(mangled_callee.clone(), home);
+                            // LG-4: the effect and ring walks govern the
+                            // instance by its definer, not by the module it
+                            // is filed in.
+                            tracker
+                                .instance_homes
+                                .insert(mangled_callee.clone(), method_module.clone());
                             tracker.functions.push(TypedFunction {
                                 ret_flow: false,
                                 name: mangled_callee.clone(),
@@ -1461,7 +1525,7 @@ fn infer_user_method_expr(
                                 // would (a) spuriously trip E001 on an
                                 // effect-gated intrinsic in this body, and
                                 // (b) let callers escape the effect requirement.
-                                effects: resolve_effect_row(&method_def.effects, universe),
+                                effects: mono_row,
                                 body,
                                 span: method_def.span,
                             });
@@ -1486,6 +1550,7 @@ fn infer_user_method_expr(
                     ));
                     tracker.cache.remove(&mangled_callee);
                 }
+                tracker.end_creation(attempt, &mangled_callee, own);
             }
             // Use the mangled name as the call's callee (whether we
             // just built it or hit cache).
@@ -1517,10 +1582,29 @@ fn infer_user_method_expr(
     // parameter type so a nested generic call infers (CF-I4) and an `IntLit`
     // narrows to the concrete width (#132). `arg_expected[i]` aligns with
     // `expr.args[i]` — self is NOT in `arg_expected` (CF-I2).
+    //
+    // Remediation defect MA-1 (car C6): each argument is then held to its parameter's type by the
+    // rule a free function's call uses, through the same functions as an associated function's
+    // (C5): a signature with no type parameter is a resolved call's (`check_resolved_argument`),
+    // and a generic impl's or a method's own type parameters, bound above from the receiver and
+    // then the arguments in order, make the parameters the instance's slots, which a generic
+    // function's arguments are fitted to (`narrow_argument_to_instance_slot`). The arms below
+    // checked only part of it: an integer literal's fit, a machine-integer parameter, a
+    // function-typed parameter (kept: it also holds a closure to its effect row, which the
+    // instance's fit does not) and a fill of an unknown part (kept, for its receiver's hint);
+    // any other argument was passed as it was, so a `(i64, i64)` passed for an `(i32, i64)`
+    // parameter was read at the parameter's offsets (171798692840 for 1040), at an inherent,
+    // generic-impl, trait or bounded-generic method, on `Vec` and `Map` alike. The first two arms
+    // are the rule's own cases and are folded into it. Fails closed: T071 (or the resolved call's
+    // protocol-aware T266, T195 or T227) where a free function's argument would get it.
+    let method_generic = resolved_method_sig
+        .as_ref()
+        .is_some_and(|s| !s.impl_type_params.is_empty() || !s.method_type_params.is_empty());
+    let callee_name = format!("{type_name}::{}", expr.method);
     let mut typed_args = vec![receiver]; // receiver is implicit first arg
     for (i, arg) in expr.args.iter().enumerate() {
         let expected = arg_expected.get(i);
-        let typed = infer_arg_with_expected(
+        let mut typed = infer_arg_with_expected(
             arg,
             expected,
             env,
@@ -1529,77 +1613,31 @@ fn infer_user_method_expr(
             tracker,
             diagnostics,
         );
-        // CF-I3 / CF-I8: a literal that did NOT fit its concrete param stays
-        // `IntLit`; reject it here (the method path had no per-arg type check,
-        // only the arity check above). Same predicate as the call path.
-        if let Some(p) = expected
-            && type_is_concrete(p)
-            && matches!(typed.ty, Type::IntLit(_))
-        {
-            diagnostics.push(Diagnostic::error(
-                codes::T071,
-                format!(
-                    "method `{}` expected argument #{} of type `{}`, found `{}`",
-                    expr.method,
-                    i + 1,
-                    render_type(p),
-                    render_type(&typed.ty)
-                ),
-                Some(typed.span),
-            ));
-        }
-        // Soundness fix: the IntLit arm above ONLY catches an int LITERAL that
-        // overflowed its param. A NON-literal arg of an incompatible concrete
-        // type — a `str`/`bool`/record passed where a machine int (`i64`/`i32`/
-        // `u32`/`u64`) is expected — previously slipped through with NO
-        // diagnostic, then produced INVALID wasm at instantiation (the
-        // method-arg check was IntLit-only, unlike the strict free-call path at
-        // `infer_call_expr`). Mirror that path here for the machine-int param
-        // direction: when the formal param is a concrete machine int and the
-        // actual arg is a concrete, non-IntLit, incompatible type, reject with
-        // T071 at the arg span. Excluding `IntLit` (handled above) and
-        // `Generic`/`Error` keeps the IntLit→machine-int flex AND avoids feeding
-        // an escaped generic into `type_compatible` (which would ICE). Scoped to
-        // machine-int params — composite/str param directions are unchanged.
-        if let Some(p) = expected
-            && matches!(p, Type::I32 | Type::U32 | Type::I64 | Type::U64)
-            && !matches!(typed.ty, Type::IntLit(_) | Type::Generic(_) | Type::Error)
-            && !type_compatible(p, &typed.ty)
-        {
-            diagnostics.push(Diagnostic::error(
-                codes::T071,
-                format!(
-                    "method `{}` expected argument #{} of type `{}`, found `{}`",
-                    expr.method,
-                    i + 1,
-                    render_type(p),
-                    render_type(&typed.ty)
-                ),
-                Some(typed.span),
-            ));
-        }
         // Closure-signature soundness (iteration.md AG-6): a `Fn`-typed
         // parameter — every iterator adapter (`.map`/`.filter`/`.fold`/…) takes
         // one — must receive a closure whose FULL signature matches: arity,
-        // param types, return type, AND linearity. The two arms above check
-        // only IntLit-fit and machine-int params, so a mistyped closure
+        // param types, return type, AND linearity. The partial checks this path
+        // had (IntLit-fit and machine-int params) did not reach it, so a mistyped closure
         // (`Fn(i64) -> bool` for a `Fn(i64) -> i64` param, a wrong arity like
         // `fold`'s 1-vs-2 args, or a wrong param type `Fn(str) -> …`) slipped
         // through to AIR — either silently accepted or ICE'ing the wasm backend
         // at `call_indirect`. Route it through the SAME `type_compatible`
         // `Type::Fn` arm the strict free-call path (`infer_call_expr`) uses →
-        // T071. Scoped to a `Type::Fn` EXPECTED param so the IntLit/scalar
-        // method-arg flex (generics epic, 102 differential tests) is untouched;
-        // the `!type_mentions_generic` screen on BOTH sides keeps an
-        // unsubstituted generic out of `type_compatible`'s ICE arm. `IntLit`
-        // (a non-closure arg in a closure slot) is already reported by the
-        // first arm above, so it is excluded here to avoid a duplicate T071.
+        // T071. Scoped to a `Type::Fn` EXPECTED param: since remediation defect
+        // MA-1 (car C6) any other argument is held by the free function's rule
+        // below the next arm. The `!type_mentions_generic` screen on BOTH sides
+        // keeps an unsubstituted generic out of `type_compatible`'s ICE arm. An
+        // `IntLit` (a non-closure arg in a closure slot) is excluded here and
+        // reported once, by that rule (`r.ap(5)` for `f: Fn(i64) -> i64`: T071).
+        let closure_mismatch = expected.is_some_and(|p| {
+            matches!(p, Type::Fn(..))
+                && !type_mentions_generic(p)
+                && !matches!(typed.ty, Type::IntLit(_) | Type::Error)
+                && !type_mentions_generic(&typed.ty)
+                && !type_compatible(p, &typed.ty)
+        });
         if let Some(p) = expected
-            && matches!(p, Type::Fn(..))
-            && !type_mentions_generic(p)
-            && !matches!(typed.ty, Type::IntLit(_) | Type::Error)
-            && !type_mentions_generic(&typed.ty)
-            && !type_compatible(p, &typed.ty)
+            && closure_mismatch
         {
             diagnostics.push(Diagnostic::error(
                 codes::T071,
@@ -1612,6 +1650,63 @@ fn infer_user_method_expr(
                 ),
                 Some(typed.span),
             ));
+        }
+        // Remediation defect ST-1, C3 review 1: a parameter whose substituted type leaves a part
+        // unknown, because the receiver's type left one of its type arguments unbound (`b` after
+        // `let mut b = Box1 { v: Err(5) };` is `Box1<Result<Error, i64>>`), has no width for that
+        // part, so an argument that fills it (`b.put(Ok((1, 40)))`) was laid out at its own types
+        // and read at whatever type the stored value met later: 171798692840 for a
+        // `Result<(i32, i64), i64>` reader. This arm refuses that write, as a free call's argument
+        // is refused in `fit_to_instance_slot`, with the receiver's hint; when neither it nor the
+        // closure arm above fired, the free function's rule below holds the argument (MA-1, car
+        // C6; before it, nothing else here did). Fails closed: T071, once, since a closure the
+        // arm above refused is not reported again. See `fills_unknown_part`, which
+        // since car C4 (remediation defect UT-1) also reads a parameter type the receiver left
+        // unknown as a whole, while no error has been reported: `Err(4).unwrap_or(Err(5))` bound
+        // `unwrap_or`'s `T` to `Error`, and the argument was laid out at its own types.
+        let unknown_written = if let Some(p) = expected
+            && !closure_mismatch
+            && !matches!(typed.ty, Type::Error)
+            && fills_unknown_part(p, &typed.ty, diagnostics)
+        {
+            // The fix is the receiver's, so the hint says so (C4 review 1, S1): `let e:
+            // Result<i64, i64> = Err(5);` then `e.unwrap_or(7)` returns 7. Its example follows
+            // the receiver's type (C4 review 2, N1).
+            diagnostics.push(Diagnostic::error_with_hint(
+                codes::T071,
+                format!(
+                    "method `{}` cannot take argument #{} of type `{}`: {}, since the receiver's \
+                     type left it unbound, so the argument would be laid out at its own types and \
+                     read at another",
+                    expr.method,
+                    i + 1,
+                    render_unknown_parts(&typed.ty),
+                    unknown_part_words("the parameter's type", p)
+                ),
+                Some(typed.span),
+                receiver_type_hint(&typed_args[0].ty),
+            ));
+            true
+        } else {
+            false
+        };
+        // MA-1: any other argument, by the free function's rule (see above the loop).
+        if let Some(p) = expected
+            && !closure_mismatch
+            && !unknown_written
+        {
+            if method_generic {
+                narrow_argument_to_instance_slot(
+                    &callee_name,
+                    i,
+                    &mut typed,
+                    p.clone(),
+                    universe,
+                    diagnostics,
+                );
+            } else {
+                check_resolved_argument(&callee_name, i, p, &typed, universe, diagnostics);
+            }
         }
         typed_args.push(typed);
     }
@@ -1815,6 +1910,8 @@ fn infer_user_method_expr(
 /// type parameter `T` is bound from the arguments and then — when the arguments
 /// leave it unbound (the phantom-`T` constructor case) — from the expected
 /// (annotation) type via the return type (AG-C2: no expected type ⇒ T150).
+/// Each argument is then held to its parameter's type by the rule a free
+/// function's call uses (remediation defect AF-1, car C5; step 3b).
 #[allow(clippy::too_many_arguments)]
 fn infer_associated_fn_call(
     type_name: &str,
@@ -1826,43 +1923,73 @@ fn infer_associated_fn_call(
     tracker: &mut MonomorphTracker,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> TypedExpr {
-    let (function_sigs, actor_sigs, caller_module, universe) = context.parts();
+    // LG-3: the caller's sigs and module name are not consulted for the body — it is
+    // checked in its definer's scope — so only the shared actor sigs and universe remain.
+    let (_function_sigs, actor_sigs, _caller_module, universe) = context.parts();
     // The reroute already resolved `sig` — locally, or via the global sibling
     // scan (PR C2) — and confirmed it is a no-`self` associated function.
 
     // 1. Type-check arguments. CF-C2: NO receiver is prepended — `typed_args`
     //    starts empty and holds only the call's explicit arguments.
+    //
+    //    PR #132/#135: pin each to its formal param type (a concrete formal like `n: i64`
+    //    narrows a literal; CF-I1 filters a slot that is not concrete). A generic impl's formal
+    //    is pinned with the bindings its type parameters have so far, as a generic function's
+    //    arguments are (`infer_call_expr`, `ArgSlots::Generic`): first the turbofish written on
+    //    the function's segment (`Bx::mk::<i32>(..)`, its type arguments in the impl's order, as
+    //    a free generic function's turbofish names its own; ignored on an impl with no type
+    //    parameters, as on a free function with none), then each argument in turn (`unify`'s
+    //    first binding wins), a slot that mentions a function type left unpinned. Two limits
+    //    (C5's last review, S1 and S2): a list shorter than the impl's type parameters seeds the
+    //    leading ones and the arguments bind the rest, where a free generic function's call
+    //    takes its turbofish alone (`concrete_args` in `infer_unresolved_call_expr`), so the two
+    //    forms can disagree (`Pr::tag::<i32>(5)` with a phantom `B` is T150 where
+    //    `tag::<i32>(5)` returns 1040; `Pr::pmk::<i32>(1, 40)` returns 1040 where
+    //    `pmk::<i32>(1, 40)` is refused); and a type argument naming a type parameter of the
+    //    enclosing function or impl resolves to the instance's binding where that binding is
+    //    fully determined (`turbofish_type_args` takes the instance's substitution; LA-1, car
+    //    C8), and stays unresolved, the call refused, where it is not, as on the free path. Remediation defect AF-1, C5
+    //    review 1 (B1, S1): an argument built from a literal after `T` was bound
+    //    (`Bx::un(a, Option::Some(1040))` with `a: i32`) was inferred at the literal's `i64`
+    //    default, and refused in step 3b where its free twin returns 1040; a turbofish there was
+    //    parsed and ignored. Each argument is held to its parameter's type in step 3b.
+    let generic_impl = !sig.impl_type_params.is_empty();
+    let mut bindings: HashMap<String, Type> = if generic_impl && !expr.type_args.is_empty() {
+        sig.impl_type_params
+            .iter()
+            .cloned()
+            .zip(turbofish_type_args(
+                &expr.type_args,
+                &sig.impl_type_params,
+                &[],
+                universe,
+                &tracker.current_instance_subst,
+            ))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let mut typed_args: Vec<TypedExpr> = Vec::new();
     for (i, arg) in expr.args.iter().enumerate() {
-        // PR #132/#135: pin to the formal param type (concrete formals like
-        // `n: i64` narrow a literal; a generic formal `T` is filtered by CF-I1).
-        let expected = sig.params.get(i);
+        let formal = sig.params.get(i);
+        let slot = if generic_impl {
+            formal
+                .map(|formal| apply_subst(formal, &bindings))
+                .filter(|slot| !type_mentions_fn(slot))
+        } else {
+            formal.cloned()
+        };
         let typed = infer_arg_with_expected(
             arg,
-            expected,
+            slot.as_ref(),
             env,
             current_return,
             context,
             tracker,
             diagnostics,
         );
-        // CF-I3: reject a non-fitting literal (the assoc-fn path had only the
-        // arity check below).
-        if let Some(p) = expected
-            && type_is_concrete(p)
-            && matches!(typed.ty, Type::IntLit(_))
-        {
-            diagnostics.push(Diagnostic::error(
-                codes::T071,
-                format!(
-                    "associated function `{type_name}::{}` expected argument #{} of type `{}`, found `{}`",
-                    expr.method,
-                    i + 1,
-                    render_type(p),
-                    render_type(&typed.ty)
-                ),
-                Some(typed.span),
-            ));
+        if generic_impl && let Some(formal) = formal {
+            unify(formal, &typed.ty, &mut bindings);
         }
         typed_args.push(typed);
     }
@@ -1919,7 +2046,7 @@ fn infer_associated_fn_call(
     //    param from the expected type via the return type — the exact
     //    return-type-directed step `infer_call_expr` uses, replicated here
     //    because associated-fn calls do not flow through that path.
-    let mut subst: HashMap<String, Type> = HashMap::new();
+    let mut subst: HashMap<String, Type> = bindings;
     for (formal, actual) in sig.params.iter().zip(typed_args.iter()) {
         unify(formal, &actual.ty, &mut subst);
     }
@@ -1931,8 +2058,8 @@ fn infer_associated_fn_call(
     }
     for p in &sig.impl_type_params {
         if !subst.contains_key(p) {
-            // AG-C2: no annotation / expected type to bind `T` (and turbofish
-            // on an associated fn does not parse) — fail closed.
+            // AG-C2: no turbofish, argument or expected type bound `T` —
+            // fail closed.
             diagnostics.push(Diagnostic::error(
                 codes::T150,
                 format!("could not infer type parameter `{p}` — use turbofish"),
@@ -1945,20 +2072,71 @@ fn infer_associated_fn_call(
     let substituted_params: Vec<Type> = sig.params.iter().map(|p| apply_subst(p, &subst)).collect();
     let substituted_ret = apply_subst(&sig.ret, &subst);
 
-    // CF-C2: the emitted call carries exactly the impl fn's params — never a
-    // synthetic receiver. A delta here is an ICE, not a malformed call to AIR.
-    debug_assert_eq!(
-        typed_args.len(),
-        substituted_params.len(),
-        "CF-C2: associated-fn arg count must equal param count (no receiver prepended)"
-    );
+    // 3b. Remediation defect AF-1 (car C5): hold each argument to its parameter's type by the
+    //     rule a free function's call uses. An impl with no type parameters has concrete
+    //     parameters, as a call resolved to a free function has (`check_resolved_argument`); a
+    //     generic impl's, with its type parameters bound above, are the instance's slots, which a
+    //     generic function's arguments are fitted to (`narrow_argument_to_instance_slot`, which
+    //     also narrows a literal to its slot or refuses it). Before, only the count and an
+    //     integer literal at a concrete parameter were checked (CF-I3, which this subsumes), so a
+    //     `(i64, i64)` passed for `R::take`'s `(i32, i64)` was read at the parameter's offsets
+    //     (171798692840 for 1040) and a `bool` for an `i64` built a module the engine refused.
+    //     Fails closed: the resolved call's code (T071, or its protocol-aware T266, T195 or
+    //     T227) where a free function's argument would get it.
+    let callee_name = format!("{type_name}::{}", expr.method);
+    for (idx, (arg, slot)) in typed_args.iter_mut().zip(&substituted_params).enumerate() {
+        if sig.impl_type_params.is_empty() {
+            check_resolved_argument(&callee_name, idx, slot, arg, universe, diagnostics);
+        } else {
+            narrow_argument_to_instance_slot(
+                &callee_name,
+                idx,
+                arg,
+                slot.clone(),
+                universe,
+                diagnostics,
+            );
+        }
+    }
+    // C5 review 1, B2: a generic impl's function-typed argument is held to its parameter's
+    // effect row as a generic function's is (`bind_and_check_effect_rows`, E001). The instance's
+    // fit compares layouts and never rows, and `type_compatible`, which checks them for an impl
+    // with no type parameters, does not run here: a closure performing `Log` passed for
+    // `f: Fn(i64) -> i64 ! { }` was accepted, where the free generic twin is E001. Fails closed.
+    if generic_impl
+        && let Some((_, method_def, _)) = universe
+            .generic_impl_methods
+            .get(&format!("{}::{}::{}", sig.module, type_name, expr.method))
+    {
+        let row_params = crate::ast::effect_row_param_names(method_def);
+        bind_and_check_effect_rows(
+            method_def,
+            &row_params,
+            &typed_args,
+            universe,
+            expr.span,
+            diagnostics,
+        );
+    }
+
+    // CF-C2: the emitted call carries exactly the call's own arguments, never a synthetic
+    // receiver; the loop above pushes one typed argument per written one, so that holds by
+    // construction and is not asserted. IR-01 class i: a debug assertion here compared the
+    // argument count with the PARAMETER count, which a user's arity error breaks, so the
+    // debug build panicked on user input where the release build reported T131 (above).
 
     // 4. Monomorphize the body (mirror the generic-impl method mono block).
     //    Non-generic impls skip mono: the one-shot emission is already concrete.
     let callee = if !sig.impl_type_params.is_empty() {
+        // IK-1 (car C7): the instance is keyed by the impl's type arguments AND the function's
+        // own, as a method with a receiver is (N5-PRD). Keyed by the impl's alone, `Bx::rd2<U>`
+        // called at two `U`s was one instance, and the first body served the second, whose
+        // argument was read at the first's layout (171798691841000 for 1040). A parameter no
+        // argument bound keys as `error`, an impl's and the function's own alike.
         let type_args: Vec<Type> = sig
             .impl_type_params
             .iter()
+            .chain(&sig.method_type_params)
             .map(|p| subst.get(p).cloned().unwrap_or(Type::Error))
             .collect();
         let qualified_method_key = format!("{}::{}::{}", sig.module, type_name, expr.method);
@@ -1978,7 +2156,25 @@ fn infer_associated_fn_call(
         } else {
             base_mangled
         };
-        if tracker.reserve_specialization(&mangled_callee, expr.span, diagnostics) {
+        // IK-1 (car C8): bound to this impl function as well as its arguments, named as the
+        // receiver path names it, so one function reached both ways stays one generic.
+        let generic = super::super::types::impl_function_label(&sig.qualified_name);
+        if tracker.reserve_specialization(
+            &mangled_callee,
+            &generic,
+            &type_args,
+            expr.span,
+            diagnostics,
+        ) {
+            // The body is checked once: inside a speculation its report is kept until a
+            // real inference uses the instance (`begin_speculation`).
+            let attempt = tracker.begin_creation(&mangled_callee);
+            let mut own = Vec::new();
+            let diagnostics: &mut Vec<Diagnostic> = if attempt.is_some() {
+                &mut own
+            } else {
+                &mut *diagnostics
+            };
             if let Some((_decl, method_def, method_module)) = universe
                 .generic_impl_methods
                 .get(&qualified_method_key)
@@ -1991,6 +2187,20 @@ fn infer_associated_fn_call(
                         format!(
                             "associated function `{type_name}::{}` monomorphization recursion exceeded {} depth",
                             expr.method, MAX_MONOMORPH_DEPTH
+                        ),
+                        Some(expr.span),
+                    ));
+                    tracker.depth -= 1;
+                    tracker.cache.remove(&mangled_callee);
+                } else if tracker.stack_reserve_low() {
+                    // SO-1 (car C7): one more instance body would not fit the checker's stack.
+                    // FAIL DIRECTION: closed (`stack_reserve_low`).
+                    diagnostics.push(Diagnostic::error(
+                        codes::T151,
+                        format!(
+                            "generic instances nest deeper than the type checker's stack holds, \
+                             at depth {}: associated function `{type_name}::{}`",
+                            tracker.depth, expr.method
                         ),
                         Some(expr.span),
                     ));
@@ -2032,26 +2242,33 @@ fn infer_associated_fn_call(
                     // `new`/`with_capacity` call no vec free fn, so this is a
                     // no-op for them (byte-identical). Clone to drop the
                     // immutable `tracker` borrow before the `&mut tracker` arg.
-                    let defining_sigs = tracker.workspace_sigs.get(method_module.as_str()).cloned();
+                    // LG-3: the definer's sigs, `use` scope and ring, as at the
+                    // instance-method site above; a missing definer is an I001.
+                    let defining_sigs =
+                        tracker.definer_sigs(&method_module, expr.span, diagnostics);
                     if inherits_state_backing {
                         tracker.state_mono_depth += 1;
                     }
-                    let method_context = TypeCheckContext::new(
-                        defining_sigs.as_ref().unwrap_or(function_sigs),
-                        actor_sigs,
+                    let method_context =
+                        TypeCheckContext::new(&defining_sigs, actor_sigs, &method_module, universe);
+                    // LG-2/LG-4: own row as the closure fallback; definer published for
+                    // the lift site (see the instance-method site above).
+                    let mono_row = resolve_effect_row(&method_def.effects, universe);
+                    let frame = tracker.enter_instance_scope(
                         &method_module,
-                        universe,
+                        mono_row.clone(),
+                        expr.span,
+                        diagnostics,
                     );
-                    // BUG-5b: governed by the MEET of the definer and every
-                    // resolving scope, published for the lift site (see the
-                    // instance-method site above; same unreachable-fallback rule).
-                    let sigs_module = if defining_sigs.is_some() {
-                        method_module.as_str()
-                    } else {
-                        caller_module
-                    };
-                    let home = tracker.instance_home(&method_module, sigs_module);
-                    let saved_instance_home = tracker.current_instance_home.replace(home.clone());
+                    let saved_instance_definer = tracker
+                        .current_instance_definer
+                        .replace(method_module.clone());
+                    // The types the body writes take the substitution its signature took
+                    // (`resolve_written_type`); restored with the definer below.
+                    let saved_instance_subst = std::mem::replace(
+                        &mut tracker.current_instance_subst,
+                        written_type_subst(&subst),
+                    );
                     let body = check_function_block(
                         &mono_params,
                         &substituted_ret,
@@ -2082,13 +2299,16 @@ fn infer_associated_fn_call(
                         &std::collections::HashSet::new(),
                         super::super::BodyKind::Free,
                     );
-                    tracker.current_instance_home = saved_instance_home;
+                    tracker.current_instance_definer = saved_instance_definer;
+                    tracker.current_instance_subst = saved_instance_subst;
+                    tracker.leave_instance_scope(frame);
                     if inherits_state_backing {
                         tracker.state_mono_depth -= 1;
                     }
-                    // BUG-5b: checked under its governing home (see the
-                    // instance-method site above).
-                    tracker.instance_homes.insert(mangled_callee.clone(), home);
+                    // LG-4: governed by its definer (see the instance-method site above).
+                    tracker
+                        .instance_homes
+                        .insert(mangled_callee.clone(), method_module.clone());
                     tracker.functions.push(TypedFunction {
                         ret_flow: false,
                         name: mangled_callee.clone(),
@@ -2105,7 +2325,7 @@ fn infer_associated_fn_call(
                         // CF-C4: carry the method's declared effect row so the
                         // caller is effect-gated (an effectful constructor like
                         // `with_capacity ! { Alloc }` must require Alloc).
-                        effects: resolve_effect_row(&method_def.effects, universe),
+                        effects: mono_row,
                         body,
                         span: method_def.span,
                     });
@@ -2122,6 +2342,7 @@ fn infer_associated_fn_call(
                 ));
                 tracker.cache.remove(&mangled_callee);
             }
+            tracker.end_creation(attempt, &mangled_callee, own);
         }
         mangled_callee
     } else {
@@ -2151,10 +2372,12 @@ fn infer_cross_module_call_via_methodcall(
     tracker: &mut MonomorphTracker,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> TypedExpr {
-    // Build a synthetic Path: <receiver_module>::<method>
+    // Build a synthetic Path: <receiver_module>::<method>, carrying the turbofish the
+    // parser kept on the method segment so `m::f::<i64>(x)` reaches the call resolver
+    // with its type arguments (LG-1); they were dropped here before.
     let synthetic_callee = crate::ast::Path {
         segments: vec![receiver_module.to_owned(), expr.method.clone()],
-        type_args: Vec::new(),
+        type_args: expr.type_args.clone(),
         span: expr.span,
     };
     let synthetic_call = crate::ast::CallExpr {
@@ -2169,5 +2392,30 @@ fn infer_cross_module_call_via_methodcall(
         context,
         tracker,
         diagnostics,
+    )
+}
+
+/// The hint for a method argument refused under `fills_unknown_part`: the fix is the receiver's
+/// type, given in full where the receiver is bound, and the example follows that type (C4 review
+/// 2, N1): an `Option` and a `Result` each get a binding of their own kind, and any other type is
+/// shown with its unknown parts as `_`, each of which the reader writes out.
+fn receiver_type_hint(receiver: &Type) -> String {
+    let example = if let Type::Named(name, _) = receiver
+        && name == "Option"
+    {
+        "for example `let o: Option<i64> = Option::None;`, then `o.unwrap_or(7)`".to_string()
+    } else if let Type::Named(name, _) = receiver
+        && name == "Result"
+    {
+        "for example `let e: Result<i64, i64> = Err(5);`, then `e.unwrap_or(7)`".to_string()
+    } else {
+        format!(
+            "its type here is `{}`: write each part shown `_` out",
+            render_unknown_parts(receiver)
+        )
+    };
+    format!(
+        "Give the receiver its full type where it is bound ({example}), so the method's \
+         parameters take their types from it."
     )
 }

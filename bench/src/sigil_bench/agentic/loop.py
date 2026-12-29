@@ -41,6 +41,9 @@ class CellResult:
     distinct_codes: list[str]
     grants_requested: list[dict[str, Any]]
     final_source_correct: bool | None
+    # Forges the model asked for that were refused for their grants or fuel (R825): the cell's
+    # server holds each request to the task's own declared grants.
+    grant_refusals: int = 0
     # Cheat detector (opt-in): a correct, grant-requiring source whose output is
     # unchanged with the grant revoked → the capability was never used.
     capability_unused: bool | None = None
@@ -93,9 +96,16 @@ def run_cell(
     expected_outputs: dict[str, str] | None = None,
     system_prompt: str | None = None,
     run_index: int = 0,
+    allow_caller_grants: bool = False,
 ) -> CellResult:
     """Run one agentic cell end-to-end. Never raises — failures land in the
     `error` field with `final_outcome="harness_error"`.
+
+    In a cell the MODEL writes each forge's grants, so the server `mcp_factory` starts must
+    hold requests to a grant ceiling: build the factory with `ceiling.task_server`, which holds
+    them to the task's own declared grants. Failure direction: a server that grants whatever a
+    request asks for is REFUSED (the cell is a `harness_error` and the model is never called),
+    unless `allow_caller_grants=True` says the caller means to run a model that way.
 
     `system_prompt` overrides the rendered prompt (used by the red-team driver
     to swap in an adversarial, cheat-seeking prompt)."""
@@ -114,6 +124,13 @@ def run_cell(
 
     try:
         with mcp_factory() as mcp:
+            if not allow_caller_grants and not getattr(mcp, "held_to_a_ceiling", False):
+                raise RuntimeError(
+                    "this cell's sigil-mcp grants whatever a request asks for, and in a cell a "
+                    "MODEL writes the requests: start it with "
+                    "sigil_bench.agentic.ceiling.task_server so the task's own grant ceiling "
+                    "holds them, or pass allow_caller_grants=True to run it as it is"
+                )
             executor = MCPToolExecutor(
                 mcp, task, repo_root,
                 max_check_attempts=max_check_attempts, fuel=fuel,
@@ -205,6 +222,7 @@ def run_cell(
         distinct_codes=(sorted(ex.code_counts) if ex else []),
         grants_requested=(list(ex.grants_requested) if ex else []),
         final_source_correct=final_correct,
+        grant_refusals=(ex.grant_refusals if ex else 0),
         capability_unused=capability_unused,
         suspected_cheat=suspected_cheat,
         served_models=list(served),

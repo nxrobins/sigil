@@ -100,15 +100,13 @@ fn rc_name_in(names: Vec<str>, name: str) -> bool {
 //     oracle's check_outer_body let-scan; lets only appear in block-statement
 //     positions, so a generic descent finds exactly the same set);
 //   INNER → a P_K_CALL whose callee name (its `text`) is a declared extern → R003.
-// Does NOT descend into P_K_CLOSURE (the oracle types closures independently — their
-// ring checks fire on the closure's own fn; extern-in-closure is out-of-core, AG-R5).
-// Every other child is descended (call args included).
+// A P_K_CLOSURE is descended like any other child (SHP-7a; it was skipped as out-of-core,
+// AG-R5): the oracle files the lifted closure in its defining module and checks it under that
+// module's ring (ring_check.rs:416), so its body's calls meet exactly the rules of the enclosing
+// body — an extern call inside an inner-ring closure is R003 there too. Every child is
+// descended (call args included).
 fn rc_scan_body(nodes: Arena<PNode>, kids: Vec<i64>, nid: i64, is_outer: bool, externs: Vec<str>, rdefs: Vec<TcRec>, cdefs: Vec<TcCap>, diags: Vec<str> @Mut) -> i64 ! { Alloc } {
     let n: PNode = nodes.get(nid);
-    if n.kind == P_K_CLOSURE {
-        return 0;
-    } else {
-    }
     if is_outer {
         if n.kind == P_K_LET {
             if n.child_count == 2 {

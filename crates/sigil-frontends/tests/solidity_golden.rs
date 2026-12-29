@@ -722,6 +722,28 @@ fn sol_enum_cross_enum_comparison_rejects() {
     }
 }
 
+// ── SD-1 (audit of 2026-11-10): the compiler refuses `==`/`!=` on two records, which have no
+// value equality, so a struct comparison must stop here: the frontend refuses it (FE445, the
+// catch-all arm of `require_eq_compatible`) and never emits SIGIL the compiler refuses. An enum
+// compares through its `u256` carrier, a scalar the compiler still compares.
+#[test]
+fn sol_struct_equality_rejects() {
+    for op in ["==", "!="] {
+        let src = format!(
+            "pragma solidity ^0.8.0;\ncontract C {{ struct P {{ uint256 x; uint256 y; }} \
+             function f(P memory p, P memory q) public pure returns (bool) {{ return p {op} q; }} }}"
+        );
+        match sol().translate(&src, "c.sol") {
+            Ok(e) => panic!("a struct `{op}` must reject, not translate:\n{}", e.text),
+            Err(diags) => assert_eq!(
+                diags.iter().map(|d| d.code).collect::<Vec<_>>(),
+                vec![sigil_frontends::codes::FE445_TYPE_MISMATCH_SOL],
+                "comparing two structs with `{op}` must be exactly FE445"
+            ),
+        }
+    }
+}
+
 // ── SOL-DIVERGE: revert() / literal-false require(false)/assert(false) → the divergent trap(). ──
 
 // EX-3 (the headline): a VALUE-returning function whose main path ends in revert() lowers the revert to

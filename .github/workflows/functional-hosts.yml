@@ -1,0 +1,93 @@
+name: Host effect and actor proofs
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  host-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      Z3_VERSION: "4.16.0"
+      Z3_ASSET: "z3-4.16.0-x64-glibc-2.39"
+      Z3_SHA256: "7288c49a5bd6dbafd7b0b0d1f65956b91672da24b08f09242919af159be3418e"
+      Z3_NO_PKG_CONFIG: "1"
+      Z3_SYS_Z3_VERSION: "4.16.0"
+      Z3_SYS_Z3_HEADER: ${{ github.workspace }}/z3-pinned/include/z3.h
+      LIBRARY_PATH: ${{ github.workspace }}/z3-pinned/bin
+      LD_LIBRARY_PATH: ${{ github.workspace }}/z3-pinned/bin
+      RUSTFLAGS: -L ${{ github.workspace }}/z3-pinned/bin
+      SIGIL_Z3_CACHE_VERIFY: always
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - uses: ./.github/actions/setup-lean
+      - name: Install pinned Z3 (official release binary, SHA256-verified)
+        # `sha256sum -c` under `set -euo pipefail`: a hash mismatch fails
+        # BEFORE any file is installed — an unverified library never
+        # enters the link path of the process that defines what the
+        # compiler accepts (ET-Z10). The runner's bundled Z3 is evicted
+        # so no shadow copy can win any resolution path.
+        run: |
+          set -euo pipefail
+          curl -sSfL -o z3.zip "https://github.com/Z3Prover/z3/releases/download/z3-${Z3_VERSION}/${Z3_ASSET}.zip"
+          echo "${Z3_SHA256}  z3.zip" | sha256sum -c -
+          unzip -q z3.zip
+          mv "${Z3_ASSET}" z3-pinned
+          # Ubuntu's libclang needs the versioned name even when bindgen uses
+          # the pinned header. Both names must resolve to this verified object.
+          test -f z3-pinned/bin/libz3.so
+          ln -s libz3.so z3-pinned/bin/libz3.so.4
+          # Evict the runner image's bundled Z3 (header + lib + exe) —
+          # diagnostic listing first so the log shows what was shadowing.
+          echo "--- pre-eviction z3 artifacts on the runner:"
+          ldconfig -p | grep -i libz3 || true
+          ls /usr/local/include/z3*.h /usr/local/lib/libz3* /usr/local/bin/z3 2>/dev/null || true
+          sudo rm -f /usr/local/bin/z3 /usr/local/lib/libz3* /usr/local/include/z3*.h /usr/lib/libz3* /usr/lib/x86_64-linux-gnu/libz3* /usr/include/z3*.h
+          sudo ldconfig
+          python3 -IS - <<'PYTHON'
+          import ctypes
+          import os
+          names = ("libz3.so.4", "libz3.so", os.path.abspath("z3-pinned/bin/libz3.so"))
+          if len({ctypes.CDLL(name)._handle for name in names}) != 1:
+              raise SystemExit("Z3 loader resolved a different library")
+          PYTHON
+          echo "--- pinned Z3:"
+          ./z3-pinned/bin/z3 --version
+          # grep without -q reads all input: under pipefail an early-exiting
+          # grep could SIGPIPE the writer and fail the check spuriously.
+          if ! ./z3-pinned/bin/z3 --version | grep -F "Z3 version ${Z3_SYS_Z3_VERSION} " >/dev/null; then
+            echo "::error::Z3_SYS_Z3_VERSION=${Z3_SYS_Z3_VERSION} does not match the pinned Z3 binary"
+            exit 1
+          fi
+          echo "$PWD/z3-pinned/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - name: Prepare locked build dependencies
+        run: |
+          cargo fetch --locked
+          cargo build --locked --offline --release -p sigil --bin sigil --features solver
+          cargo build --locked --offline --release -p sigil-compiler --features functional-capture --example functional_export
+      - name: Check conditional host models and refusal controls
+        run: |
+          set -euo pipefail
+          mkdir -p var
+          out=var/functional-hosts
+          python3 -ISB tools/effects/host_replay.py "$out"
+          pin=$(sha256sum "$out/manifest.json" | cut -d' ' -f1)
+          python3 -ISB tools/effects/host_replay.py "$out" --inspect-sha256 "$pin"
+          python3 -ISB tools/effects/test_hosts.py "$out" "$pin"
+      - name: Check actor models, serialization and refusal controls
+        run: |
+          set -euo pipefail
+          out=var/functional-actors
+          python3 -ISB tools/effects/actors.py "$out"
+          pin=$(sha256sum "$out/manifest.json" | cut -d' ' -f1)
+          python3 -ISB tools/effects/actors.py "$out" --inspect-sha256 "$pin"

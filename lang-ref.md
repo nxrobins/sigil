@@ -30,6 +30,69 @@ result_ptr * 4294967296 + result_len
 
 Return a negative error code on failure.
 
+A tool may take **capability parameters after the two inputs**, and nothing
+else: that is the whole set of signatures the forge can call (any other
+parameter, another return type, or fewer parameters is `S002`, from
+`compile_tool` and from a single-file `sigil check`, which lists the entry's
+capability types under `entry_caps` in its `--json` output). Each capability parameter is a grant
+the host makes — the forge has no capability table, so the handle the entry
+receives is inert, and the grant is the host's agreement to what the capability
+authorizes:
+
+```sigil
+cap type DeclassifyCT {}
+cap type Declassify {}
+pub fn tool_main(input_ptr: i64, input_len: i64, c: DeclassifyCT, d: Declassify) -> i64 ! { Alloc }
+```
+
+runs only as `sigil forge tool.sigil --grant-cap DeclassifyCT --grant-cap
+Declassify`, one flag per capability TYPE the entry takes, gated in both
+directions (`R822`: a type the entry takes that no flag grants, or a flag for a
+type it does not take). The library executors (`sigil-serve`, `sigil-mcp`) grant
+no entry capabilities, so a tool whose entry takes any is refused there. This is
+how a tool declassifies at all: the two-step `declassify_ct` then `declassify`
+ladder (the Constant-Time Discipline section below) consumes capabilities only
+the host can hand in. Until 2026-10-29 the entry was selected by name alone and
+the runtime filled every parameter past the first with the input length
+(`tests/attack/KNOWN_GAPS.md`).
+
+The entry's **result is declared `@Public`**. A host hands it to its caller with
+no label policy of its own, so an entry declared `-> i64 @Secret` (or
+`@Internal`, `@SecretCT`, `@Flow`) is `S002`, from `compile_tool`, from a
+single-file `sigil check` and from the MCP server's `sigil_check`
+(`sigil run --package` answers `R800`; `sigil check --package` does not check
+the entry yet). A tool that holds a secret computes its result in a helper that
+returns `@Secret` and releases it once, in the entry, with `declassify` and a
+`Declassify` the host grants:
+
+```sigil
+cap type Declassify {}
+
+fn compute(input_ptr: i64 @Secret, input_len: i64 @Secret) -> i64 @Secret ! { Alloc } {
+    let out: i64 @Secret = alloc(input_len);
+    let mut i: i64 @Secret = 0;
+    while i < input_len {
+        let src: i64 @Secret = input_ptr + input_len - 1 - i;
+        let b: i64 @Secret = load8(src);
+        store8(out + i, b);
+        i = i + 1;
+    }
+    return out * 4294967296 + input_len;
+}
+
+pub fn tool_main(input_ptr: i64 @Secret, input_len: i64 @Secret, release: Declassify) -> i64 ! { Alloc } {
+    let result: i64 @Secret = compute(input_ptr, input_len);
+    return declassify(result, release);
+}
+```
+
+runs as `sigil forge tool.sigil --grant-cap Declassify`. `Declassify` is linear
+(one release), and a return under a branch on a secret keeps that branch's label
+(`T001`), which is why the release sits in the entry, outside the helper's loops.
+Labels on the inputs are not part of the rule: they make the checker stricter
+inside the tool. An `@Internal` value from a foreign call may still be returned
+by an entry declared `@Public`.
+
 ## Pure Tool Intrinsics
 
 Pure tools now have three built-in byte intrinsics:
@@ -148,8 +211,9 @@ pub fn tool_main(...) -> i64 ! { FsIO, Alloc, FFI, Unsafe } {
 }
 ```
 
-If `tool_main`'s effect row omits any effect that `fs::read` requires,
-the compiler emits T070 (effect-row mismatch).
+If `tool_main`'s effect row omits `FsIO`, `FFI` or `Unsafe`, all of which
+`fs::read` requires, the compiler emits E001 (undeclared effect required
+by callee).
 
 **Inner-ring exemption.** Inner-ring functions today do NOT have their
 effect rows enforced against callees. This is a known semantic — a
@@ -164,10 +228,12 @@ documenting should still annotate the row explicitly.
 
 Outer-ring stdlib modules (any module declared `#[ring(outer)] #[trusted]`,
 which includes `fs`, `crypto`, `time`, `random`, `http`, `kv`) can only be
-called from a tool whose own module is also `#[ring(outer)] #[trusted]`.
+called from a tool whose own module is also in the outer ring. The usual
+header adds `#[trusted]`, which a module needs to declare its own `extern`
+functions (R008) or to handle `Unsafe`.
 
 ```sigil
-#[ring(outer)] #[trusted] module tool;   // ← required to call fs, http, etc.
+#[ring(outer)] #[trusted] module tool;   // ← the outer ring is required to call fs, http, etc.
 use sigil::fs;
 ```
 
@@ -175,8 +241,14 @@ Without the ring annotation, cross-ring dispatch into an outer-ring fn
 emits R004. The hint always includes the literal `#[ring(outer)] #[trusted]`
 text so the fix is unambiguous.
 
-Inner-ring modules (`json`, `hex_*`, anything with no `#[ring(outer)]`)
-can be called from either ring without escalation.
+The rule holds in both directions. Inner-ring modules (`json`, `abi`, and
+anything else with no `#[ring(outer)]`) can be called only from inner-ring
+code, so an outer-ring tool that calls `json` also gets R004. A `grant` does
+not change this: its closure runs in the caller's ring. For this direction the
+R004 message does not suggest the escalation attributes, since the caller is
+already in the outer ring. It says to remove `#[ring(outer)]`, and `#[trusted]`
+if present, when the module does not need FFI, or else to call only outer-ring
+modules.
 
 ### Catalog of stdlib modules
 
@@ -187,7 +259,7 @@ short version:
 | Module | Ring | Determinism | Notes |
 |---|---|---|---|
 | `fs` | outer | per-FS state | `read`, `write` |
-| `crypto` | outer (sha) / inner (hex) | yes (I3) | `sha256`, `sha512`, `hex_encode`, `hex_decode` |
+| `crypto` | outer | yes (I3) | `sha256`, `sha512`, `hex_encode`, `hex_decode` |
 | `time` | outer | **no** | wall-clock `now_ms` only; may decrease |
 | `random` | outer | **no** | secure entropy via `getrandom` |
 | `http` | outer | per-server | `get`, `post` |
@@ -268,11 +340,14 @@ identical in calling syntax to `alloc`/`load8`/`store8`:
 ```sigil
 ct_eq(a: i64, b: i64) -> bool         // (a ^ b) == 0
 ct_select(c: bool, t: i64, f: i64) -> i64  // f ^ ((t ^ f) & -c)
-ct_lt(a: i64, b: i64) -> bool         // ((a - b) >> 63) & 1
+ct_lt(a: i64, b: i64) -> bool         // signed: sign bit of (a - b) ^ ((a ^ b) & ((a - b) ^ a))
+ct_lt(a: u64, b: u64) -> bool         // unsigned: sign bit of (!a & b) | ((!a | b) & (a - b))
 ```
 
-Each lowers to a fixed sequence of bitwise Wasm instructions (`I64Xor`,
-`I64Sub`, `I64And`, `I64Or`, `I64Eqz`, `I64ShrS` by constant 63). The
+`ct_lt` is exact on every pair; its two operands must share a signedness (one
+`i64` and one `u64` is `T075`). Each lowers to a fixed sequence of bitwise Wasm
+instructions (`I64Xor`, `I64Sub`, `I64And`, `I64Or`, `I64Eqz`, `I64ShrU` by
+constant 63). The
 compiler never emits Wasm `select`, `br_if`, `if`, or `div` opcodes
 inside CT-discipline scope; a regression-guard test
 ([`crates/sigil-compiler/tests/taint_ct_audit.rs`](crates/sigil-compiler/tests/taint_ct_audit.rs))

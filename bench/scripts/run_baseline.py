@@ -39,6 +39,10 @@ from sigil_bench.tasks import load_tasks
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # The 24-task slice used by run-004 (same set the SIGIL table reports).
+# task101/103/105/121 changed on 2026-11-10 (remediation car H3): the SIGIL task now asks for a
+# granted `Declassify` release instead of a @Secret result, so SIGIL results on those four from
+# before and after that date are not comparable. The Python baseline is unaffected: the same
+# function, inputs and expected outputs (byte-identical).
 TASK_IDS = [
     "task001_echo", "task002_reverse", "task004_uppercase", "task011_palindrome",
     "task015_ascii_sum", "task020_rot13", "task021_fibonacci", "task023_dec_to_hex",

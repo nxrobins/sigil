@@ -26,7 +26,7 @@
 //! `docs/specs/type-checker-in-sigil.md` section 2 and exercised by
 //! `crates/sigil-runtime/tests/typecheck_differential.rs`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{
     ast::{Block, Expr, Item, Pattern, Stmt},
@@ -60,6 +60,12 @@ pub(crate) use resolve::apply_subst;
 // operation is accepted via `int_literal_fits`, matching the rest of the
 // compiler), rather than a private re-derivation that could diverge.
 pub(crate) use resolve::type_compatible;
+// SD-1: the lowering of `==` / `!=` classifies its operands with the checker's own
+// classifier and reports a refused one with the checker's own T055 diagnostic.
+pub(crate) use expressions::{incomparable_operands_diagnostic, refused_equality_diagnostic};
+pub(crate) use resolve::{
+    EqualityOperand, NominalTypes, enum_variants_are_fieldless, equality_operand,
+};
 
 // Type-check-time capability expression inference (`restrict`, `split`, and
 // `draw`). This module owns shape checks; AIR capability verification owns
@@ -237,6 +243,70 @@ pub fn check_collecting(
     program: &ResolvedProgram,
     options: &crate::CompileOptions,
 ) -> (TypedProgram, AuthorityRegistry, Vec<Diagnostic>) {
+    // SO-1 (car C7): the checker runs on a stack it provisions, as the parser does
+    // (`parser::on_stack_of`), never on its caller's: a CLI's main thread (8 MiB on Linux and
+    // macOS, 1 MiB on Windows), a test's thread (2 MiB), a request worker's. Its instance
+    // entries measure against this stack and refuse (T151) when its reserve runs low
+    // (`MonomorphTracker::stack_reserve_low`), so a program ends the check with a diagnostic,
+    // never by a signal. This is the one place a `MonomorphTracker` is built.
+    // FAIL DIRECTION: closed. If the OS will not start the thread, this panics, naming the size,
+    // rather than check on a stack of unknown size; a panic inside the check is re-raised on the
+    // caller's thread, never swallowed (ET-Z6 forbids catching one in this crate).
+    // THE HAND-OFF. State scoped to the calling thread does not follow the check onto the
+    // provisioned thread. Every such state the check reads or writes is listed here, with the way
+    // it crosses; one added to the checker is listed here, and carried if it crosses:
+    // - in: the `tracing` dispatcher (trace feature). The caller's subscriber is captured before
+    //   the thread starts and installed on it (`trace::with_caller_dispatch`), or the events the
+    //   check emits (`cross_module_dispatch`, `method_call_reroute`) reach no subscriber
+    //   (`trace_smoke.rs`).
+    // - out: the I16 counter (`COLLECT_FUNCTION_SIGS_CALL_COUNT`), counted on the provisioned
+    //   thread and added to the caller's after the join (`cross_module.rs`); and a panic inside
+    //   the check, re-raised on the caller's thread.
+    // - neither: the solver plant (`PLANT_BACKEND_DISAGREEMENT`, solver feature), read by
+    //   `run_obligation_passes`, which `check_with_warnings` calls after the join, on the caller's
+    //   thread; the taint pass's and the formal check's thread-locals, whose passes run after the
+    //   checker, on the caller's thread; Z3's per-thread context, since the checker calls no Z3;
+    //   `tracing`'s span stack, since the compiler opens no span; and the stack base, which is the
+    //   provisioned thread's by design.
+    let caller_trace = crate::trace::caller_dispatch();
+    std::thread::scope(|scope| {
+        let checker = std::thread::Builder::new()
+            .name("sigil-type-check".to_owned())
+            .stack_size(types::CHECK_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                let base = types::stack_address();
+                crate::trace::with_caller_dispatch(&caller_trace, || {
+                    let checked = check_collecting_on_stack(program, options, base);
+                    (checked, collect_function_sigs_call_count())
+                })
+            })
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the type checker runs only on a stack it provisions, and the OS refused a \
+                     {}-byte thread: {error}",
+                    types::CHECK_STACK_BYTES
+                )
+            });
+        match checker.join() {
+            Ok((checked, sig_collections)) => {
+                // I16: the single-pass counter is per thread, and this check's count is on the
+                // provisioned thread; it is carried to the caller's, where a test reads it.
+                COLLECT_FUNCTION_SIGS_CALL_COUNT
+                    .with(|count| count.set(count.get() + sig_collections));
+                checked
+            }
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+/// `check_collecting`'s work, on the stack it provisions; `stack_base` is where that stack
+/// begins, which every instance entry measures from (SO-1).
+fn check_collecting_on_stack(
+    program: &ResolvedProgram,
+    options: &crate::CompileOptions,
+    stack_base: usize,
+) -> (TypedProgram, AuthorityRegistry, Vec<Diagnostic>) {
     let mut diagnostics = Vec::new();
     let mut modules = Vec::new();
     let mut universe = collect_type_universe(&program.ast);
@@ -296,7 +366,7 @@ pub fn check_collecting(
     // refinement clause of every record.
     validate_refinement_shapes_at_decls(&universe, &mut diagnostics);
 
-    let mut tracker = MonomorphTracker::new();
+    let mut tracker = MonomorphTracker::new(Some(stack_base));
 
     // Phase 5a: build the workspace-wide function-sig index and the
     // module-name → ring lookup BEFORE we start checking bodies, so that
@@ -321,6 +391,27 @@ pub fn check_collecting(
             .module_rings
             .insert(ast_module.name.clone(), ast_module.ring);
     }
+    // IK-1 (car C7, round 2): the names the program's own functions and methods are emitted
+    // under, known before any body is checked, so no instance key can take one, whichever is
+    // written first (`MonomorphTracker::instance_key_holds`, T285). A generic function's or a
+    // generic impl's methods are emitted only as instances, under their keys, so they are not
+    // among them.
+    tracker.declared_function_names = tracker
+        .workspace_sigs
+        .values()
+        .flat_map(|sigs| sigs.values())
+        .filter(|sig| sig.impl_type_params.is_empty() && sig.method_type_params.is_empty())
+        .map(|sig| sig.qualified_name.clone())
+        .collect();
+    // LG-2/LG-3: every module's `use` scope, so an instance body can be re-checked
+    // in its DEFINER's scope (`MonomorphTracker::enter_instance_scope`) whichever
+    // module is being checked when the instance is created.
+    for resolved_module in &program.modules {
+        tracker.module_use_scopes.insert(
+            resolved_module.name.clone(),
+            resolved_module.use_scope.clone(),
+        );
+    }
 
     for resolved_module in &program.modules {
         let Some(ast_module) = program
@@ -340,12 +431,11 @@ pub fn check_collecting(
             continue;
         };
 
-        // Set per-module context for cross-module dispatch.
+        // Set per-module context for cross-module dispatch. An instance body re-checked
+        // while this module is checked swaps both for its DEFINER's and restores them
+        // (`enter_instance_scope` / `leave_instance_scope`, LG-2/LG-3).
         tracker.current_use_scope = resolved_module.use_scope.clone();
         tracker.current_module_ring = ast_module.ring;
-        // BUG-5b round 3: every instance re-checked while this module is checked
-        // resolves names through the scope above, so it joins each instance's meet.
-        tracker.current_scope_module = ast_module.name.clone();
 
         // R006: `#[trusted]` is only meaningful in the outer ring. The trust
         // privilege unlocks `handle Unsafe` (effect_check.rs E002 path) and
@@ -365,6 +455,28 @@ pub fn check_collecting(
             ));
         }
 
+        // R014: an actor cannot be declared in an outer-ring module. `wasm::emit` places an
+        // outer-ring actor's init and handlers in the outer module, and every actor runtime path
+        // bootstraps the inner module alone (`RuntimeHost::bootstrap` is handed `wasm_inner`), so
+        // such an actor compiled and then failed at bootstrap with a missing handler export.
+        // FAIL DIRECTION: closed, at the declaration. It also keeps actor messaging out of the
+        // outer ring at the source, where R009 refuses it again before emission.
+        if matches!(ast_module.ring, crate::ast::Ring::Outer) {
+            for item in &ast_module.items {
+                if let Item::ActorDef(actor) = item {
+                    diagnostics.push(Diagnostic::error(
+                        codes::R014,
+                        format!(
+                            "actor `{}` is declared in outer-ring module `{}`: the actor runtime \
+                             hosts only inner-ring modules, so it could never run",
+                            actor.name, ast_module.name
+                        ),
+                        Some(actor.span),
+                    ));
+                }
+            }
+        }
+
         // I16: clone from workspace_sigs instead of recomputing. The
         // clone is bounded and cheap; the work we're saving is
         // collect_function_sigs's per-fn type resolution.
@@ -374,6 +486,7 @@ pub fn check_collecting(
             .cloned()
             .unwrap_or_default();
         let mut functions = Vec::new();
+        let mut externs = Vec::new();
         let context =
             TypeCheckContext::new(&function_sigs, &actor_sigs, &ast_module.name, &universe);
 
@@ -834,6 +947,12 @@ pub fn check_collecting(
                             Some(def.span),
                         ));
                     }
+                    // Recorded for the ring pass, which holds the declaration to this
+                    // module's trust (R008); a declaration has no body to type here.
+                    externs.push(TypedExternDecl {
+                        name: def.name.clone(),
+                        span: def.span,
+                    });
                 }
                 Item::FnDef(_) // generic fns — compiled on-demand during monomorphization
                 | Item::UseDecl(_)
@@ -880,85 +999,48 @@ pub fn check_collecting(
             trusted: ast_module.trusted,
             span: resolved_module.span,
             functions,
+            externs,
         });
     }
 
-    // Drain monomorphized outputs: lifted closures into the module that
-    // DEFINED them, generic instances into `modules[0]` (see SCOPE below).
+    // Every body is checked: close the speculation bookkeeping (fails closed).
+    tracker.finish_speculations(&mut diagnostics);
+
+    // Drain monomorphized outputs. Three things are decided for an instance, and they
+    // are three different things (LG-5, `docs/specs/lexical-generics.md`):
     //
-    // Lambda-lifted closures and monomorphized functions carry a module-qualified
-    // name (`{module}::__closure_{id}` — see `expressions.rs`), so the definer is
-    // recoverable from the name. Routing by it is load-bearing in two independent
-    // ways; the previous `modules.first_mut()` broke both by attributing every
-    // lifted function to an unrelated module:
+    //   * SCOPE — where its body's names resolve — is its DEFINER's, fixed at the
+    //     re-check (`calls.rs`, `methods.rs`: the definer's sigs, `use` scope and ring).
+    //   * GOVERNANCE — the ring and trust the security walks run under — is the
+    //     definer's too, recorded in `instance_homes` at every instance push and every
+    //     lambda-lift inside one, and read through `TypedProgram::governing_context`.
+    //   * FILING — which `TypedModule` carries the function — decides its position in
+    //     the global `FuncId` basis (`air::lower` flattens the modules in order) and the
+    //     wasm RING it is emitted into (`air::lower` stamps the filing module's ring).
+    //     Filing decides nothing about checking, and follows the two rules below.
     //
-    //   1. SECURITY (fail-open). `check_effects` skips `Ring::Inner` modules and
-    //      passes `module.trusted` as the E002 authority. With the offending
-    //      closure filed under module[0], the ring and trustedness it was checked
-    //      under were decided by whichever module happened to sort first — so an
-    //      inner-ring module anywhere in the project exempted EVERY lifted closure
-    //      in the program from effect checking (verified: the E001 leak vanished).
-    //   2. CODEGEN (ICE). The closure's signature is registered in its own
-    //      module's type section, so emitting it from a different module hit
-    //      `ICE: call_indirect signature not found in type map` in `wasm.rs`.
+    // Lambda-lifted closures file into the module their name prefix names
+    // (`{module}::__closure_N`, `expressions.rs`). For a closure lifted inside an
+    // instance body that is the definer, whose ring is the instance's ring. Longest-prefix
+    // match, because a name may contain further `::` segments (`app::Type::method$...`)
+    // and a plain `rfind` would mis-attribute it; a prefix naming no module keeps the
+    // historical destination (0), which only a hand-built name can reach. (PR #654 made
+    // this the rule for closures because filing then decided the ring and trust the walks
+    // ran under; it no longer does, but the prefix is still where a closure's signature
+    // and MONO order live.)
     //
-    // SCOPE: lambda-lifted CLOSURES only — for FILING. Monomorphized generic
-    // instances keep their historical destination (`modules[0]`): their
-    // emission order is pinned by the SH-MONO self-hosting differential
-    // (`monomorph_differential.rs`), which the self-hosted shadow reproduces
-    // instance-for-instance, and the certified selfhost compile carries the
-    // ambient stdlib (`vec`, `option`, `strings`, ...) as SEPARATE modules, so
-    // re-homing their instances reorders the FuncId basis and moves every
-    // certified-artifact byte pin (measured: `pin_certified_artifact_digest`,
-    // `seed_is_the_oracle_emit_of_the_certified_source`,
-    // `ag6_5_with_driver_byte_capstone` all fail on a re-homing drain).
-    //
-    // #654's "no security benefit" for instances was FALSE (BUG-5b): filing
-    // decided what ring and trust `check_effects` / `check_rings` ran under,
-    // so an inner-ring `modules[0]` exempted an outer-ring generic's instance
-    // from the effect walk (an `! {}` instance reaching `! { NetIO }`, or an
-    // FFI chain behind an empty `tool_main` row, compiled clean and was
-    // certified — E001 escaped) and from the outer-ring cap rules (an
-    // instance owning a cap, or returning a cap-reference type, escaped R001
-    // / R002), an outer `modules[0]` let an inner generic's instance call an
-    // extern past R003, and a trusted `modules[0]` lent its E002 authority to
-    // an untrusted definer's `handle Unsafe`. Every one of those is pinned in
-    // `tests/effect_ring_routing.rs` beside its non-generic twin. Re-homing
-    // instances would have closed them, but moves the certified bytes (SCOPE
-    // above), so the fix separates CHECKING from FILING instead:
-    // `instance_homes` records each instance's governing home at its push
-    // (`calls.rs`, `methods.rs`), rides on `TypedProgram`, and both walks
-    // resolve it through `TypedProgram::governing_context`. The home is
-    // recorded rather than recovered from the name because a free-fn instance
-    // is named after the CALLING module: a `use`-imported generic's instance
-    // would otherwise be checked under the caller's trust alone, and an
-    // untrusted module's `handle Unsafe` body would pass E002 from a trusted
-    // caller. Round 2 extends the recording to every closure lambda-lifted
-    // WHILE an instance body is re-checked (`expressions.rs`,
-    // `MonomorphTracker::current_instance_home`): those carry the caller's
-    // prefix too, so the prefix re-home below filed AND checked them under the
-    // caller — wrapping the `handle Unsafe` in a closure defeated the routing.
-    // Round 3 makes the home the MEET of the definer and every module whose
-    // scope resolved names in the re-checked body (a free-fn body resolves in
-    // the caller's scope, and every body consults the checked module's `use`
-    // scope): the definer ALONE was fail-open in the other direction. The
-    // re-home itself is unchanged: filing stays with the prefix module, whose
-    // type section holds the closure's signature.
-    //
-    // What filing still decides: the wasm ring an instance is EMITTED into
-    // (`air::lower` takes it from the filing module). An outer-ring generic's
-    // instance with an inner `modules[0]` therefore still lands in the inner
-    // wasm module, and its outer caller's lowered call crosses rings. That call
-    // has no per-ring index, so `ring_check::check_air_ring_placement` refuses
-    // the program with R007 before emission (SR-018) — fail-closed, even when
-    // the governing meet accepts the instance. The fix here closes the
-    // CHECK-side exemption; it does not claim placement, and emitting instances
-    // into their governing ring is issue #768.
-    //
-    // Longest-prefix match, because a name may contain further `::` segments
-    // (e.g. `app::Type::method$...`) and a plain `rfind` would mis-attribute it.
-    // A name matching no module keeps the historical destination rather than
-    // being dropped.
+    // Monomorphized instances file into the FIRST module whose ring is the definer's.
+    // In a single-ring program that is `modules[0]`, their historical destination, so
+    // the emission order the SH-MONO differential (`monomorph_differential.rs`, MONO-0)
+    // and the certified selfhost bytes pin is unchanged (LG-6). In a two-ring program
+    // the instance lands in its definer's ring — the ring of every caller R004 admits
+    // (LG-1) — so the lowered call never crosses rings and
+    // `ring_check::check_air_ring_placement` (R007) is the backstop it was built as,
+    // reachable from source only through a lowering-inserted call (#772); the refusal
+    // of every same-ring generic call behind a first module of the other ring (#768,
+    // SR-018's bound) is lifted here. An instance with no recorded definer, or a
+    // definer naming no module, is an I001 ICE, filed in module 0 so the error path
+    // still exposes a program (NC1) — never placed silently.
     let instance_homes = std::mem::take(&mut tracker.instance_homes);
     for func in tracker.functions {
         let owner = if func.name.contains("::__closure_") {
@@ -970,7 +1052,27 @@ pub fn check_collecting(
                 .map(|(idx, _)| idx)
                 .unwrap_or(0)
         } else {
-            0
+            let definer_ring = instance_homes
+                .get(&func.name)
+                .and_then(|definer| modules.iter().find(|md| md.name == *definer))
+                .map(|md| md.ring);
+            match definer_ring {
+                Some(ring) => modules.iter().position(|md| md.ring == ring).expect(
+                    "the definer is a module of this program, so its ring has a first module",
+                ),
+                None => {
+                    diagnostics.push(Diagnostic::error(
+                        codes::I001,
+                        format!(
+                            "internal compiler error: monomorphized instance `{}` records no \
+                             defining module of this program",
+                            func.name
+                        ),
+                        Some(func.span),
+                    ));
+                    0
+                }
+            }
         };
         if let Some(module) = modules.get_mut(owner) {
             module.functions.push(func);
@@ -1018,7 +1120,7 @@ pub fn check_collecting(
                 (name, sigs)
             })
             .collect(),
-        // BUG-5b: the governing home of every monomorphized instance, for the effect
+        // LG-4: the defining module of every monomorphized instance, for the effect
         // and ring walks (see the drain above and `TypedProgram::governing_context`).
         instance_homes: instance_homes.into_iter().collect(),
     };
@@ -1062,6 +1164,14 @@ pub fn check_with_warnings(
     program: &ResolvedProgram,
     options: &crate::CompileOptions,
 ) -> Result<(TypedProgram, AuthorityRegistry, Vec<Diagnostic>), Vec<Diagnostic>> {
+    check_with_refinements(program, options, crate::compiler::RefinementMode::Standard)
+}
+
+pub(crate) fn check_with_refinements(
+    program: &ResolvedProgram,
+    options: &crate::CompileOptions,
+    mode: crate::compiler::RefinementMode,
+) -> Result<(TypedProgram, AuthorityRegistry, Vec<Diagnostic>), Vec<Diagnostic>> {
     // NB: `check_collecting` returns the TypedProgram (bound to `typed`); the
     // `program: &ResolvedProgram` parameter stays live for the v2 pass below.
     let (mut typed, authority_registry, mut diagnostics) = check_collecting(program, options);
@@ -1075,7 +1185,7 @@ pub fn check_with_warnings(
     // program. Running after structural failures preserves mixed-error reporting;
     // `check_collecting` deliberately has not applied the IntLit post-pass yet.
     let discharged =
-        crate::type_check_v2::run_obligation_passes(program, &typed, &authority_registry);
+        crate::type_check_v2::run_with_mode(program, &typed, &authority_registry, mode);
     // Append refinement diagnostics after the structural stream. Structural
     // diagnostics use semantic emission order rather than span order, and callers
     // may inspect the first diagnostic. The refinement walk is deterministic, so
@@ -1174,8 +1284,11 @@ pub fn collect_function_sigs_call_count() -> usize {
 
 // --- Closure capture analysis: recursive free variable detection ---
 
-pub(super) fn find_free_vars(block: &Block, bound_init: &HashSet<String>) -> HashSet<String> {
-    let mut free = HashSet::new();
+/// The names a block reads but does not bind. A `BTreeSet`, so iteration is in name order:
+/// `infer_closure_expr` lays a closure's `__env` out in this order, and a hashed set handed
+/// a closure with two or more captures different Wasm bytes on every compile (SHP-P0).
+pub(super) fn find_free_vars(block: &Block, bound_init: &HashSet<String>) -> BTreeSet<String> {
+    let mut free = BTreeSet::new();
     let mut bound = bound_init.clone();
 
     for stmt in &block.statements {
@@ -1259,8 +1372,8 @@ pub(super) fn find_free_vars(block: &Block, bound_init: &HashSet<String>) -> Has
 }
 
 #[allow(clippy::collapsible_if)]
-fn find_free_vars_in_expr(expr: &Expr, bound: &HashSet<String>) -> HashSet<String> {
-    let mut free = HashSet::new();
+fn find_free_vars_in_expr(expr: &Expr, bound: &HashSet<String>) -> BTreeSet<String> {
+    let mut free = BTreeSet::new();
     match expr {
         Expr::Path(p) => {
             if let Some(root) = p.path.segments.first() {

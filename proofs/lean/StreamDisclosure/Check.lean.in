@@ -1,0 +1,41 @@
+import StreamDisclosure.ReadBoundary
+import StreamCursor.Witness
+open StreamCursor StreamLine StreamController StreamBudget
+
+def main : IO Unit := do
+  let mut changed := 0
+  let mut hidden := 0
+  let mut reveals := 0
+  let mut eof := 0
+  let mut after := 0
+  let mut denied := 0
+  let mut tested := 0
+  for line in ← IO.FS.lines "plans.tsv" do
+    let some ns := Words.numbers line | throw (IO.userError "numbers")
+    let some (p,b,xs,cs) := Words.parse ns | throw (IO.userError "grammar")
+    let run := fun input => session Evidence.line .wasm p b input cs
+    let a := run xs
+    let read := xs.take a.handles.rd
+    if a.handles.rd < xs.length then
+      for ys in [read,read++[0,10,255],read++List.replicate (xs.length+1) 42] do
+        unless a == run ys do throw (IO.userError "tail")
+        hidden := hidden + 1
+    else
+      if a != run (xs++[255]) then eof := eof+1
+    if !(decide (gate p)) then
+      unless run [] == run (xs ++ [0,10,255]) do throw (IO.userError "denial")
+      denied := denied + 1
+    let pre := through xs
+    if pre.length < a.handles.rd then
+      let ys := pre ++ ((xs.drop pre.length).map fun x => x+1)
+      let z := run ys
+      unless z != a && z.handles.output == a.handles.output do
+        throw (IO.userError "read ahead")
+      after := after+1
+    for ys in [[],xs.reverse,xs.map (fun x => x+1),xs++[255],xs.take (xs.length/2),[10,13]] do
+      let z := run ys
+      unless (z == a) == (ys.take z.handles.rd == read) do throw (IO.userError "iff")
+      if z != a then reveals := reveals+1
+      if ys != xs then changed := changed+1
+      tested := tested+1
+  IO.println [tested,changed,reveals,hidden,after,eof,denied]

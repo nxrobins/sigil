@@ -306,10 +306,10 @@ pub(super) fn collect_type_universe(program: &crate::ast::Program) -> TypeUniver
         enums: HashMap::new(),
         enum_variant_refinements: HashMap::new(),
         enum_variant_field_names: HashMap::new(),
-        generic_fns: HashMap::new(),
+        generic_fns: std::collections::BTreeMap::new(),
         generic_impl_methods: HashMap::new(),
         authority_registry: AuthorityRegistry::default(),
-        extern_fns: std::collections::HashSet::new(),
+        extern_fns: HashMap::new(),
         effect_registry: {
             let mut reg = EffectRegistry::default();
             reg.register("FFI"); // built-in
@@ -496,12 +496,16 @@ pub(super) fn collect_type_universe(program: &crate::ast::Program) -> TypeUniver
                     }
                 }
                 Item::FnDef(def) if !def.type_params.is_empty() => {
-                    // Keyed by BARE name program-wide: a later module's generic of the
-                    // same name replaces an earlier one (pre-existing; the drain and the
-                    // effect/ring walks key on whichever definer is recorded here).
+                    // Keyed by DEFINING module, then bare name (LG-1): two modules may
+                    // each define a generic of the same name, and the call resolver
+                    // reaches one only through the caller's scope. A duplicate within
+                    // one module is N002 at name resolution, so the inner insert never
+                    // replaces a different definition.
                     universe
                         .generic_fns
-                        .insert(def.name.clone(), (module.name.clone(), def.clone()));
+                        .entry(module.name.clone())
+                        .or_default()
+                        .insert(def.name.clone(), def.clone());
                 }
                 // PR D: register every method that needs dispatch-time
                 // monomorphization for later body re-checking. A method needs it
@@ -568,7 +572,15 @@ pub(super) fn collect_type_universe(program: &crate::ast::Program) -> TypeUniver
                     }
                 }
                 Item::ExternFnDecl(def) => {
-                    universe.extern_fns.insert(def.name.clone());
+                    // Keyed by QUALIFIED name, the form a resolved call's
+                    // `FunctionSig::qualified_name` carries (see the extern arm of
+                    // `collect_function_sigs`). Keying by the bare name made a module's
+                    // own `fn fs_read` an FFI call whenever ANY module declared an extern
+                    // of that name. The value is the DECLARED name, which names the
+                    // `ExternCall` and so the host import (`calls.rs`).
+                    universe
+                        .extern_fns
+                        .insert(format!("{}::{}", module.name, def.name), def.name.clone());
                 }
                 Item::TraitDef(def) => {
                     // PR-3a: register the trait contract. Method param/return

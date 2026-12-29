@@ -70,3 +70,39 @@ fn enum_variant_ctor_not_hijacked() {
         compile_tool(&src).err()
     );
 }
+
+// IR-01 class i: `C::new(0)` where `new` takes no argument. The release build
+// reported T131; the debug build hit the CF-C2 `debug_assert_eq!` (written to
+// catch a receiver prepended to an associated call) before returning it — a
+// panic on user input, and through `sigil-mcp` the end of the server. Both
+// builds now report exactly T131. The audit's class-i input, verbatim.
+#[test]
+fn assoc_fn_called_with_an_extra_argument_is_t131() {
+    let src = "module m;\nrecord C { x: i64 }\nimpl C {\n    pub fn new() -> C { return C { x: 0 }; }\n}\nfn f() -> i64 {\n    let c = C::new(0);\n    return 0;\n}\n";
+    let codes = sigil_test_utils::pipeline::compile_module_codes(src);
+    assert_eq!(codes, ["T131"], "an extra argument to `C::new`");
+}
+
+// The other direction: a missing argument is the same T131.
+#[test]
+fn assoc_fn_called_with_a_missing_argument_is_t131() {
+    let src = tool(
+        "record R { x: i64 }\nimpl R { pub fn of(v: i64) -> R { return R { x: v }; } }",
+        "    let r = R::of();\n    return 0 - r.x;",
+    );
+    let codes = sigil_test_utils::pipeline::compile_tool_codes(&src);
+    assert_eq!(codes, ["T131"], "a missing argument to `R::of`");
+}
+
+// Widening: the same assertion sat on the GENERIC-impl path too (`B::make(1)` for
+// `impl B<T> { pub fn make() -> B<T> }`) — a debug-build panic on main.
+#[test]
+fn generic_assoc_fn_called_with_an_extra_argument_is_t131() {
+    let src = "module m;\nrecord B<T> { v: T }\nimpl B<T> { pub fn make() -> B<T> { return B { v: 0 }; } }\nfn f() -> i64 { let b: B<i64> = B::make(1); return 0; }\n";
+    let codes = sigil_test_utils::pipeline::compile_module_codes(src);
+    assert_eq!(
+        codes,
+        ["T131"],
+        "an extra argument to the generic `B::make`"
+    );
+}

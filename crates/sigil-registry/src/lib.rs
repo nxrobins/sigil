@@ -437,4 +437,22 @@ mod tests {
             .expect("the record must survive the update");
         assert_eq!(after.fuel_consumed, Some(42_000));
     }
+
+    /// RUSTSEC-2026-0459 (CVE-2026-119375): SQLite before 3.54.0 can return
+    /// uninitialized page-cache memory to queries on a database opened beside
+    /// a `-wal` file of a different page size. The supply-chain lane's
+    /// `cargo audit` judges the LOCKED `libsqlite3-sys` version; this judges
+    /// the SQLite the binary actually LINKED, which the lockfile cannot see
+    /// once `bundled` is dropped for a system library of any age. Fails
+    /// closed: any linked SQLite below the first fixed release reds the lane.
+    #[test]
+    fn linked_sqlite_is_new_enough_to_carry_the_rustsec_2026_0459_fix() {
+        const FIRST_FIXED_SQLITE: i32 = 3_054_000;
+        assert!(
+            rusqlite::version_number() >= FIRST_FIXED_SQLITE,
+            "linked SQLite {} predates 3.54.0, the first release with the \
+             CVE-2026-119375 fix (RUSTSEC-2026-0459)",
+            rusqlite::version()
+        );
+    }
 }

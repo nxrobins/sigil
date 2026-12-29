@@ -3,12 +3,10 @@
 //! Provides a sandboxed, one-shot execution environment with fuel metering
 //! and no actor/message/capability infrastructure.
 
-use std::{
-    fmt,
-    io::Read,
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+#[cfg(feature = "functional-pilot")]
+pub mod pilot;
+
+use std::{fmt, io::Read, time::Duration};
 
 use wasmtime::{
     Caller, Config, Engine, Error as WasmtimeError, Linker, Module, Result as WasmtimeResult,
@@ -45,8 +43,18 @@ const MAX_MEMORY_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 /// never calls that import would otherwise loop forever, since the engine had
 /// no fuel/epoch limit at all (finding P1/P2). Wasmtime charges ~1 fuel per
 /// executed operation, so this bounds total executed instructions. Sized far
-/// above any legitimate tool's instruction count.
+/// above any ordinary tool's instruction count; the one legitimate run past it,
+/// the composed self-hosted compiler compiling its own source, carries a budget
+/// of its own (`execute_ephemeral_with_budgets`).
 const MAX_WASM_FUEL: u64 = 10_000_000_000;
+/// Hard ceiling for a caller-supplied per-call wasmtime fuel budget (100 G instructions).
+/// SELF-4, fuel side: `execute_ephemeral_with_budgets` exists so the composed self-hosted
+/// compiler can run under a raised backstop WITHOUT widening `MAX_WASM_FUEL` for every other
+/// caller — its self-compile executed 9.53 G wasm instructions at SHP-5c-1 (measured
+/// 2026-10-07: 95% of the default), so any growth of its source tripped the default backstop
+/// with a trap indistinguishable from a hostile loop. The budget itself must not become an
+/// unbounded wall-remover: a request above this ceiling is rejected loudly, never clamped.
+const MAX_WASM_FUEL_BUDGET: u64 = 100_000_000_000;
 /// Per-socket connect/read/write timeout for blocking HTTP shims.
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Whole-request timeout for blocking HTTP shims.
@@ -110,9 +118,38 @@ pub struct ToolResult {
 /// Errors that can occur during ephemeral tool execution.
 #[derive(Debug, Clone)]
 pub enum ToolError {
-    FuelExhausted { consumed: u64 },
-    Trapped { message: String },
+    FuelExhausted {
+        consumed: u64,
+    },
+    Trapped {
+        message: String,
+    },
     NoEntryPoint,
+    /// The entry takes fewer than the two input parameters, so the forge has
+    /// nothing to call it with (the compiler refuses such a `tool_main` as
+    /// S002; this is the runtime's own check on a module compiled elsewhere).
+    EntryArity {
+        params: usize,
+    },
+    /// The entry takes `params - 2` parameters past the inputs — capabilities,
+    /// to the compiler — and they are not granted by TYPE NAME. The host stated
+    /// that the entry takes `declared` (`sigil_compiler::tool_entry_capabilities`,
+    /// in parameter order; nothing when it stated none, as `execute_ephemeral`
+    /// does) and granted `granted` capabilities (`IoGrants::caps`); `ungranted`
+    /// and `unrequested` are the two directions of the name comparison
+    /// (`IoGrants::entry_caps_mismatch`). Fail closed unless the entry takes
+    /// exactly the stated parameters and the grants name exactly the stated
+    /// types: every such parameter is a handle the host must have agreed to by
+    /// name, and none is filled in on the entry's behalf. Until 2026-11-10 only
+    /// the counts were compared, so a grant of any type filled any capability
+    /// parameter (HB-01).
+    EntryCapsUngranted {
+        params: usize,
+        granted: usize,
+        declared: Vec<String>,
+        ungranted: Vec<String>,
+        unrequested: Vec<String>,
+    },
 }
 
 impl fmt::Display for ToolError {
@@ -122,7 +159,39 @@ impl fmt::Display for ToolError {
                 write!(f, "tool exhausted fuel budget after {consumed} units")
             }
             Self::Trapped { message } => write!(f, "tool trapped: {message}"),
-            Self::NoEntryPoint => write!(f, "no tool_main entry point found"),
+            Self::NoEntryPoint => write!(
+                f,
+                "no tool_main entry point found: no export, or more than one, is named `<module>__tool_main`"
+            ),
+            Self::EntryArity { params } => write!(
+                f,
+                "tool_main takes {params} parameter(s); the forge entry takes the input pointer and the input length"
+            ),
+            Self::EntryCapsUngranted {
+                params,
+                granted,
+                declared,
+                ungranted,
+                unrequested,
+            } => {
+                let takes = params.saturating_sub(2);
+                if takes == declared.len() {
+                    write!(
+                        f,
+                        "tool_main's capability parameters are not granted by type name: it takes [{}], and of the {granted} grant(s) none names [{}] and [{}] name types it does not take",
+                        declared.join(", "),
+                        ungranted.join(", "),
+                        unrequested.join(", ")
+                    )
+                } else {
+                    write!(
+                        f,
+                        "tool_main takes {takes} parameter(s) past its two inputs, capabilities the host must grant by type name, and the host stated {} type(s) for them ([{}]); {granted} were granted",
+                        declared.len(),
+                        declared.join(", ")
+                    )
+                }
+            }
         }
     }
 }
@@ -258,6 +327,11 @@ fn alloc_from_bump(
 fn get_guest_memory_and_bump(
     caller: &mut Caller<'_, EphemeralData>,
 ) -> Result<(wasmtime::Memory, wasmtime::Global), String> {
+    // Only the export identities are cached. Allocation reads the live global
+    // and memory size through these handles, including after memory.grow.
+    if let Some(handles) = caller.data().guest_handles {
+        return Ok(handles);
+    }
     let memory = match caller.get_export("memory") {
         Some(wasmtime::Extern::Memory(memory)) => memory,
         _ => return Err("no memory export".into()),
@@ -266,6 +340,7 @@ fn get_guest_memory_and_bump(
         Some(wasmtime::Extern::Global(global)) => global,
         _ => return Err("no BUMP_PTR export".into()),
     };
+    caller.data_mut().guest_handles = Some((memory, bump_global));
     Ok((memory, bump_global))
 }
 
@@ -279,6 +354,55 @@ fn kv_key_path(root: &std::path::Path, key: &[u8]) -> std::path::PathBuf {
     let mut name: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     name.push_str(".kv");
     root.join(name)
+}
+
+/// Publish `value` as the kv file `final_path` atomically: write it to a temporary file of this
+/// put's own beside the final one, then rename that over the final name, so a concurrent reader
+/// sees the old value or the new one, never a torn write (`docs/kv-runtime-capability.md`). Each
+/// put gets a fresh name, `<final>.<pid>.<n>.tmp`, created with `create_new`, so no put ever
+/// opens another's file (nor follows a link planted at the name), and the name never ends in
+/// `.kv`, so it is never taken for a key's file. On any failure the put tries to remove its
+/// temporary file; one it cannot remove stays, like a crashed put's, and is never read as a value.
+/// Until 2026-11-10 every put of one key wrote the one file
+/// `<final>.kv.tmp`, so concurrent puts interleaved their bytes in it and the loser's rename
+/// failed (HB-04).
+fn kv_publish(final_path: &std::path::Path, value: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+    let file_name = final_path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("kv path has no file name"))?
+        .to_string_lossy()
+        .into_owned();
+    // Bounded: a fresh name is taken only by a file a crashed run left behind under this
+    // process id and counter. Fails closed (500) rather than retrying forever.
+    for _ in 0..16 {
+        let n = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
+        let temporary =
+            final_path.with_file_name(format!("{file_name}.{}.{n}.tmp", std::process::id()));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let written = file.write_all(value);
+        drop(file);
+        let published = written.and_then(|()| std::fs::rename(&temporary, final_path));
+        if published.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        return published;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free kv temporary file name",
+    ))
 }
 
 fn parse_http_url(url: &str, grants: &IoGrants, method: HttpMethod) -> Result<String, u32> {
@@ -849,6 +973,13 @@ fn write_to_guest(
 /// being dropped at the end of `execute_ephemeral`: state cannot leak
 /// across calls.
 struct EphemeralData {
+    // Resolved lazily, including when a module allocates in its start function.
+    // This Store admits exactly one Instance (see store_data's instance limit), so
+    // the exports cannot change identity before these typed handles are dropped.
+    // Keep this cache out of the process-wide compiled-module cache. Never cache
+    // raw addresses, memory capacity or the mutable BUMP_PTR value: guest growth
+    // and heap rewinds must remain visible to every allocator and FFI call.
+    guest_handles: Option<(wasmtime::Memory, wasmtime::Global)>,
     fuel_remaining: u64,
     /// Set by the `fuel_decrement` shim when a decrement is refused because the
     /// declared budget is exhausted. The shim then raises a wasmtime trap, so the
@@ -872,6 +1003,7 @@ struct EphemeralData {
 
 fn store_data(fuel_budget: u64, grants: &IoGrants, memory_budget: usize) -> EphemeralData {
     EphemeralData {
+        guest_handles: None,
         fuel_remaining: fuel_budget,
         fuel_exhausted: false,
         random_state: grants.seeded_random(),
@@ -885,8 +1017,8 @@ fn store_data(fuel_budget: u64, grants: &IoGrants, memory_budget: usize) -> Ephe
     }
 }
 
-/// Compile `wasm_bytes` to a wasmtime `(Engine, Module)`, reusing the most
-/// recently compiled pair when the bytes are byte-identical.
+/// Compile `wasm_bytes` to a wasmtime `(Engine, Module)`, reusing a previously
+/// compiled pair when the bytes are byte-identical.
 ///
 /// Cranelift-compiling a multi-MB module costs ~seconds. The self-hosted
 /// differential test suites call `execute_ephemeral` with the SAME merged tool
@@ -897,26 +1029,25 @@ fn store_data(fuel_budget: u64, grants: &IoGrants, memory_budget: usize) -> Ephe
 /// `Store`/`Instance`/`Linker`, so execution stays fully ephemeral (no state
 /// leaks across calls — only the read-only compiled code is shared).
 ///
-/// Bounded to a SINGLE entry (replaced when the bytes differ) so a long-lived
-/// host that runs many distinct tools cannot grow this cache without bound.
+/// Bounded to [`crate::module_cache::MODULE_CACHE_CAPACITY`] entries so a
+/// long-lived host that runs many distinct tools cannot grow this cache without
+/// bound; `module_cache.rs` records why it holds more than one and why compiles
+/// run outside the global lock.
 fn engine_and_module(wasm_bytes: &[u8]) -> Result<(Engine, Module), ToolError> {
-    /// The single cached entry: the exact wasm bytes plus the compiled pair.
-    type CachedModule = (Vec<u8>, Engine, Module);
-    static CACHE: OnceLock<Mutex<Option<CachedModule>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut slot = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((bytes, engine, module)) = slot.as_ref()
-        && bytes.as_slice() == wasm_bytes
-    {
-        return Ok((engine.clone(), module.clone()));
-    }
+    static CACHE: crate::module_cache::ModuleCache<(Engine, Module)> =
+        crate::module_cache::ModuleCache::new(crate::module_cache::MODULE_CACHE_CAPACITY);
+    // A cache hit is safe: only modules that passed every check below are
+    // stored, and the key is the entire original input, including all custom
+    // sections.
+    CACHE.get_or_compile(wasm_bytes, || compile_checked(wasm_bytes))
+}
+
+/// The uncached compile behind [`engine_and_module`]: parse, check the host
+/// profile, and compile on a fuel-metered engine.
+fn compile_checked(wasm_bytes: &[u8]) -> Result<(Engine, Module), ToolError> {
     // Preserve Module::new's legacy support for WAT as well as binary Wasm.
     // Inspect the exact normalized binary that will be compiled, so text is
     // neither accidentally rejected nor a way to hide host requirements.
-    // A cache hit above is safe: only checked modules are inserted below, and
-    // the key is the entire original input, including all custom sections.
     let binary = wat::parse_bytes(wasm_bytes).map_err(|error| ToolError::Trapped {
         message: error.to_string(),
     })?;
@@ -942,7 +1073,6 @@ fn engine_and_module(wasm_bytes: &[u8]) -> Result<(Engine, Module), ToolError> {
     let module = Module::from_binary(&engine, &binary).map_err(|e| ToolError::Trapped {
         message: e.to_string(),
     })?;
-    *slot = Some((wasm_bytes.to_vec(), engine.clone(), module.clone()));
     Ok((engine, module))
 }
 
@@ -952,6 +1082,11 @@ fn engine_and_module(wasm_bytes: &[u8]) -> Result<(Engine, Module), ToolError> {
 /// location) and is expected to return a packed i64 where the upper 32 bits
 /// are the result pointer and the lower 32 bits are the result length. A
 /// return value of -1 indicates an error.
+///
+/// The host states no capability type for the entry, so an entry that takes a
+/// capability past its two inputs is refused (`ToolError::EntryCapsUngranted`)
+/// whatever `grants.caps` holds: a capability is granted by type name, and only
+/// [`execute_ephemeral_with_entry_caps`] is told the names.
 pub fn execute_ephemeral(
     wasm_bytes: &[u8],
     input: &[u8],
@@ -965,6 +1100,42 @@ pub fn execute_ephemeral(
         MAX_WASM_FUEL,
         MAX_GUEST_MEMORY_BYTES,
         grants,
+        &[],
+    )
+}
+
+/// [`execute_ephemeral`] for a tool whose entry takes capabilities past its two
+/// inputs. `entry_caps` is the capability type of each such parameter, in
+/// parameter order, as the compiler reports it for these bytes
+/// (`sigil_compiler::tool_entry_capabilities`, carried as
+/// `CompileResult::entry_caps`), and `grants.caps` names the types the host
+/// grants. The entry is the export the compiler described: both sides find it
+/// by `sigil_abi::select_tool_entry`. It runs only if it takes exactly
+/// `entry_caps.len()` parameters past its inputs and the grants name exactly
+/// the types in `entry_caps`, in both directions
+/// (`IoGrants::entry_caps_mismatch`); otherwise `ToolError::EntryCapsUngranted`.
+/// Each granted parameter receives an inert handle.
+///
+/// `entry_caps` is TRUSTED: wasm erases capability types, so the runtime cannot
+/// check the names against `wasm_bytes`, only that their number matches the
+/// entry's parameters. The caller must take them from the same compilation as
+/// the bytes (`CompileResult::entry_caps` beside `CompileResult::wasm`, as
+/// `sigil forge` does); names from anywhere else grant whatever they say.
+pub fn execute_ephemeral_with_entry_caps(
+    wasm_bytes: &[u8],
+    input: &[u8],
+    fuel_budget: u64,
+    grants: &IoGrants,
+    entry_caps: &[String],
+) -> Result<ToolResult, ToolError> {
+    execute_ephemeral_inner(
+        wasm_bytes,
+        input,
+        fuel_budget,
+        MAX_WASM_FUEL,
+        MAX_GUEST_MEMORY_BYTES,
+        grants,
+        entry_caps,
     )
 }
 
@@ -981,6 +1152,38 @@ pub fn execute_ephemeral_with_memory_budget(
     memory_budget: usize,
     grants: &IoGrants,
 ) -> Result<ToolResult, ToolError> {
+    execute_ephemeral_with_budgets(
+        wasm_bytes,
+        input,
+        fuel_budget,
+        MAX_WASM_FUEL,
+        memory_budget,
+        grants,
+    )
+}
+
+/// SELF-4: [`execute_ephemeral_with_memory_budget`] with a raised PER-CALL wasmtime fuel
+/// backstop as well. The default backstop (`MAX_WASM_FUEL`) is unchanged for every other
+/// caller — this exists for the composed self-hosted compiler, whose self-compile outgrew it
+/// (see [`MAX_WASM_FUEL_BUDGET`]). The cooperative SIGIL `fuel_budget` is charged and reported
+/// exactly as before; the wasm budget only bounds the engine's executed instruction count. A
+/// wasm budget above [`MAX_WASM_FUEL_BUDGET`] or a memory budget above
+/// [`MAX_MEMORY_BUDGET_BYTES`] is rejected loudly, never clamped.
+pub fn execute_ephemeral_with_budgets(
+    wasm_bytes: &[u8],
+    input: &[u8],
+    fuel_budget: u64,
+    wasm_fuel_budget: u64,
+    memory_budget: usize,
+    grants: &IoGrants,
+) -> Result<ToolResult, ToolError> {
+    if wasm_fuel_budget > MAX_WASM_FUEL_BUDGET {
+        return Err(ToolError::Trapped {
+            message: format!(
+                "wasm fuel budget {wasm_fuel_budget} exceeds the {MAX_WASM_FUEL_BUDGET}-instruction ceiling"
+            ),
+        });
+    }
     if memory_budget > MAX_MEMORY_BUDGET_BYTES {
         return Err(ToolError::Trapped {
             message: format!(
@@ -992,9 +1195,10 @@ pub fn execute_ephemeral_with_memory_budget(
         wasm_bytes,
         input,
         fuel_budget,
-        MAX_WASM_FUEL,
+        wasm_fuel_budget,
         memory_budget,
         grants,
+        &[],
     )
 }
 
@@ -1015,10 +1219,13 @@ fn execute_ephemeral_with_wasm_fuel(
         wasm_fuel_cap,
         MAX_GUEST_MEMORY_BYTES,
         grants,
+        &[],
     )
 }
 
-/// Backing implementation: explicit wasmtime fuel cap AND per-call memory budget.
+/// Backing implementation: explicit wasmtime fuel cap AND per-call memory budget,
+/// and the capability types the host states the entry takes (`entry_caps`, empty
+/// when it states none).
 fn execute_ephemeral_inner(
     wasm_bytes: &[u8],
     input: &[u8],
@@ -1026,6 +1233,7 @@ fn execute_ephemeral_inner(
     wasm_fuel_cap: u64,
     memory_budget: usize,
     grants: &IoGrants,
+    entry_caps: &[String],
 ) -> Result<ToolResult, ToolError> {
     // The compiled `(Engine, Module)` is cached and reused across calls with the
     // same bytes (see `engine_and_module`); only the read-only compiled code is
@@ -1091,21 +1299,50 @@ fn execute_ephemeral_inner(
             message: e.to_string(),
         })?;
 
-    // Find tool_main — try exact "tool__tool_main" first, then search exports.
+    // Find tool_main by the compiler's own rule (`sigil_abi::select_tool_entry`);
+    // fail closed when no export, or more than one, names an entry.
     let tool_func = find_tool_main(&instance, &mut store).ok_or(ToolError::NoEntryPoint)?;
 
-    // Call tool_main(input_ptr, input_len) -> i64.
-    // The function signature depends on how the tool is compiled — Sigil
-    // uses i64 for all integer types at the Wasm level.
+    // Call tool_main(input_ptr, input_len, caps...) -> i64. The two inputs
+    // are `i64` or `i32` by the entry ABI (`sigil_compiler::tool_entry_
+    // capabilities`); every parameter past them is a capability the entry
+    // declared — `entry_caps`, as the host states them from the compiler —
+    // and the host must have granted each TYPE by name (`grants.caps`) — the
+    // forge has no capability table, so the handle it passes is inert, and the
+    // grant is the host's agreement to what the capability authorizes. Fail
+    // closed on all three: an entry with fewer than two parameters cannot be
+    // called; an entry whose capability parameters the stated types do not
+    // number is not the entry they describe; and a type the grants do not name,
+    // or a grant for a type the entry does not take, refuses the call — a count
+    // is never a grant. Until 2026-10-29 every parameter past the first
+    // received the input length, and until 2026-11-10 only the counts were
+    // compared (HB-01).
     let ty = tool_func.ty(&store);
+    let param_count = ty.params().len();
+    if param_count < 2 {
+        return Err(ToolError::EntryArity {
+            params: param_count,
+        });
+    }
+    let mismatch = grants.entry_caps_mismatch(entry_caps);
+    if param_count - 2 != entry_caps.len() || mismatch.is_some() {
+        let mismatch = mismatch.unwrap_or_default();
+        return Err(ToolError::EntryCapsUngranted {
+            params: param_count,
+            granted: grants.caps.len(),
+            declared: entry_caps.to_vec(),
+            ungranted: mismatch.ungranted,
+            unrequested: mismatch.unrequested,
+        });
+    }
     let params: Vec<Val> = ty
         .params()
         .enumerate()
         .map(|(i, param_ty)| {
-            let val = if i == 0 {
-                base_ptr as i64
-            } else {
-                input.len() as i64
+            let val = match i {
+                0 => base_ptr as i64,
+                1 => input.len() as i64,
+                _ => 0,
             };
             match param_ty {
                 wasmtime::ValType::I32 => Val::I32(val as i32),
@@ -1843,8 +2080,9 @@ fn link_ffi_imports(
     // Durable key-value storage behind namespace grants. The namespace
     // selects a grant (exact string match, fail closed); the grant's
     // `root` directory is where bytes live; keys map to files by
-    // SHA-256 hex. Durability = `std::fs::write` + atomic rename,
-    // matching `fs_write`'s OS write-back semantics.
+    // SHA-256 hex. A put writes a temporary file of its own and renames
+    // it over the key's file (`kv_publish`); durability matches
+    // `fs_write`'s OS write-back semantics (no fsync).
 
     // kv_get(ns_ptr, ns_len, key_ptr, key_len) -> i64
     // Packed value bytes; -403 no read grant, -404 key absent,
@@ -1976,22 +2214,15 @@ fn link_ffi_imports(
                     }
                 };
                 let final_path = kv_key_path(&root, &key);
-                // Atomic publish: write a sibling temp file, then rename
-                // over the final name. A concurrent reader sees either
-                // the old value or the new one, never a torn write.
-                let tmp_path = final_path.with_extension("kv.tmp");
-                if std::fs::write(&tmp_path, &value).is_err() {
-                    return pack_error(500);
-                }
-                match std::fs::rename(&tmp_path, &final_path) {
+                // Atomic publish through a temporary file of this put's own
+                // (`kv_publish`): a concurrent reader sees the old value or
+                // the new one, never a torn write.
+                match kv_publish(&final_path, &value) {
                     Ok(()) => {
                         trace::shim_exit("kv_put", 0, value.len() as u32);
                         0
                     }
-                    Err(_) => {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        pack_error(500)
-                    }
+                    Err(_) => pack_error(500),
                 }
             },
         )
@@ -2283,9 +2514,7 @@ fn link_ffi_imports(
                         Ok(s) => s,
                         Err(err) => return pack_error(err.code),
                     };
-                    // NC3 — z3's `Solver::from_string` does
-                    // `CString::new(src).unwrap()`, which PANICS on an
-                    // interior NUL. Reject NUL before handing it over.
+                    // NC3 — reject interior NULs before invoking the SMT parser.
                     if query.as_bytes().contains(&0) {
                         return pack_error(400);
                     }
@@ -2350,40 +2579,46 @@ fn z3_solve_smtlib2(query: &str) -> i64 {
 /// never 0/1.
 #[cfg(feature = "solver")]
 fn z3_solve_smtlib2_with_rlimit(query: &str, rlimit: u32) -> i64 {
-    let cfg = z3::Config::new();
-    let ctx = z3::Context::new(&cfg);
-    let solver = z3::Solver::new(&ctx);
-    let mut params = z3::Params::new(&ctx);
-    params.set_u32("rlimit", rlimit);
-    solver.set_params(&params);
+    // Keep the isolated context and default Z3 stack size, and return a
+    // non-verdict if the solver thread cannot be created.
+    let thread = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+    z3::with_z3_config_on(thread, &z3::Config::new(), || {
+        let solver = z3::Solver::new();
+        let mut params = z3::Params::new();
+        params.set_u32("rlimit", rlimit);
+        if solver.set_params(&params).is_err() {
+            return pack_error(408);
+        }
 
-    // `from_string` returns () and SWALLOWS SMT-LIB2 parse errors (the
-    // Context installs a null error handler), so it cannot be trusted to
-    // signal failure on its own.
-    solver.from_string(query);
+        // Reject a parse error even if the request started with a valid assertion.
+        if solver.load_smtlib2(query).is_err() {
+            return pack_error(400);
+        }
 
-    // MI3/CM1 — parse-error gate: if nothing parsed into an assertion, the
-    // query was malformed or empty. Refuse to let `check()` on an empty
-    // solver return a spurious Sat. Reject as malformed — NEVER 0/1.
-    if solver.get_assertions().is_empty() {
-        return pack_error(400);
-    }
+        // MI3/CM1 — parse-error gate: if nothing parsed into an assertion, the
+        // query was malformed or empty. Refuse to let `check()` on an empty
+        // solver return a spurious Sat. Reject as malformed — NEVER 0/1.
+        if solver.get_assertions().is_empty() {
+            return pack_error(400);
+        }
 
-    // Sanctioned carve-out (census-pinned by the compiler's
-    // tests/z3_guard_fences.rs): this is the RUNTIME Cap<Z3> shim — it
-    // solves queries handed to it by running SIGIL programs under an
-    // explicit Z3 grant, a different trust domain from the compiler's
-    // verifier. The compile-time fragment guard's allowlist does not
-    // govern it; its soundness contract is NC1 (non-verdict outcomes
-    // are never read as sat/unsat — see docs/z3-runtime-capability.md).
-    #[allow(clippy::disallowed_methods)]
-    let result = solver.check();
-    match result {
-        z3::SatResult::Sat => 1,
-        z3::SatResult::Unsat => 0,
-        // NC1 — "don't know" is never "proven": a distinct negative code.
-        z3::SatResult::Unknown => pack_error(408),
-    }
+        // Sanctioned carve-out (census-pinned by the compiler's
+        // tests/z3_guard_fences.rs): this is the RUNTIME Cap<Z3> shim — it
+        // solves queries handed to it by running SIGIL programs under an
+        // explicit Z3 grant, a different trust domain from the compiler's
+        // verifier. The compile-time fragment guard's allowlist does not
+        // govern it; its soundness contract is NC1 (non-verdict outcomes
+        // are never read as sat/unsat — see docs/z3-runtime-capability.md).
+        #[allow(clippy::disallowed_methods)]
+        let result = solver.check();
+        match result {
+            z3::SatResult::Sat => 1,
+            z3::SatResult::Unsat => 0,
+            // NC1 — "don't know" is never "proven": a distinct negative code.
+            z3::SatResult::Unknown => pack_error(408),
+        }
+    })
+    .unwrap_or_else(|_| pack_error(408))
 }
 
 #[cfg(all(test, feature = "solver"))]
@@ -2416,6 +2651,8 @@ mod z3_shim_tests {
             z3_solve_smtlib2("this is not smtlib2 at all"),
             pack_error(400)
         );
+        // A valid prefix must not turn a malformed request into Sat.
+        assert_eq!(z3_solve_smtlib2("(assert true)(assert"), pack_error(400));
     }
 
     #[test]
@@ -2439,23 +2676,28 @@ mod z3_shim_tests {
     }
 }
 
+/// The tool's entry: the one function export `sigil_abi::select_tool_entry` names, the rule by
+/// which the compiler reports the entry's capability types (`tool_entry_capabilities`), so the
+/// function the host was asked to grant for is the function called here. `None` — refused as
+/// `ToolError::NoEntryPoint` — when no export names an entry or more than one does: the runtime
+/// never chooses between candidates. Until 2026-11-10 it took `tool__tool_main` and then the first
+/// export whose name contained `tool_main`, while the compiler took the first function containing
+/// it (HB-01).
 fn find_tool_main(
     instance: &wasmtime::Instance,
     store: &mut Store<EphemeralData>,
 ) -> Option<wasmtime::Func> {
-    // Try the canonical name first.
-    if let Some(f) = instance.get_func(&mut *store, "tool__tool_main") {
-        return Some(f);
+    let function_exports: Vec<String> = instance
+        .exports(&mut *store)
+        .filter_map(|export| {
+            let name = export.name().to_owned();
+            export.into_func().map(|_| name)
+        })
+        .collect();
+    match sigil_abi::select_tool_entry(function_exports.iter().map(String::as_str)) {
+        sigil_abi::ToolEntrySelection::Unique(name) => instance.get_func(&mut *store, name),
+        sigil_abi::ToolEntrySelection::Absent | sigil_abi::ToolEntrySelection::Ambiguous(_) => None,
     }
-    // Search all exports for any name containing "tool_main".
-    for export in instance.exports(&mut *store) {
-        if export.name().contains("tool_main")
-            && let Some(f) = export.into_func()
-        {
-            return Some(f);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -2513,6 +2755,381 @@ mod tests {
             &IoGrants::none(),
         )
         .expect("the raised budget admits the same input");
+    }
+
+    /// Grants of the named capability types.
+    fn cap_grants(types: &[&str]) -> IoGrants {
+        IoGrants {
+            caps: types
+                .iter()
+                .map(|name| crate::grants::CapGrant {
+                    type_name: (*name).to_owned(),
+                })
+                .collect(),
+            ..IoGrants::none()
+        }
+    }
+
+    /// The entry ABI at the runtime's own door: a `tool_main` with parameters past the two
+    /// inputs takes capabilities, and the host must grant each TYPE it takes, by name
+    /// (`IoGrants::caps` against the types the host states, `execute_ephemeral_with_entry_caps`).
+    /// Ungranted, the call is refused — not made with made-up arguments. Granted, the handle
+    /// passed is inert (zero): the forge has no capability table. A grant for a type the entry
+    /// does not take is refused too, and so are stated types that the entry's parameters do not
+    /// number: they describe some other entry. Until 2026-10-29 every parameter past the first
+    /// received the input length, so this module's third parameter would have read `3` on a
+    /// three-byte input and returned three bytes of memory.
+    #[test]
+    fn entry_capability_parameters_need_grants_and_receive_inert_handles() {
+        let module = wat::parse_str(
+            r#"
+            (module
+              (memory (export "memory") 1)
+              (global (export "BUMP_PTR") (mut i32) (i32.const 1024))
+              (func (export "tool__tool_main") (param i64 i64 i32) (result i64)
+                (i64.extend_i32_u (local.get 2))))
+            "#,
+        )
+        .expect("a three-parameter entry compiles");
+        let declassify = vec!["Declassify".to_owned()];
+        match execute_ephemeral_with_entry_caps(
+            &module,
+            b"abc",
+            1_000,
+            &IoGrants::none(),
+            &declassify,
+        ) {
+            Err(ToolError::EntryCapsUngranted {
+                params,
+                granted,
+                ungranted,
+                ..
+            }) => {
+                assert_eq!((params, granted), (3, 0));
+                assert_eq!(ungranted, declassify);
+            }
+            other => panic!("an ungranted capability parameter must be refused: {other:?}"),
+        }
+        let result = execute_ephemeral_with_entry_caps(
+            &module,
+            b"abc",
+            1_000,
+            &cap_grants(&["Declassify"]),
+            &declassify,
+        )
+        .expect("granted, it runs");
+        assert!(
+            result.output.is_empty(),
+            "the handle is inert zero, so the packed return is empty, not the input length: {:?}",
+            result.output
+        );
+        match execute_ephemeral_with_entry_caps(
+            &module,
+            b"abc",
+            1_000,
+            &cap_grants(&["Declassify", "Harmless"]),
+            &declassify,
+        ) {
+            Err(ToolError::EntryCapsUngranted { unrequested, .. }) => assert_eq!(
+                unrequested,
+                vec!["Harmless".to_owned()],
+                "a grant for a type the entry does not take is refused too"
+            ),
+            other => panic!("a grant the entry does not take must be refused: {other:?}"),
+        }
+        match execute_ephemeral_with_entry_caps(
+            &module,
+            b"abc",
+            1_000,
+            &cap_grants(&["Declassify"]),
+            &["Declassify".to_owned(), "Declassify".to_owned()],
+        ) {
+            Err(ToolError::EntryCapsUngranted {
+                params, declared, ..
+            }) => assert_eq!(
+                (params, declared.len()),
+                (3, 2),
+                "two stated types describe an entry with two capability parameters, not this one"
+            ),
+            other => panic!("stated types must number the entry's parameters: {other:?}"),
+        }
+
+        // A grant without a parameter is refused too: an entry that takes no capability, granted
+        // one, by either door.
+        let no_capability = wat::parse_str(
+            r#"
+            (module
+              (memory (export "memory") 1)
+              (global (export "BUMP_PTR") (mut i32) (i32.const 1024))
+              (func (export "tool__tool_main") (param i64 i64) (result i64) (i64.const 0)))
+            "#,
+        )
+        .expect("a two-input entry compiles");
+        for refused in [
+            execute_ephemeral(&no_capability, b"abc", 1_000, &cap_grants(&["Declassify"])),
+            execute_ephemeral_with_entry_caps(
+                &no_capability,
+                b"abc",
+                1_000,
+                &cap_grants(&["Declassify"]),
+                &[],
+            ),
+        ] {
+            match refused {
+                Err(ToolError::EntryCapsUngranted {
+                    params,
+                    unrequested,
+                    ..
+                }) => {
+                    assert_eq!(params, 2);
+                    assert_eq!(unrequested, vec!["Declassify".to_owned()]);
+                }
+                other => panic!("a grant without a parameter must be refused: {other:?}"),
+            }
+        }
+
+        // A type granted twice is one agreement: grants are compared as a set of type names, as
+        // the forge's `--grant-cap` gate compares them, so a repeated grant of the type the entry
+        // takes runs it (the count no longer decides anything either way).
+        execute_ephemeral_with_entry_caps(
+            &module,
+            b"abc",
+            1_000,
+            &cap_grants(&["Declassify", "Declassify"]),
+            &declassify,
+        )
+        .expect("a repeated grant of a taken type is one agreement");
+    }
+
+    /// HB-01: a capability parameter is granted by its TYPE NAME, never by count. The host states
+    /// that the entry takes a `Declassify`; one `Harmless` grant — the count right, the name
+    /// wrong — is refused with both directions named, and the `Declassify` grant runs it.
+    #[test]
+    fn a_capability_parameter_is_granted_by_its_type_name() {
+        let module = wat::parse_str(
+            r#"
+            (module
+              (memory (export "memory") 1)
+              (global (export "BUMP_PTR") (mut i32) (i32.const 1024))
+              (func (export "tool__tool_main") (param i64 i64 i32) (result i64) (i64.const 0)))
+            "#,
+        )
+        .expect("a one-capability entry compiles");
+        let declassify = vec!["Declassify".to_owned()];
+        match execute_ephemeral_with_entry_caps(
+            &module,
+            b"",
+            1_000,
+            &cap_grants(&["Harmless"]),
+            &declassify,
+        ) {
+            Err(ToolError::EntryCapsUngranted {
+                params,
+                granted,
+                ungranted,
+                unrequested,
+                ..
+            }) => {
+                assert_eq!((params, granted), (3, 1), "the counts agree");
+                assert_eq!(ungranted, declassify);
+                assert_eq!(unrequested, vec!["Harmless".to_owned()]);
+            }
+            other => panic!("one grant of another type is no grant: {other:?}"),
+        }
+        execute_ephemeral_with_entry_caps(
+            &module,
+            b"",
+            1_000,
+            &cap_grants(&["Declassify"]),
+            &declassify,
+        )
+        .expect("the entry's own type runs it");
+    }
+
+    /// HB-04: a kv put that fails leaves no temporary file behind. Here a directory holds the
+    /// key's file name, so the final rename fails after the value was written.
+    #[test]
+    fn a_failed_kv_publish_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "sigil_kv_publish_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after the epoch")
+                .as_nanos()
+        ));
+        let final_path = dir.join("taken.kv");
+        std::fs::create_dir_all(&final_path).expect("a directory at the key's name");
+        assert!(kv_publish(&final_path, b"value").is_err());
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read the kv directory")
+            .map(|entry| {
+                entry
+                    .expect("kv directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(left, vec!["taken.kv".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An entry with fewer than two parameters has nothing to be called with.
+    #[test]
+    fn entry_with_one_parameter_is_refused() {
+        let module = wat::parse_str(
+            r#"
+            (module
+              (memory (export "memory") 1)
+              (global (export "BUMP_PTR") (mut i32) (i32.const 1024))
+              (func (export "tool__tool_main") (param i64) (result i64)
+                (i64.const 0)))
+            "#,
+        )
+        .expect("a one-parameter entry compiles");
+        match execute_ephemeral(&module, b"", 1_000, &IoGrants::none()) {
+            Err(ToolError::EntryArity { params }) => assert_eq!(params, 1),
+            other => panic!("a one-parameter entry must be refused: {other:?}"),
+        }
+    }
+
+    /// A module whose function exports are `exports`, in order, each an entry-shaped
+    /// `(param i64 i64) (result i64)` returning the paired constant.
+    fn entry_shaped_exports(exports: &[(&str, i64)]) -> Vec<u8> {
+        let funcs: String = exports
+            .iter()
+            .map(|(name, returns)| {
+                format!(
+                    r#"(func (export "{name}") (param i64 i64) (result i64) (i64.const {returns}))"#
+                )
+            })
+            .collect();
+        wat::parse_str(format!(
+            r#"(module (memory (export "memory") 1) (global (export "BUMP_PTR") (mut i32) (i32.const 1024)) {funcs})"#
+        ))
+        .expect("entry-shaped exports compile")
+    }
+
+    /// HB-01 (audit 2026-11-10), the runtime's half: the entry is the one function export named
+    /// `<module>__tool_main`, the rule the compiler reports `entry_caps` by, never an export whose
+    /// name merely contains `tool_main`. Until 2026-11-10 the runtime tried `tool__tool_main` and
+    /// then took the FIRST export containing `tool_main`, while the compiler took the first
+    /// function containing it, so the two could name different functions. The decoy here is
+    /// listed first and returns error 7: it must never run.
+    #[test]
+    fn the_entry_is_the_export_named_like_tool_main_never_one_containing_it() {
+        let module = entry_shaped_exports(&[("x__a_tool_main", -7), ("x__tool_main", 0)]);
+        let result = execute_ephemeral(&module, b"", 1_000, &IoGrants::none())
+            .expect("the export named `x__tool_main` runs, not the decoy listed before it");
+        assert!(result.output.is_empty(), "{:?}", result.output);
+    }
+
+    /// HB-01: an entry that is absent or ambiguous is refused, never chosen. An export whose name
+    /// only contains `tool_main` is no entry; two exports named like an entry are refused rather
+    /// than one picked, even when one of them is the conventional `tool__tool_main`.
+    #[test]
+    fn an_absent_or_ambiguous_entry_is_refused() {
+        for exports in [
+            &[("tool__my_tool_main_v2", 0)][..],
+            &[("tool__tool_main", 0), ("x__tool_main", 0)][..],
+            &[("a__tool_main", 0), ("b__tool_main", 0)][..],
+        ] {
+            let module = entry_shaped_exports(exports);
+            match execute_ephemeral(&module, b"", 1_000, &IoGrants::none()) {
+                Err(ToolError::NoEntryPoint) => {}
+                other => panic!("{exports:?}: no single entry, so no call: {other:?}"),
+            }
+        }
+    }
+
+    /// HB-01: a capability is granted by TYPE NAME, never by count. `execute_ephemeral` is told no
+    /// capability type the entry takes, so it cannot match a grant to a parameter, and an entry
+    /// that takes a capability is refused there even when the grants number exactly its capability
+    /// parameters. Until 2026-11-10 the count was the whole check: a grant of any type filled any
+    /// capability parameter.
+    #[test]
+    fn a_grant_count_matching_the_capability_parameters_is_not_a_grant() {
+        let module = wat::parse_str(
+            r#"
+            (module
+              (memory (export "memory") 1)
+              (global (export "BUMP_PTR") (mut i32) (i32.const 1024))
+              (func (export "tool__tool_main") (param i64 i64 i32) (result i64) (i64.const 0)))
+            "#,
+        )
+        .expect("a one-capability entry compiles");
+        let one_unrelated = IoGrants {
+            caps: vec![crate::grants::CapGrant {
+                type_name: "Harmless".to_owned(),
+            }],
+            ..IoGrants::none()
+        };
+        match execute_ephemeral(&module, b"", 1_000, &one_unrelated) {
+            Err(ToolError::EntryCapsUngranted { .. }) => {}
+            other => panic!("one grant of a type nobody matched is no grant: {other:?}"),
+        }
+    }
+
+    /// SELF-4, fuel side: a wasm budget above the ceiling is rejected LOUDLY (never clamped),
+    /// and the budget passed is the one the engine runs under — a counting loop traps on a
+    /// budget below its instruction count and completes on one above it — so the seam cannot
+    /// silently fall back to the default backstop in either direction.
+    #[test]
+    fn wasm_fuel_budget_ceiling_and_plumbing() {
+        // 100,000 iterations of a 4-instruction loop body: far over a 1,000 budget, far
+        // under a 10,000,000 one.
+        let module = wat::parse_str(
+            r#"
+            (module
+              (memory (export "memory") 1)
+              (global (export "BUMP_PTR") (mut i32) (i32.const 1024))
+              (func (export "tool__tool_main") (param i32 i32) (result i64)
+                (local $n i32)
+                (local.set $n (i32.const 100000))
+                (loop $l
+                  (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+                  (br_if $l (i32.ne (local.get $n) (i32.const 0))))
+                (i64.const 0)))
+            "#,
+        )
+        .expect("counting WAT should compile");
+        let err = execute_ephemeral_with_budgets(
+            &module,
+            b"",
+            1_000,
+            MAX_WASM_FUEL_BUDGET + 1,
+            MAX_GUEST_MEMORY_BYTES,
+            &IoGrants::none(),
+        )
+        .expect_err("a wasm budget above the ceiling must be rejected");
+        assert!(
+            format!("{err:?}").contains("ceiling"),
+            "the rejection names the ceiling: {err:?}"
+        );
+        match execute_ephemeral_with_budgets(
+            &module,
+            b"",
+            1_000,
+            1_000,
+            MAX_GUEST_MEMORY_BYTES,
+            &IoGrants::none(),
+        ) {
+            Err(ToolError::Trapped { message }) => assert!(
+                message.contains("fuel"),
+                "the loop trips the budget it was given, not something else: {message}"
+            ),
+            other => panic!("a 1,000-instruction budget must trap the loop, got {other:?}"),
+        }
+        execute_ephemeral_with_budgets(
+            &module,
+            b"",
+            1_000,
+            10_000_000,
+            MAX_GUEST_MEMORY_BYTES,
+            &IoGrants::none(),
+        )
+        .expect("the loop completes under a budget that covers it");
     }
 
     /// The declared ephemeral profile and the real linker must agree name for name and type
@@ -3057,6 +3674,63 @@ pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { NetIO, Alloc, FFI, U
             Err(ToolError::Trapped { .. }) => {}
             other => panic!("infinite loop must trap on the fuel backstop, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn work_behind_call_ref_is_charged_fuel() {
+        // RUSTSEC-2026-0315, fixed in wasmtime 48.0.3: `call_ref` (and exception `catch`) could
+        // drop fuel accounting, so work reached through `call_ref` went uncharged. This engine's
+        // default config enables function references, so a hostile module could run far past its
+        // fuel cap. Measured on this module and engine config: 1,000 `call_ref` calls into a
+        // callee that loops 1,000 times consumed 10,002 fuel on wasmtime 47.0.4 and 8,011,002 on
+        // 48.0.3. The bound below, one unit per callee iteration, sits far under the honest
+        // charge and far over the affected one, so a wasmtime that reintroduces the bug fails
+        // here rather than passing the plain-loop backstop tests above.
+        let wasm = wat::parse_str(
+            r#"
+            (module
+              (type $work_t (func))
+              (memory (export "memory") 1)
+              (global (export "BUMP_PTR") (mut i32) (i32.const 1024))
+              (elem declare func $work)
+              (func $work (type $work_t)
+                (local $i i32)
+                (loop $l
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br_if $l (i32.lt_u (local.get $i) (i32.const 1000)))))
+              (func (export "tool__tool_main") (param i32 i32) (result i64)
+                (local $n i32)
+                (loop $calls
+                  (call_ref $work_t (ref.func $work))
+                  (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                  (br_if $calls (i32.lt_u (local.get $n) (i32.const 1000))))
+                (i64.const 0)))
+            "#,
+        )
+        .expect("call_ref WAT should compile");
+
+        let (engine, module) =
+            engine_and_module(&wasm).expect("the runtime's engine should accept call_ref");
+        let mut store = Store::new(&engine, ());
+        let cap: u64 = 100_000_000;
+        store
+            .set_fuel(cap)
+            .expect("the runtime's engine consumes fuel");
+        let instance = wasmtime::Instance::new(&mut store, &module, &[])
+            .expect("a module with no imports should instantiate");
+        let main = instance
+            .get_typed_func::<(i32, i32), i64>(&mut store, "tool__tool_main")
+            .expect("tool_main should be exported");
+        main.call(&mut store, (0, 0))
+            .expect("the work fits well inside the cap");
+        let consumed = cap
+            - store
+                .get_fuel()
+                .expect("the runtime's engine consumes fuel");
+        assert!(
+            consumed >= 1_000_000,
+            "work behind call_ref went uncharged: {consumed} fuel for 1,000,000 callee iterations"
+        );
     }
 
     #[test]

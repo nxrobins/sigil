@@ -25,6 +25,26 @@ fn main() {
 
 fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|s| {
+        s.starts_with("--require-functional") || s.starts_with("--provision-functional")
+    }) {
+        #[cfg(all(
+            feature = "functional-pilot",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        if let [mode, path, bind, address, flag, budget] = &args[1..]
+            && mode == "--require-functional-pilot"
+            && bind == "--bind"
+            && flag == "--fuel"
+        {
+            let server = http::start_required(Path::new(path), address.parse()?, budget.parse()?)?;
+            println!("[serve] http listening on {}", server.tcp_addr());
+            loop {
+                std::thread::park();
+            }
+        }
+        bail!("unsupported functional pilot");
+    }
     let Some(config_path) = args.get(1).filter(|a| !a.starts_with("--")) else {
         bail!("usage: sigil-serve <config.json> [--check | --once <entry>]");
     };

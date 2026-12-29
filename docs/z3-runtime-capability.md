@@ -36,18 +36,16 @@ rlimit-bounded Z3 solver, and returns the verdict as a packed `i64`.
 |---:|---|
 | `1` | **sat** — the asserted constraints are satisfiable |
 | `0` | **unsat** — the asserted constraints are unsatisfiable |
-| `-400` | malformed — non-UTF8, interior NUL byte, or **zero parsed assertions** |
+| `-400` | malformed — non-UTF8, interior NUL byte, parse failure or **zero parsed assertions** |
 | `-403` | grant denied (fail-closed; no solver constructed) |
-| `-408` | unknown — rlimit exhausted / undecidable fragment |
+| `-408` | solver setup failed, resource limit exhausted or solver returned unknown |
 | `-413` | query too large (> 1 MiB) |
 
-**Soundness invariant (NC1):** a non-`{sat,unsat}` outcome is NEVER reported
-as `0` or `1`. "Don't know" is never "proven". This is the property that makes
-the boundary safe to build a verifier on. It is enforced two ways: the
-`SatResult::Unknown` arm maps to `-408`, and a **parse-error gate** rejects any
-query that `Solver::from_string` parsed into zero assertions (Z3 installs a
-null error handler and silently swallows SMT-LIB2 parse errors, so an
-unguarded `check()` on an empty solver would return a spurious `Sat`).
+**Soundness invariant (NC1)** Only a successful solve can return `0` or `1`.
+The shim rejects SMT-LIB2 parse errors, including a malformed suffix after
+a valid assertion. It also rejects an empty assertion list before calling
+`check()`. Failure to start the isolated solver thread, failure to set the
+resource limit and `SatResult::Unknown` each return `-408`.
 
 Through the public `execute_ephemeral` entry point, a negative return surfaces
 as `Err(ToolError::Trapped { "tool returned error (N)" })`; `1` yields `Ok`
@@ -72,7 +70,8 @@ per call; no shared solver state). Z3-using tools may therefore use
 `expected_output_strategy: capture_from_reference`, unlike `time`/`random`.
 
 Caveat (AG5): like the compiler's compile-time Z3 use, reproducibility is
-guaranteed for a **pinned Z3 build** (`z3 = 0.12.1`); bit-identical resource
+guaranteed for a **pinned Z3 build** (the `z3` 0.25.2 crate over the CI-pinned
+native Z3 4.16.0); bit-identical resource
 accounting across *different* Z3 builds is not attempted.
 
 ## Out of scope (Explicit Anti-Goals)

@@ -490,6 +490,14 @@ fn corpus() -> Vec<&'static str> {
         "let r = f\"héllo {s} 日本\" ;",
         // `f` NOT immediately before `\"` stays Ident + StrLit (no f-string)
         "let f = 1 ; let s = f ; let t = \"x\" ;",
+        // IR-01 class h: an f-string INSIDE a hole. The oracle keeps the enclosing
+        // f-strings on an explicit stack; this lexer still recurses (`scan_fstring`
+        // via `lex_step`). The two must stay one definition: same tokens, same spans.
+        "let r = f\"{f\"{x}\"}\" ;",                  // one level
+        "let r = f\"a{f\"b{f\"c{x}d\"}e\"}g\" ;",     // two levels, text on every side
+        "let r = f\"{f\"x\"}{f\"y\"}\" ;",            // siblings in adjacent holes
+        "let r = f\"{g(f\"{a}\", f\"{b} }} \")}\" ;", // two inside one hole, among other tokens
+        "let r = f\"{f\"{f\"{f\"{f\"{f\"{f\"{f\"{1}\"}\"}\"}\"}\"}\"}\"}\" ;", // eight levels
     ]
 }
 
@@ -575,6 +583,14 @@ fn differential_lexer_errors() {
         "let z = 0xZ + 1 ;",
         // several errors in one source, in order
         "0x ~ \"unterminated",
+        // IR-01 class h: the input ends inside nested f-strings. One L003 for the
+        // innermost construct, then one per enclosing hole, innermost first -- the
+        // order this lexer's recursion unwinds in, which the oracle's explicit
+        // stack must reproduce.
+        "let r = f\"a{f\"b{f\"c",         // ends in the innermost chunk
+        "let r = f\"a{f\"b{f\"c{x",       // ends in the innermost hole
+        "let r = f\"{f\"{x}\"",           // inner f-string closed, the outer hole is not
+        "let r = f\"{f\"{f\"{1}\"}\" + ", // two closed, a token, then the end
     ];
     for src in corpus {
         let sigil = sigil_tokens(src);
@@ -615,6 +631,55 @@ fn differential_lexer_errors() {
             );
         }
     }
+}
+
+/// `depth` f-strings, each in the previous one's hole: `f"{f"{ … 1 … }"}"`.
+fn nested_fstrings(depth: usize) -> String {
+    format!("let r = {}1{} ;", "f\"{".repeat(depth), "}\"".repeat(depth))
+}
+
+/// IR-01 class h: the differential over generated depths, past the parser's
+/// nesting cap (128). The lexers refuse nothing here -- depth is the parser's
+/// verdict -- so both must return the same full token stream.
+///
+/// This test, and the nested rows added to `corpus()` and to
+/// `differential_lexer_errors`, PASS on the base as well (both lexers recursed
+/// then, and agreed). They are not the fix's red test; they hold the oracle's
+/// explicit stack to the recursive definition this lexer still is.
+#[test]
+fn differential_nested_fstrings() {
+    for depth in [1usize, 2, 3, 17, 128, 129, 300] {
+        let src = nested_fstrings(depth);
+        check_lex(&src, &format!("{depth} nested f-strings"));
+    }
+}
+
+/// IR-01 class h, the mirror's verdict. This lexer still recurses once per nested
+/// f-string (`lex_step` -> `scan_fstring` -> `lex_step`), so past the WASM stack it
+/// cannot return a token stream. It must then fail CLOSED: a trap the host reports
+/// as an error, with the host process alive. That is the backstop
+/// `docs/specs/parser-in-sigil.md` AG-P1 names for adversarial nesting depth.
+/// Measured: 1,000 levels lex here; the audit's 2,281 trap. The oracle returns the
+/// whole stream at that depth, and its parser then answers S007.
+#[test]
+fn deep_fstring_nesting_traps_this_lexer_and_not_the_host() {
+    let depth = 2_281usize;
+    let src = nested_fstrings(depth);
+
+    let (oracle, diags) = oracle_lex(&SourceFile::new("deep.sigil", src.clone()));
+    assert!(diags.is_empty(), "the oracle lexes any depth: {diags:?}");
+    // `let r =`, three tokens to open each level, the `1`, three to close each
+    // level, `;` and Eof.
+    assert_eq!(oracle.len(), 6 * depth + 6, "the oracle dropped tokens");
+
+    let outcome = execute_ephemeral(lexer_wasm(), src.as_bytes(), FUEL, &IoGrants::none());
+    assert!(
+        matches!(outcome, Err(ToolError::Trapped { .. })),
+        "the self-hosted lexer must trap at {depth} nested f-strings (fail closed); \
+         if it now returns a stream, add this depth to `differential_nested_fstrings` \
+         instead. Got: {:?}",
+        outcome.map(|r| r.output.len())
+    );
 }
 
 #[test]

@@ -1,0 +1,125 @@
+// Decode a full quantum at a time. Result tag 0 precedes the payload.
+// A malformed input returns the single byte 1, even after a valid prefix.
+module tool;
+
+fn index_of(c: i64) -> i64 {
+    if c == 43 {
+        return 62;
+    } else {
+    }
+    if c == 47 {
+        return 63;
+    } else {
+    }
+    if c >= 97 {
+        if c <= 122 {
+            return c - 71;
+        } else {
+        }
+    } else {
+    }
+    if c >= 65 {
+        if c <= 90 {
+            return c - 65;
+        } else {
+        }
+    } else {
+    }
+    if c >= 48 {
+        if c <= 57 {
+            return c + 4;
+        } else {
+        }
+    } else {
+    }
+    return 64;
+}
+
+pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! { Alloc } {
+    let groups = input_len / 4;
+    let out = alloc(groups * 3 + 1);
+    store8(out, 1);
+    let err = out * 4294967296 + 1;
+    if groups * 4 == input_len {
+    } else {
+        return err;
+    }
+    let mut i = 0;
+    let mut j = 1;
+    while i < input_len {
+        let a = index_of(load8(input_ptr + i));
+        let b = index_of(load8(input_ptr + i + 1));
+        let c = load8(input_ptr + i + 2);
+        let d = load8(input_ptr + i + 3);
+        if a == 64 {
+            return err;
+        } else {
+        }
+        if b == 64 {
+            return err;
+        } else {
+        }
+        let mut used = 3;
+        let mut x = 0;
+        let mut y = 0;
+        if c == 61 {
+            if d == 61 {
+                used = 1;
+            } else {
+                return err;
+            }
+        } else {
+            x = index_of(c);
+            if x == 64 {
+                return err;
+            } else {
+            }
+            if d == 61 {
+                used = 2;
+            } else {
+                y = index_of(d);
+                if y == 64 {
+                    return err;
+                } else {
+                }
+            }
+        }
+        if used < 3 {
+            if i + 4 < input_len {
+                return err;
+            } else {
+            }
+        } else {
+        }
+        let word = a * 262144 + b * 4096 + x * 64 + y;
+        let first = word / 65536;
+        let pair = word / 256;
+        if used == 1 {
+            if first * 65536 == word {
+            } else {
+                return err;
+            }
+        } else {
+            if used == 2 {
+                if pair * 256 == word {
+                } else {
+                    return err;
+                }
+            } else {
+            }
+        }
+        store8(out + j, first);
+        if used >= 2 {
+            store8(out + j + 1, pair - first * 256);
+        } else {
+        }
+        if used == 3 {
+            store8(out + j + 2, word - pair * 256);
+        } else {
+        }
+        i = i + 4;
+        j = j + used;
+    }
+    store8(out, 0);
+    return out * 4294967296 + j;
+}

@@ -139,3 +139,67 @@ fn fstring_mixed_str_i64_bool() {
     );
     assert_eq!(out, "line 7: ok=true — go");
 }
+
+#[test]
+fn fstring_without_its_helpers_in_scope_is_refused() {
+    // IR-01 d, its f-string sibling: an f-string lowers to calls into stdlib
+    // `string.sigil` (`str_concat`, and `str_itoa` for an i64 hole), and a module of
+    // your own named `string` replaces that stdlib module, so the helper lookup found
+    // nothing and AIR lowering panicked (through `sigil-mcp`, the server). The
+    // program is now refused with exactly one Y001 at the f-string.
+    let src = "module string;\n\
+               pub fn greet(x: i64) -> i64 ! { Alloc } {\n\
+               \x20   let s: str = f\"{x}-{x}\";\n\
+               \x20   return 0;\n\
+               }\n";
+    let err = sigil_compiler::compile_module(src)
+        .expect_err("an f-string with no `str_concat` in scope must be refused");
+    let codes: Vec<&str> = err
+        .diagnostics()
+        .iter()
+        .map(|d| d.code().as_str())
+        .collect();
+    assert_eq!(codes, ["Y001"]);
+}
+
+#[test]
+fn fstring_with_thousands_of_holes_lowers_in_a_loop() {
+    // IR-01 g: AIR folded an f-string's parts into a left-nested `str_concat`
+    // chain and lowered it recursively, a few stack frames per part, so one
+    // f-string with a few hundred holes overflowed the compiler's stack and
+    // aborted the process (467 holes on the debug build's 8 MiB main thread;
+    // through `sigil-mcp`, the server). The fold is a loop now. On a test thread's
+    // default 2 MiB stack, 3000 holes of every kind (str, and i64 and bool, which
+    // wrap in a conversion call) compile, and 300 of them run and read back. The
+    // run is smaller because the fold allocates every intermediate string, which
+    // for 3000 holes exceeds the forge memory limit, and it gets a budget of its
+    // own: each `str_concat` copies the string built so far, a cost the static
+    // fuel estimate does not bound.
+    let body = |repeats: usize| {
+        format!(
+            "    let s: str = \"a\";\n\
+             \x20   let n: i64 = 7;\n\
+             \x20   let b: bool = true;\n\
+             \x20   let r: str = f\"{}\";\n\
+             \x20   return r.as_output();",
+            "{s}{n}{b}".repeat(repeats)
+        )
+    };
+    let tool = |repeats: usize| {
+        format!(
+            "module tool;\npub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! {{ Alloc }} {{\n{}\n}}\n",
+            body(repeats)
+        )
+    };
+    compile_tool(&tool(1000)).expect("a 3000-hole f-string should compile");
+    let result = compile_tool(&tool(100)).expect("a 300-hole f-string should compile");
+    let exec = execute_ephemeral(
+        &result.wasm,
+        b"",
+        result.fuel_budget.max(100_000_000),
+        &IoGrants::none(),
+    )
+    .expect("the 300-hole f-string tool executes");
+    let out = String::from_utf8(exec.output).expect("output is UTF-8");
+    assert_eq!(out, "a7true".repeat(100));
+}

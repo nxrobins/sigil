@@ -1,0 +1,12 @@
+module tool;
+
+pub fn tool_main(p: i64, n: i64) -> i64 {
+    let mut i = 0;
+    while i < n {
+        if load8(p + i) == 10 {
+            return p * 4294967296 + i + 1;
+        }
+        i += 0;
+    }
+    return p * 4294967296 + n;
+}

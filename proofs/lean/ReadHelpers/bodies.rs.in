@@ -1,0 +1,198 @@
+const MAX_FFI_STRING_BYTES: usize = 64 * 1024;
+const WASM_PAGE_SIZE: usize = 64 * 1024;
+/// Pack an error code into the i64 return format (negative, error in low bits).
+fn pack_error(code: u32) -> i64 {
+    // Use the sign bit to indicate error: -(code as i64)
+    -(i64::from(code))
+}
+
+/// Pack a pointer and length into the i64 return format.
+fn pack_ptr_len(ptr: u32, len: u32) -> i64 {
+    ((ptr as i64) << 32) | (len as i64)
+}
+
+/// A guest pointer and byte length, still untrusted until checked by `guest_bytes`.
+type GuestSlice = (i32, i32);
+type ShimResult = Result<i64, u32>;
+
+fn guest_bytes(
+    memory: &wasmtime::Memory,
+    store: &impl wasmtime::AsContext,
+    (ptr, len): GuestSlice,
+    limit: usize,
+) -> Result<Vec<u8>, u32> {
+    if len < 0 || ptr < 0 {
+        return Err(400);
+    }
+    let len = len as usize;
+    if len > limit {
+        return Err(413);
+    }
+    let ptr = ptr as usize;
+    let end = ptr.checked_add(len).ok_or(400u32)?;
+    // Validate the entire slice before copying or allocating any bytes.
+    memory
+        .data(store)
+        .get(ptr..end)
+        .map(<[u8]>::to_vec)
+        .ok_or(400)
+}
+
+fn ensure_guest_capacity(
+    memory: &wasmtime::Memory,
+    store: &mut impl wasmtime::AsContextMut<Data = EphemeralData>,
+    required_end: u64,
+) -> Result<(), String> {
+    let current_size = memory.data_size(&mut *store) as u64;
+    if required_end <= current_size {
+        return Ok(());
+    }
+    // SELF-4: the per-call budget (default MAX_GUEST_MEMORY_BYTES) rides the
+    // store data so this shim-side check and the wasmtime StoreLimits wall
+    // always agree for the SAME execution.
+    let budget = store.as_context().data().memory_budget as u64;
+    if required_end > budget {
+        return Err("guest allocation exceeds forge memory limit".into());
+    }
+
+    let additional_bytes = required_end - current_size;
+    let additional_pages = additional_bytes.div_ceil(WASM_PAGE_SIZE as u64);
+    memory
+        .grow(&mut *store, additional_pages)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn alloc_from_bump(
+    memory: &wasmtime::Memory,
+    bump_global: &wasmtime::Global,
+    store: &mut impl wasmtime::AsContextMut<Data = EphemeralData>,
+    size: AllocBytes,
+) -> Result<u32, String> {
+    let ptr = bump_global.get(&mut *store).unwrap_i32() as u32;
+    let new_ptr = ptr
+        .checked_add(size.get())
+        .ok_or_else(|| "guest allocation overflowed BUMP_PTR".to_owned())?;
+    ensure_guest_capacity(memory, &mut *store, u64::from(new_ptr))?;
+    bump_global
+        .set(&mut *store, Val::I32(new_ptr as i32))
+        .map_err(|e| e.to_string())?;
+    Ok(ptr)
+}
+
+fn get_guest_memory_and_bump(
+    caller: &mut Caller<'_, EphemeralData>,
+) -> Result<(wasmtime::Memory, wasmtime::Global), String> {
+    let memory = match caller.get_export("memory") {
+        Some(wasmtime::Extern::Memory(memory)) => memory,
+        _ => return Err("no memory export".into()),
+    };
+    let bump_global = match caller.get_export("BUMP_PTR") {
+        Some(wasmtime::Extern::Global(global)) => global,
+        _ => return Err("no BUMP_PTR export".into()),
+    };
+    Ok((memory, bump_global))
+}
+fn write_to_guest(
+    memory: &wasmtime::Memory,
+    bump_global: &wasmtime::Global,
+    store: &mut impl wasmtime::AsContextMut<Data = EphemeralData>,
+    data: &[u8],
+) -> Result<u32, String> {
+    let ptr = alloc_from_bump(
+        memory,
+        bump_global,
+        &mut *store,
+        AllocBytes::from_host_len(data.len() as u32),
+    )?;
+    memory
+        .write(&mut *store, ptr as usize, data)
+        .map_err(|e| e.to_string())?;
+    Ok(ptr)
+}
+
+/// Store data for the ephemeral runtime — tracks fuel consumption and,
+/// when a `RandomGrant::Seeded` is present, the per-execution PRNG
+/// state. Per-execution lifetime is enforced by the wasmtime `Store`
+/// being dropped at the end of `execute_ephemeral`: state cannot leak
+/// across calls.
+struct EphemeralData {
+    // One immutable grant snapshot per execution, shared by all host imports.
+    grants: IoGrants,
+    fuel_remaining: u64,
+    /// Set by the `fuel_decrement` shim when a decrement is refused because the
+    /// declared budget is exhausted. The shim then raises a wasmtime trap, so the
+    /// guest cannot observe or continue past the refusal. Read by
+    /// `execute_ephemeral_inner` to distinguish a fuel trap from every other trap
+    /// PRECISELY — `fuel_remaining == 0` alone is ambiguous, since a tool may legally
+    /// consume its budget to the last unit and then trap for an unrelated reason.
+    fuel_exhausted: bool,
+    /// Seeded xorshift64* state. `Some(seed)` at execute_ephemeral
+    /// entry when grants contain `RandomGrant::Seeded`; `None`
+    /// otherwise. Mutated by the `random_bytes` shim.
+    random_state: Option<u64>,
+    /// SELF-4: the per-call linear-memory budget in bytes. Defaults to
+    /// MAX_GUEST_MEMORY_BYTES; `execute_ephemeral_with_memory_budget` raises
+    /// it for a single execution (≤ MAX_MEMORY_BUDGET_BYTES). Read by the
+    /// host-side alloc shim (`ensure_guest_capacity`) so the shim check and
+    /// the wasmtime StoreLimits wall below always agree.
+    memory_budget: usize,
+    limits: StoreLimits,
+}
+
+fn store_data(fuel_budget: u64, grants: &IoGrants, memory_budget: usize) -> EphemeralData {
+    EphemeralData {
+        grants: grants.clone(),
+        fuel_remaining: fuel_budget,
+        fuel_exhausted: false,
+        random_state: grants.seeded_random(),
+        memory_budget,
+        limits: StoreLimitsBuilder::new()
+            .memory_size(memory_budget)
+            .memories(1)
+            .instances(1)
+            .trap_on_grow_failure(true)
+            .build(),
+    }
+}
+struct Guest<'a> {
+    caller: Caller<'a, EphemeralData>,
+    memory: wasmtime::Memory,
+    bump: wasmtime::Global,
+}
+impl<'a> Guest<'a> {
+    fn run(mut caller: Caller<'a, EphemeralData>, op: impl FnOnce(&mut Self) -> ShimResult) -> i64 {
+        let Ok((memory, bump)) = get_guest_memory_and_bump(&mut caller) else {
+            return pack_error(500);
+        };
+        op(&mut Self {
+            caller,
+            memory,
+            bump,
+        })
+        .unwrap_or_else(pack_error)
+    }
+
+    fn grants(&self) -> &IoGrants {
+        &self.caller.data().grants
+    }
+
+    fn bytes(&self, slice: GuestSlice, limit: usize) -> Result<Vec<u8>, u32> {
+        guest_bytes(&self.memory, &self.caller, slice, limit)
+    }
+
+    fn string(&self, slice: GuestSlice, limit: usize) -> Result<String, u32> {
+        String::from_utf8(self.bytes(slice, limit)?).map_err(|_| 400)
+    }
+
+    fn output(&mut self, data: &[u8], shim: Option<&str>) -> ShimResult {
+        let ptr =
+            write_to_guest(&self.memory, &self.bump, &mut self.caller, data).map_err(|_| 500u32)?;
+        let len = data.len() as u32;
+        let result = pack_ptr_len(ptr, len);
+        if let Some(name) = shim {
+            trace::shim_exit(name, result, len);
+        }
+        Ok(result)
+    }
+}

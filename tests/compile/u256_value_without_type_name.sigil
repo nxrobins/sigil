@@ -1,0 +1,16 @@
+// A `u256` value that never names its type — a wide decimal literal, a wide hex literal and the two constructors — under the operators that lower to `u256.sigil`'s functions, which these tokens inject as a `u256` type name does (IR-01 d).
+module tool;
+
+pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {
+    let mut h = 14695981039346656037;
+    h = h * 1099511628211;
+    let m = 0xffffffffffffffff;
+    let a = u256_from_i64(1);
+    let b = u256_make(2, 0, 0, 0);
+    if a < b {
+        if h > m {
+            return 0 - 1;
+        }
+    }
+    return 0 - 2;
+}

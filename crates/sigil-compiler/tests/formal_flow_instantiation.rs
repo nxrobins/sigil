@@ -130,10 +130,21 @@ fn the_recorder_resolves_each_call_site_to_the_join_of_its_arguments() {
     let (typed, _, _) = type_check::check_with_warnings(&resolved, &CompileOptions::default())
         .expect("fixture must type-check");
     let table = taint_check::flow_call_instantiations(&typed);
+    // A site names its context by index (`FlowContext`); each name is kept once.
+    let names: std::collections::BTreeMap<usize, &str> = table
+        .contexts
+        .iter()
+        .map(|(name, &index)| (index, name.as_str()))
+        .collect();
     let mut by_context = std::collections::BTreeMap::<String, Vec<String>>::new();
     for ((context, _), label) in &table.sites {
         let key = match context {
-            Some((name, label)) => format!("{name}@{label:?}"),
+            Some((index, label)) => {
+                let name = names
+                    .get(index)
+                    .expect("a site's context index names a function");
+                format!("{name}@{label:?}")
+            }
             None => "ordinary".to_owned(),
         };
         by_context

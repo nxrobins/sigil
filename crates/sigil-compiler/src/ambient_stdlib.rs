@@ -113,7 +113,8 @@ pub const STDLIB_BOUNDED_MAP_U256_U256_SOURCE: &str =
 /// arrays passed to `BoundedMap_u256_u256_64::batch_transfer`. The map's
 /// `batch_transfer` SIGNATURE references `BoundedVec_u256_64`, so this module is
 /// co-injected WHENEVER the map is (a single post-pass below), never on its own
-/// trigger; DCE removes it when no airdrop is present.
+/// trigger. With no airdrop present its functions are emitted but never called (there is no
+/// function-level dead-code elimination).
 pub const STDLIB_BOUNDED_VEC_U256_PATH: &str = "stdlib/sigil/bounded_vec_u256.sigil";
 pub const STDLIB_BOUNDED_VEC_U256_SOURCE: &str =
     include_str!("../../../stdlib/sigil/bounded_vec_u256.sigil");
@@ -145,9 +146,10 @@ pub const STDLIB_ARENA_SOURCE: &str = include_str!("../../../stdlib/sigil/arena.
 
 /// u256 PR-U1: `module u256;` — the native 256-bit checked multi-limb arithmetic
 /// (the `u256 +`/`-`/comparison operators lower to these `u256_*` fns). Injected
-/// whenever a `u256`/`i256` type name appears (a conservative over-include; the
-/// unused fns are dead-code-eliminated). No transitive stdlib deps. A user
-/// `module u256;` suppresses it.
+/// whenever a `u256`/`i256` type name, a wide (`> i64::MAX`) literal or a u256
+/// constructor appears (a conservative over-include: every one of its fns is
+/// emitted, used or not, as there is no function-level dead-code elimination).
+/// No transitive stdlib deps. A user `module u256;` collides with it (M002).
 pub const STDLIB_U256_PATH: &str = "stdlib/sigil/u256.sigil";
 
 /// Embedded source for `stdlib/sigil/u256.sigil`.
@@ -440,7 +442,8 @@ pub struct AmbientNeeds {
     pub need_arena: bool,
     pub declares_module_arena: bool,
     pub declares_record_arena: bool,
-    /// u256 PR-U1: a `u256` / `i256` type name appears → inject `u256.sigil` (the
+    /// u256 PR-U1: a `u256` / `i256` type name, a wide literal or a u256 constructor
+    /// appears → inject `u256.sigil` (the
     /// native checked multi-limb arithmetic the operators lower to). No
     /// transitive deps. Always injected (a primitive's stdlib is not
     /// user-shadowable; a user `module u256;` collides → clean M002).
@@ -879,7 +882,7 @@ pub fn scan_source(source: &SourceFile) -> AmbientNeeds {
             // inject the bounded module, which defines ALL sizes (`_8` / `_64` /
             // `_256`) in one unit. The prefix is the distinctive fully-qualified
             // mono family name, so a bare-word collision is negligible, and
-            // over-include is harmless — an unused size is dead-code-eliminated.
+            // over-include is harmless — an unused size is emitted but never called.
             TokenKind::Ident(ident) if ident.starts_with("BoundedVec_i64_") => {
                 needs.need_bounded_vec_i64 = true;
             }
@@ -887,7 +890,8 @@ pub fn scan_source(source: &SourceFile) -> AmbientNeeds {
                 needs.need_bounded_pair_vec_i64 = true;
             }
             // BoundedMap/Set (Phase 4): a concrete family type name → inject that
-            // family's module (all monomorphs in one unit; unused ones are DCE'd).
+            // family's module (all monomorphs in one unit; unused ones are emitted but
+            // never called).
             // The `str` prefixes are checked before the broader nothing-else so each
             // family is distinct (`BoundedMap_str_` vs `BoundedMap_i64_i64_`).
             TokenKind::Ident(ident) if ident.starts_with("BoundedMap_i64_i64_") => {
@@ -912,8 +916,19 @@ pub fn scan_source(source: &SourceFile) -> AmbientNeeds {
             // u256 PR-U1: a `u256` / `i256` type name (in an annotation, return
             // type, or field) → inject the native-arithmetic module the operators
             // lower to. Exact match (the constructor `u256_from_i64` is a distinct
-            // ident). Conservative over-include; unused fns are DCE'd.
+            // ident). Conservative over-include; unused fns are emitted but never called.
             TokenKind::Ident(ident) if ident == "u256" || ident == "i256" => {
+                needs.need_u256 = true;
+            }
+
+            // IR-01 d: every other token that makes a u256 value without naming the
+            // type: a wide literal (the lexer's `IntLit256`, which the checker types
+            // u256, PR-U2) and the two u256 constructors. Without these, the operators
+            // on such a value found no `u256_*` function, and lowering panicked.
+            TokenKind::IntLit256(_) => {
+                needs.need_u256 = true;
+            }
+            TokenKind::Ident(ident) if ident == "u256_from_i64" || ident == "u256_make" => {
                 needs.need_u256 = true;
             }
 
@@ -2090,6 +2105,36 @@ mod tests {
         assert!(
             !merged.iter().any(|s| s.name() == STDLIB_VEC_PATH),
             "a user `module vec;` must suppress the transitive stdlib vec injection"
+        );
+    }
+
+    // ---- IR-01 d: every token that gives a value the type u256 ----
+
+    #[test]
+    fn scan_detects_a_u256_value_that_names_no_u256_type() {
+        // A wide literal (the lexer's `IntLit256`, typed u256 by the checker) and the
+        // two u256 constructors each make a u256 value with no `u256` type name in
+        // sight; the operators on it lower to `u256_*` calls, so each must inject
+        // `u256.sigil`. A program with none of them must not.
+        for (label, body) in [
+            ("decimal", "let h = 14695981039346656037;"),
+            ("hex", "let h = 0xffffffffffffffff;"),
+            ("from_i64", "let h = u256_from_i64(1);"),
+            ("make", "let h = u256_make(1, 0, 0, 0);"),
+        ] {
+            let src = SourceFile::new("t.sigil", format!("module tool; fn g() {{ {body} }}"));
+            assert!(
+                scan_source(&src).need_u256,
+                "`{label}` must trigger need_u256"
+            );
+        }
+        let plain = SourceFile::new(
+            "t.sigil",
+            "module tool; fn g() { let h = 9223372036854775807; }",
+        );
+        assert!(
+            !scan_source(&plain).need_u256,
+            "an i64 literal (i64::MAX) must not trigger need_u256"
         );
     }
 

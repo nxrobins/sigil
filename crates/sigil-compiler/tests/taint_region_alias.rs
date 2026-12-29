@@ -23,7 +23,7 @@ const HDR: &str = "#[ring(outer)] module ext;\n";
 /// M5b store-launder: `store8` a @Secret into an alloc buffer, then return the
 /// (offset) base pointer. Region tainting makes the returned pointer @Secret →
 /// T001. The base local is reached through `out + i` address arithmetic, so
-/// `region_of_expr` must walk the `+`.
+/// the attribution (`regions_of` since round 9) must walk the `+`.
 #[test]
 fn store8_secret_then_return_offset_pointer_is_t001() {
     let codes = compile_module_codes(&format!(

@@ -1,0 +1,143 @@
+name: Functional correctness
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  security-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      Z3_VERSION: "4.16.0"
+      Z3_ASSET: "z3-4.16.0-x64-glibc-2.39"
+      Z3_SHA256: "7288c49a5bd6dbafd7b0b0d1f65956b91672da24b08f09242919af159be3418e"
+      Z3_NO_PKG_CONFIG: "1"
+      Z3_SYS_Z3_VERSION: "4.16.0"
+      Z3_SYS_Z3_HEADER: ${{ github.workspace }}/z3-pinned/include/z3.h
+      LIBRARY_PATH: ${{ github.workspace }}/z3-pinned/bin
+      LD_LIBRARY_PATH: ${{ github.workspace }}/z3-pinned/bin
+      # The single-use worker clears its environment, including LD_LIBRARY_PATH.
+      # Resolve the same verified solver after staging in a private directory.
+      RUSTFLAGS: -L ${{ github.workspace }}/z3-pinned/bin -C link-arg=-Wl,-rpath,${{ github.workspace }}/z3-pinned/bin
+      SIGIL_Z3_CACHE_VERIFY: always
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - uses: ./.github/actions/setup-lean
+      - name: Install pinned Z3 (official release binary, SHA256-verified)
+        # `sha256sum -c` under `set -euo pipefail`: a hash mismatch fails
+        # BEFORE any file is installed — an unverified library never
+        # enters the link path of the process that defines what the
+        # compiler accepts (ET-Z10). The runner's bundled Z3 is evicted
+        # so no shadow copy can win any resolution path.
+        run: |
+          set -euo pipefail
+          curl -sSfL -o z3.zip "https://github.com/Z3Prover/z3/releases/download/z3-${Z3_VERSION}/${Z3_ASSET}.zip"
+          echo "${Z3_SHA256}  z3.zip" | sha256sum -c -
+          unzip -q z3.zip
+          mv "${Z3_ASSET}" z3-pinned
+          # Ubuntu's libclang needs the versioned name even when bindgen uses
+          # the pinned header. Both names must resolve to this verified object.
+          test -f z3-pinned/bin/libz3.so
+          ln -s libz3.so z3-pinned/bin/libz3.so.4
+          # Evict the runner image's bundled Z3 (header + lib + exe) —
+          # diagnostic listing first so the log shows what was shadowing.
+          echo "--- pre-eviction z3 artifacts on the runner:"
+          ldconfig -p | grep -i libz3 || true
+          ls /usr/local/include/z3*.h /usr/local/lib/libz3* /usr/local/bin/z3 2>/dev/null || true
+          sudo rm -f /usr/local/bin/z3 /usr/local/lib/libz3* /usr/local/include/z3*.h /usr/lib/libz3* /usr/lib/x86_64-linux-gnu/libz3* /usr/include/z3*.h
+          sudo ldconfig
+          python3 -IS - <<'PYTHON'
+          import ctypes
+          import os
+          names = ("libz3.so.4", "libz3.so", os.path.abspath("z3-pinned/bin/libz3.so"))
+          if len({ctypes.CDLL(name)._handle for name in names}) != 1:
+              raise SystemExit("Z3 loader resolved a different library")
+          PYTHON
+          echo "--- pinned Z3:"
+          ./z3-pinned/bin/z3 --version
+          # grep without -q reads all input: under pipefail an early-exiting
+          # grep could SIGPIPE the writer and fail the check spuriously.
+          if ! ./z3-pinned/bin/z3 --version | grep -F "Z3 version ${Z3_SYS_Z3_VERSION} " >/dev/null; then
+            echo "::error::Z3_SYS_Z3_VERSION=${Z3_SYS_Z3_VERSION} does not match the pinned Z3 binary"
+            exit 1
+          fi
+          echo "$PWD/z3-pinned/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - name: Check the frozen security suite and self-host byte equality
+        run: python3 tools/functional/security.py var/functional-ci/security
+      - name: Compare compiler decisions, both Wasm rings and the first-line contract
+        run: |
+          python3 tools/functional/test_controls.py
+          cargo build --release --locked -p sigil --bin sigil --features solver
+          python3 tools/functional/baseline.py var/functional-ci/ordinary
+          python3 tools/functional/pilot.py
+          python3 docs/rattle-comparison/reproduce.py
+      - name: Replay the same security inventory with capture enabled
+        run: python3 tools/functional/security.py --capture var/functional-ci/security-capture
+      - name: Compare capture with M0
+        run: |
+          cargo test --locked --release -p sigil-compiler --lib package::compiler_identity_coverage_tests::
+          cargo build --release --locked -p sigil --bin sigil --features solver,sigil-compiler/functional-capture
+          python3 tools/functional/baseline.py var/functional-ci/enabled
+      - name: Check opt-in pilot security and compare its decisions with M0
+        run: |
+          python3 tools/functional/security.py --pilot var/functional-ci/security-pilot
+          cargo build --release --locked -p sigil --bin sigil --features functional-pilot
+          python3 tools/functional/baseline.py var/functional-ci/launcher
+      - name: Check out the exact upstream rules as data
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: WebAssembly/spec
+          ref: 281d7a72812a99624ab144b791c8349833ec2bb8
+          path: var/functional-ci/spec
+          persist-credentials: false
+      - name: Check the Wasm rules and replay M2 through M4
+        run: |
+          python3 tools/functional/spectec.py var/functional-ci/spec/specification/wasm-latest
+          python3 tools/functional/wasm.py var/functional-ci/proofs
+      - name: Fetch the pinned mathlib prerequisites for the v9 replay
+        working-directory: proofs/lean
+        run: lake exe cache get Mathlib.Data.List.Basic Mathlib.Data.List.Nodup Mathlib.Data.Nat.Find
+      - name: Rebuild and check the supervised pilot with disposable credentials
+        run: |
+          python3 tools/functional/test_endpoint.py
+          python3 tools/functional/endpoint.py var/functional-ci/endpoint
+          python3 tools/functional/check_approval.py var/functional-ci/endpoint
+          python3 tools/functional_evidence/replay.py var/functional-ci/endpoint var/functional-ci/proofs
+      - name: Reproduce service evidence and test refusals
+        run: |
+          set -euo pipefail
+          python3 -I -S -B tools/validate_functional_evidence.py --self-test
+          # Local comparison only. These computed digests confer no authority.
+          pilot=var/functional-ci/endpoint
+          evidence=var/functional-ci/service
+          report=$(sha256sum "$pilot/report.json" | cut -d' ' -f1)
+          replay_service() {
+            local action="$1"
+            shift
+            python3 -I -S -B tools/validate_functional_evidence.py "$action" "$evidence" \
+              --pilot "$pilot" --report-sha256 "$report" \
+              --worker target/release/sigil-functional-worker "$@"
+          }
+          replay_service collect
+          manifest=$(sha256sum "$evidence/manifest.json" | cut -d' ' -f1)
+          replay_service challenge --evidence-sha256 "$manifest"
+          replay_service verify --evidence-sha256 "$manifest"
+      - name: Check required functional routes and disabled builds
+        run: |
+          for features in "" solver solver,sigil-runtime/functional-pilot; do
+            cargo build --locked --release -p sigil -p sigil-mcp -p sigil-serve --bins --features "$features"
+            python3 tools/functional/routes.py --disabled target/release
+          done
+          cargo build --locked --release -p sigil -p sigil-mcp -p sigil-serve --bins --features functional-pilot
+          cargo build --locked --release -p sigil-serve --features functional-pilot --example functional_shutdown
+          python3 tools/functional/routes.py var/functional-ci/endpoint

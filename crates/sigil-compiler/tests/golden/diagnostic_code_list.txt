@@ -24,6 +24,7 @@ I010	Internal compiler error: source-name attribution lost
 I011	Internal compiler error: impl method missing from generic_impl_methods
 I012	Internal compiler error: substituted_params arity mismatch with method AST
 I013	Internal compiler error: formal CSIR verification failed
+I014	Internal compiler error: refinement backends disagree
 L001	Invalid integer literal
 L002	Invalid float literal
 L003	Unterminated string literal
@@ -92,14 +93,17 @@ P031	Effect row after a `Fn`-typed return binds to the declaration
 R001	Outer-ring code cannot own capabilities
 R002	Capability reference returned from an outer-ring function
 R003	Inner-ring code cannot call `extern` functions
-R004	Direct cross-ring call requires a grant
+R004	Call across the ring boundary
 R005	Compatibility alias for T109 ring-error sanitization
 R006	`#[trusted]` requires `#[ring(outer)]`
-R007	Monomorphized generic instance is filed in the other ring
+R007	A lowered call crosses the ring boundary
+R008	Outer-ring `extern` requires `#[trusted]`
+R009	Messaging, spawn or capability operation in outer-ring code
 R010	Non-capability spawn argument
 R011	Non-capability fuel argument
 R012	Non-cap source or destination at restrict/split
 R013	Minted capability has a non-matching destination
+R014	Actor declared in an outer-ring module
 R800	Runtime error
 R801	Fuel exhausted
 R802	Missing Wasm export
@@ -107,7 +111,7 @@ R803	Tool trapped during execution
 R804	Tool module missing `tool_main` entry point
 R806	Capability table error
 R807	Wasm validation or instantiation error
-R808	I/O grant set exceeds per-category cap
+R808	I/O grant set refused before the tool ran
 R809	Verification certificate did not validate
 R810	Certificate file unreadable, not a regular file, or over 1 MB
 R811	Certificate JSON parse failure
@@ -116,18 +120,24 @@ R813	Source fingerprint mismatch
 R814	WASM inner-module fingerprint mismatch
 R815	WASM outer-module fingerprint mismatch or missing
 R816	Effect set mismatch between certificate and runtime
-R817	Certificate not solver-verified (Z3 proofs did not run)
+R817	Certificate not solver-verified (Z3 capability-flow proofs did not run)
 R818	Persistent heap exhausted
 R819	Formal security report or CSIR fingerprint mismatch
 R820	Certificate provenance did not validate
 R821	Shipped WASM module could not be bound to the certificate's source
+R822	Capability grants do not match the tool entry's parameters
+R823	Request stopped by the server at a limit
+R824	Request's worker process ended without an answer
+R825	Grant request refused by the operator's grant ceiling
 S001	Source exceeds maximum byte size
-S002	Tool module missing `tool_main`
+S002	Tool module missing `tool_main`, or `tool_main` is not the forge entry ABI
 S003	Source must not be empty
 S004	Too many modules in compilation unit
 S005	Source byte cap exceeded
 S006	Function count cap exceeded
 S007	Nesting depth cap exceeded (expression, block, or type)
+S009	Taint analysis work budget exceeded
+S010	Taint analysis compilation work budget exceeded
 T001	Taint downgrade without declassification
 T020	Secret-dependent branch (CT001)
 T021	Secret-dependent loop (CT002)
@@ -284,7 +294,7 @@ T234	Conflicting type-parameter inferences across construction fields
 T236	Ambiguous bare enum variant constructor
 T237	Linear closure passed to non-linear `Fn(T) -> U` parameter
 T238	Slice operator requires a borrow
-T239	Array-type size is out of range or not an integer literal
+T239	Array size or array-repeat count is out of range, over the expansion budget, or not an integer literal
 T240	`.contains()` not admitted for this element type
 T241	`?` operator used across mismatched carriers (Option vs Result)
 T242	Generic aggregate instantiated with a capability-typed argument
@@ -324,3 +334,8 @@ T280	Range-for bound is not `i64`
 T281	Unsupported reference or slice element type
 T282	Range pattern bound is not an integer literal
 T283	`tool_main` is not `pub`
+T284	Record literal does not give every declared field exactly once
+T285	Two instances, or an instance and a declared function, would share one name
+Y001	A construct's stdlib helper is not in scope
+Y002	An operator has no instruction for its operands' types
+Y003	Two instances or functions the lowering files under one name differ

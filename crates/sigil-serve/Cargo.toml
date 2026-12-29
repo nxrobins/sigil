@@ -23,6 +23,11 @@ serde_json = "1"
 serde_json = "1"
 
 [features]
+functional-pilot = ["solver", "sigil-runtime/functional-pilot"]
 # Build a solver-verifying serve host: cert-gated tools then pass the
 # fresh-verification check without SIGIL_ALLOW_UNVERIFIED_CERT=1.
 solver = ["sigil-compiler/solver"]
+
+[[example]]
+name = "functional_shutdown"
+required-features = ["functional-pilot"]

@@ -1,0 +1,32 @@
+// `==` and `!=` on an enum whose every variant is fieldless compare the two values' tags (SD-1): values built apart, read from a record field and returned by calls compare by variant, never by heap address.
+module tool;
+
+enum Dir { N, E, S, W }
+
+record Cell { d: Dir, v: i64 }
+
+fn turn(d: Dir) -> Dir {
+    match d {
+        Dir::N => { return Dir::E; },
+        Dir::E => { return Dir::S; },
+        Dir::S => { return Dir::W; },
+        Dir::W => { return Dir::N; },
+    }
+}
+
+fn b(c: bool) -> i64 {
+    if c {
+        return 1;
+    }
+    return 0;
+}
+
+pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {
+    let c: Cell = Cell { d: Dir::W, v: 7 };
+    let mut r: i64 = 0;
+    r = r * 10 + b(c.d == Dir::W);
+    r = r * 10 + b(turn(c.d) == Dir::N);
+    r = r * 10 + b(turn(Dir::N) != Dir::E);
+    r = r * 10 + b(Dir::S == Dir::W);
+    return 0 - r;
+}

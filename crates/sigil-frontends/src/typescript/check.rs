@@ -583,7 +583,22 @@ impl Ctx<'_> {
                         span.clone(),
                     ));
                 }
-                Ok(FeTy::Bool)
+                // SD-1 (audit of 2026-11-10): the compiler compares only scalars, `str` and
+                // fieldless enums under `==`/`!=`, and refuses a record, which has no value
+                // equality, so a record operand is refused here, before emission, and emitted
+                // SIGIL stays free of the compiler's refusal. The match is total: a new `FeTy`
+                // must be classified here. Fails closed: anything not known comparable is FE311.
+                match lt {
+                    FeTy::I64 | FeTy::Bool => Ok(FeTy::Bool),
+                    FeTy::Record(name) => Err(FrontendDiag::new(
+                        codes::FE311_OPERAND_TYPE,
+                        format!(
+                            "`==`/`!=` on two `{name}` records is not supported: SIGIL has no \
+                             record equality; compare the fields one by one"
+                        ),
+                        span.clone(),
+                    )),
+                }
             }
         }
     }

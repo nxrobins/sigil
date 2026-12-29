@@ -155,8 +155,8 @@ map to diagnostic codes T020–T034 (with O001 for CT011 cap-reuse).
 | CT002 | `while` loop on `@SecretCT` condition | Taint checker (CT pass) | T021 | reject |
 | CT003 | `for x in iter` with `@SecretCT` iterable | Taint checker (CT pass) | T022 | reject |
 | CT004 | `match` on `@SecretCT` scrutinee | Taint checker (CT pass) | T023 | reject |
-| CT005 | array index by `@SecretCT` | Taint checker (CT pass) | T024 | reject |
-| CT006 | `load8` / `store8` at `@SecretCT` address | Taint checker (CT pass) | T025 | reject |
+| CT005 | array index, or slice bound, by `@SecretCT` | Taint checker (CT pass); the slice bound since 2026-10-29 (`ct005_slice_with_secret_ct_start_rejected`) | T024 | reject |
+| CT006 | `load8` / `store8` (`vec_load` / `vec_store`) at a pointer whose BITS are `@SecretCT` | Taint checker (CT pass): the pointer's bits, not its buffer's contents, since 2026-10-29 (`secret_ct_derived_address_is_t025`; the clean twin `second_store_through_a_buffer_holding_a_secret_ct_byte_is_clean`) | T025 | reject |
 | CT007 | `div` with `@SecretCT` operand | Taint checker (CT pass) | T026 | reject |
 | CT008 | variable shift by a `@SecretCT` AMOUNT | Taint checker (CT pass): the right operand of `<<`/`>>`, on its label; the shifted VALUE is exempt (`ct008_shl_by_secret_ct_amount_rejected`, `ct008_secret_ct_value_shifted_by_public_amount_accepted`). Enforced 2026-09-30; compiled clean before (closed entry in `tests/attack/KNOWN_GAPS.md` §CT008) | T034 | reject |
 | CT009 | short-circuit `&&` / `\|\|` on `@SecretCT` | Enforced by CT001's rule, no code of its own: `&&`/`\|\|` DO exist and a `@SecretCT` left operand is a secret-dependent branch (`ct009_short_circuit_with_secret_ct_left_operand_rejected`; measured exactly `{T020}` for both operators on `ae026aec`) | T020 | reject (via CT001) |

@@ -3,21 +3,23 @@
 use std::collections::HashMap;
 
 use super::super::resolve::{
+    apply_subst, default_int_lit_in_type, error_reported, fills_unknown_part,
     register_concrete_enum, render_type, resolve_int_literals_or_reject, resolve_type_expr,
-    resolve_type_expr_kinded, try_array_size_mismatch_diagnostic, try_cap_deadline_diagnostic,
-    try_state_mismatch_diagnostic, type_compatible, unify,
+    resolve_type_expr_kinded, resolve_written_type, try_array_size_mismatch_diagnostic,
+    try_cap_deadline_diagnostic, try_state_mismatch_diagnostic, type_compatible, unify,
+    written_type_subst,
 };
 use super::super::statements::{self, check_function_block};
 use super::super::{
-    CrossModuleResolution, FunctionSig, MAX_MONOMORPH_DEPTH, MonomorphTracker, ParamRegion,
-    RegionId, Type, TypeCheckContext, TypeUniverse, resolve_effect_row_with_vars,
-    resolve_function_call_with_context,
+    CallResolution, FunctionSig, MAX_MONOMORPH_DEPTH, MonomorphTracker, ParamRegion, RegionId,
+    Type, TypeCheckContext, TypeUniverse, resolve_call, resolve_effect_row_with_vars,
 };
 use super::super::{traits, universe};
 use super::intrinsics::{infer_intrinsic_call_expr, resolve_intrinsic_call};
 use super::{
-    check_generic_aggregate_cap_smuggle, infer_arg_with_expected, type_is_concrete,
-    type_mentions_generic,
+    UnknownWriteSite, check_generic_aggregate_cap_smuggle, fit_to_instance_slot,
+    infer_arg_with_expected, render_unknown_parts, type_is_concrete, type_mentions_generic,
+    unknown_part_words, unknown_part_write_diagnostic,
 };
 use crate::air::mangle_type;
 use crate::ast::{CallExpr, TypeExpr};
@@ -43,37 +45,114 @@ pub(super) fn infer_call_expr(
     // and the cross-module sig are both arg-independent (CF-I7) — so each arg can
     // be pinned to its concrete parameter type while inferring. This enables
     // nested inference (`f(Vec::new())`) and narrows literals to the param width
-    // (#132). Generic-fn / enum-ctor / closure fallbacks and intrinsics resolve
-    // to `concrete_params = None` and are unaffected.
+    // (#132). Generic-fn / closure fallbacks and intrinsics resolve to
+    // `concrete_params = None` and are unaffected.
     let intrinsic_shape = resolve_intrinsic_call(&expr.callee);
-    // Clone the concrete param types in a scope that DROPS the resolution's
-    // borrow of `tracker` before the `&mut tracker` arg loop; `resolution` is
+    // Copy what the arg loop needs out of the resolution in a scope that DROPS
+    // its borrow of `tracker` before the `&mut tracker` arg loop: a non-generic
+    // callee's param types (cloned), a generic callee's definition (a reference
+    // into the universe, which the loop never mutates). `resolution` is
     // recomputed after the loop (CF-I7: arg-independent ⇒ identical result).
-    let concrete_params: Option<Vec<Type>> = if intrinsic_shape.is_some() {
-        None
+    // LG-1: the generic callee comes from the SAME resolver as the non-generic
+    // one, so a refused generic (private, cross-ring, ambiguous) pins nothing,
+    // exactly like a refused non-generic callee.
+    let pre = if intrinsic_shape.is_some() {
+        PreResolution::Unpinned
     } else {
-        match resolve_function_call_with_context(&expr.callee, module_name, function_sigs, tracker)
-        {
-            Some(CrossModuleResolution::Found(sig)) => Some(sig.params.clone()),
-            _ => None,
+        match resolve_call(&expr.callee, module_name, function_sigs, universe, tracker) {
+            Some(CallResolution::FoundMono(sig)) => PreResolution::Mono(sig.params.clone()),
+            Some(CallResolution::FoundGeneric { def, .. }) => PreResolution::Generic(def),
+            Some(_) => PreResolution::Unpinned,
+            None => PreResolution::Unresolved,
         }
     };
-    let typed_args = expr
-        .args
-        .iter()
-        .enumerate()
-        .map(|(i, arg)| {
-            infer_arg_with_expected(
+    // An enum-variant constructor is reached (Fallback 2 of
+    // `infer_unresolved_call_expr`) exactly when nothing resolved and no generic fn
+    // has this name, so its arguments are pinned to their payload slots here, the
+    // way a resolved call's are pinned to its parameters. The construct lays each
+    // payload out at its ARGUMENT's width while a `match` reads it at the declared
+    // payload type's offsets, so an unpinned `3` in an `i32` slot was stored as 8
+    // bytes and every later payload read the wrong bytes (`E::V(3, 40)` with
+    // `V(i32, i64)` matched `b` as `40 << 32`). The variant decision is the one
+    // Fallback 2 makes again after the loop (`classify_variant_callee`, CF-I7).
+    // A generic function's arguments are pinned to its parameters too
+    // (`generic_formal_slots`), as far as a turbofish or the arguments before
+    // them have bound the type parameters, and a closure-typed local's arguments
+    // to its parameter types (`closure_param_slots`). The three follow the order
+    // in which `infer_unresolved_call_expr` dispatches after the loop: a generic
+    // function, then a variant, then a closure-typed local.
+    let slots: ArgSlots = match pre {
+        PreResolution::Mono(params) => ArgSlots::Params(params),
+        PreResolution::Generic(generic_def) => generic_formal_slots(
+            generic_def,
+            &expr.callee,
+            universe,
+            &tracker.current_instance_subst,
+        ),
+        PreResolution::Unpinned => ArgSlots::Unpinned,
+        PreResolution::Unresolved => match classify_variant_callee(&expr.callee, universe, tracker)
+        {
+            VariantCallee::Chosen(enum_name) => {
+                variant_payload_slots(&enum_name, &expr.callee, universe, tracker)
+            }
+            VariantCallee::NotAVariant => closure_param_slots(&expr.callee, &callee_name, env),
+            VariantCallee::NoSuchVariant(_) | VariantCallee::Ambiguous(_) => ArgSlots::Unpinned,
+        },
+    };
+    // The bindings a turbofish and the arguments so far make for a generic
+    // callee's type parameters, with `unify`'s first-binding-wins order, which
+    // Fallback 1 recomputes over the same typed arguments after the loop.
+    let mut bindings: HashMap<String, Type> = match &slots {
+        ArgSlots::Generic { bound, .. } => bound.clone(),
+        ArgSlots::Params(_) | ArgSlots::Unpinned => HashMap::new(),
+    };
+    let mut typed_args: Vec<TypedExpr> = Vec::with_capacity(expr.args.len());
+    for (i, arg) in expr.args.iter().enumerate() {
+        let typed = match &slots {
+            ArgSlots::Params(params) => infer_arg_with_expected(
                 arg,
-                concrete_params.as_ref().and_then(|ps| ps.get(i)),
+                params.get(i),
                 env,
                 current_return,
                 context,
                 tracker,
                 diagnostics,
-            )
-        })
-        .collect::<Vec<_>>();
+            ),
+            ArgSlots::Generic {
+                formals,
+                unpin_fn_slots,
+                ..
+            } => {
+                let slot = formals
+                    .get(i)
+                    .map(|formal| apply_subst(formal, &bindings))
+                    .filter(|slot| !(*unpin_fn_slots && type_mentions_fn(slot)));
+                let typed = infer_arg_with_expected(
+                    arg,
+                    slot.as_ref(),
+                    env,
+                    current_return,
+                    context,
+                    tracker,
+                    diagnostics,
+                );
+                if let Some(formal) = formals.get(i) {
+                    unify(formal, &typed.ty, &mut bindings);
+                }
+                typed
+            }
+            ArgSlots::Unpinned => infer_arg_with_expected(
+                arg,
+                None,
+                env,
+                current_return,
+                context,
+                tracker,
+                diagnostics,
+            ),
+        };
+        typed_args.push(typed);
+    }
     if let Some(shape) = intrinsic_shape {
         return infer_intrinsic_call_expr(
             expr,
@@ -86,9 +165,17 @@ pub(super) fn infer_call_expr(
     }
 
     // Cross-module resolution: distinguish private callees (T155) and
-    // cross-ring calls (R004). Recomputed after the arg loop (CF-I7).
-    let resolution =
-        resolve_function_call_with_context(&expr.callee, module_name, function_sigs, tracker);
+    // cross-ring calls (R004), for generic and non-generic callees alike
+    // (LG-1). Recomputed after the arg loop (CF-I7).
+    let resolution = resolve_call(&expr.callee, module_name, function_sigs, universe, tracker);
+    // The qualified name of a resolved generic, for the trace event: the
+    // instance name is not known until Fallback 1 binds the type arguments.
+    let generic_qualified: Option<String> = match &resolution {
+        Some(CallResolution::FoundGeneric { definer, def }) => {
+            Some(format!("{definer}::{}", def.name))
+        }
+        _ => None,
+    };
     // Phase 5a-1.6 / I21: emit a typed trace event with the dispatch
     // outcome. Payload contains module names, span, and outcome enum —
     // never raw source bytes.
@@ -99,22 +186,27 @@ pub(super) fn infer_call_expr(
             &[String],
             Option<&str>,
         ) = match &resolution {
-            Some(CrossModuleResolution::Found(sig)) => (
+            Some(CallResolution::FoundMono(sig)) => (
                 crate::trace::DispatchOutcome::Found,
                 empty_candidates.as_slice(),
                 Some(sig.qualified_name.as_str()),
             ),
-            Some(CrossModuleResolution::Private { .. }) => (
+            Some(CallResolution::FoundGeneric { .. }) => (
+                crate::trace::DispatchOutcome::Found,
+                empty_candidates.as_slice(),
+                generic_qualified.as_deref(),
+            ),
+            Some(CallResolution::Private { .. }) => (
                 crate::trace::DispatchOutcome::Private,
                 empty_candidates.as_slice(),
                 None,
             ),
-            Some(CrossModuleResolution::CrossRing { .. }) => (
+            Some(CallResolution::CrossRing { .. }) => (
                 crate::trace::DispatchOutcome::CrossRing,
                 empty_candidates.as_slice(),
                 None,
             ),
-            Some(CrossModuleResolution::Ambiguous { candidates, .. }) => (
+            Some(CallResolution::Ambiguous { candidates, .. }) => (
                 crate::trace::DispatchOutcome::Ambiguous,
                 candidates.as_slice(),
                 None,
@@ -149,11 +241,19 @@ pub(super) fn infer_call_expr(
     // (`depth > 0`) OR when the current function has region params (`@in`/`Region` values
     // can be passed at function depth 0); empty `current_param_regions` + depth 0 (the
     // common case) skips it exactly as DEF-2a did.
+    // LG-1 / [audit-2]: the contract of the resolved callee, generic or not. `None` for an
+    // unresolved or refused callee: the region sink below still runs on it, treating every
+    // argument as a Global sink (fail-closed, NC-2b-4), while the obligation, mutability and
+    // exclusivity gates have no signature to hold the call to.
+    let contract: Option<CalleeContract> = match &resolution {
+        Some(CallResolution::FoundMono(sig)) => Some(CalleeContract::of_sig(sig)),
+        Some(CallResolution::FoundGeneric { def, .. }) => {
+            Some(CalleeContract::of_generic(def, universe))
+        }
+        _ => None,
+    };
     if tracker.current_region_depth > 0 || !tracker.current_param_regions.is_empty() {
-        let callee_sig = match &resolution {
-            Some(CrossModuleResolution::Found(sig)) => Some(sig),
-            _ => None,
-        };
+        let callee_sig = contract.as_ref();
         for (i, arg) in typed_args.iter().enumerate() {
             // A region handle threaded into a `Region` parameter is an allowed position,
             // not an escape — skip the lifetime check (the handle cannot outlive itself).
@@ -211,7 +311,9 @@ pub(super) fn infer_call_expr(
     // (re-widening authority). Freezing on entry (mutable→`@ReadOnly`) and
     // readonly→readonly are fine; only readonly→mutable is rejected (H6). A
     // primitive-COPY argument (`f(p.x)`) is excluded by `is_aliasable_type`.
-    if let Some(CrossModuleResolution::Found(sig)) = &resolution {
+    // LG-1: a generic callee's contract is held to the same gate (it used to skip
+    // all three, having no signature in the index).
+    if let Some(sig) = contract.as_ref() {
         for (i, arg) in typed_args.iter().enumerate() {
             let param_is_frozen = sig
                 .param_mutability
@@ -310,7 +412,7 @@ pub(super) fn infer_call_expr(
     }
 
     match resolution {
-        Some(CrossModuleResolution::Private { module, name }) => {
+        Some(CallResolution::Private { module, name }) => {
             diagnostics.push(Diagnostic::error(
                 codes::T155,
                 format!(
@@ -329,7 +431,7 @@ pub(super) fn infer_call_expr(
                 refinement: None,
             };
         }
-        Some(CrossModuleResolution::CrossRing {
+        Some(CallResolution::CrossRing {
             module,
             name,
             callee_ring,
@@ -342,10 +444,24 @@ pub(super) fn infer_call_expr(
                 crate::ast::Ring::Inner => "inner",
                 crate::ast::Ring::Outer => "outer",
             };
+            // The fix depends on the direction. An inner-ring caller can escalate itself to
+            // reach FFI-backed code. An outer-ring caller is already in the outer ring, and
+            // adding `#[trusted]` does not change its ring, so that advice is no fix: it can only
+            // leave the outer ring or stay in it. Leaving means dropping `#[trusted]` too when
+            // present, since `#[trusted]` without `#[ring(outer)]` does not parse. The
+            // inner-ring text is unchanged, byte for byte.
+            let fix = match tracker.current_module_ring {
+                crate::ast::Ring::Inner => {
+                    "Add `#[ring(outer)] #[trusted]` to the calling module to use FFI-backed stdlib, or call only stdlib modules in the same ring."
+                }
+                crate::ast::Ring::Outer => {
+                    "Outer-ring code cannot call into the inner ring. If the calling module does not need FFI, remove its `#[ring(outer)]` attribute, and `#[trusted]` if present, so it runs in the inner ring; otherwise call only outer-ring modules from it."
+                }
+            };
             diagnostics.push(Diagnostic::error(
                 codes::R004,
                 format!(
-                    "cross-ring call: `{module}::{name}` lives in {callee_ring_str} ring, but the caller is in {caller_ring_str} ring. Add `#[ring(outer)] #[trusted]` to the calling module to use FFI-backed stdlib, or call only stdlib modules in the same ring."
+                    "cross-ring call: `{module}::{name}` lives in {callee_ring_str} ring, but the caller is in {caller_ring_str} ring. {fix}"
                 ),
                 Some(expr.span),
             ));
@@ -360,7 +476,7 @@ pub(super) fn infer_call_expr(
                 refinement: None,
             };
         }
-        Some(CrossModuleResolution::Ambiguous { name, candidates }) => {
+        Some(CallResolution::Ambiguous { name, candidates }) => {
             diagnostics.push(Diagnostic::error(
                 codes::N008,
                 format!(
@@ -381,28 +497,46 @@ pub(super) fn infer_call_expr(
                 refinement: None,
             };
         }
-        Some(CrossModuleResolution::Found(_)) | None => {}
+        Some(CallResolution::FoundMono(_) | CallResolution::FoundGeneric { .. }) | None => {}
     }
 
-    let sig = match resolution.and_then(|resolution| match resolution {
-        CrossModuleResolution::Found(sig) => Some(sig),
+    // LG-1: a resolved generic reaches Fallback 1 by the resolver's verdict, never by a
+    // bare-name table. Its references point into the universe, so copying them out ends
+    // the resolution's borrow of the tracker before the fallbacks take `&mut tracker`.
+    let generic: Option<(&str, &crate::ast::FnDef)> = match &resolution {
+        Some(CallResolution::FoundGeneric { definer, def }) => Some((*definer, *def)),
         _ => None,
-    }) {
-        Some(sig) => sig,
-        None => {
-            return infer_unresolved_call_expr(
-                expr,
-                env,
-                context,
-                tracker,
-                diagnostics,
-                callee_name,
-                typed_args,
-            );
-        }
+    };
+    let sig = match resolution {
+        Some(CallResolution::FoundMono(sig)) => Some(sig),
+        _ => None,
+    };
+    let Some(sig) = sig else {
+        return infer_unresolved_call_expr(
+            expr,
+            env,
+            context,
+            tracker,
+            diagnostics,
+            UnresolvedCallee {
+                name: callee_name,
+                generic,
+            },
+            typed_args,
+        );
     };
 
     finish_resolved_call_expr(expr, sig, universe, diagnostics, callee_name, typed_args)
+}
+
+/// A callee the resolver did not match to a non-generic signature: either the generic it found
+/// in the caller's scope (LG-1), for Fallback 1 to monomorphize, or nothing, in which case the
+/// enum-variant and closure-local fallbacks decide.
+struct UnresolvedCallee<'u> {
+    /// The callee as spelled, for diagnostics and the typed `Call` on the error path.
+    name: String,
+    /// The generic the resolver found, with the module that defines it.
+    generic: Option<(&'u str, &'u crate::ast::FnDef)>,
 }
 
 fn infer_unresolved_call_expr(
@@ -411,12 +545,20 @@ fn infer_unresolved_call_expr(
     context: TypeCheckContext<'_>,
     tracker: &mut MonomorphTracker,
     diagnostics: &mut Vec<Diagnostic>,
-    callee_name: String,
+    callee: UnresolvedCallee<'_>,
     mut typed_args: Vec<TypedExpr>,
 ) -> TypedExpr {
-    let (function_sigs, _actor_sigs, module_name, universe) = context.parts();
-    // Fallback 1: check generic function registry for monomorphization
-    if let Some((definer_module, generic_def)) = universe.generic_fns.get(&callee_name).cloned() {
+    let UnresolvedCallee {
+        name: callee_name,
+        generic,
+    } = callee;
+    let (function_sigs, actor_sigs, module_name, universe) = context.parts();
+    // Fallback 1 (LG-1): the generic function the resolver found in the caller's scope —
+    // its own module, a `use` import, or a qualified path — under the visibility and ring
+    // gates a non-generic callee passes. Nothing here consults a bare-name table.
+    if let Some((definer, def)) = generic {
+        let definer_module = definer.to_owned();
+        let generic_def = def.clone();
         // PR-1: the inference layer is name-only; bounds live on the AST.
         // Phase 4 (row polymorphism): every POSITIONAL consumer below zips
         // binders against TYPE-kinded concrete args, so the effect-kinded
@@ -450,28 +592,13 @@ fn infer_unresolved_call_expr(
 
         // Resolve type args: turbofish or inference
         let concrete_args: Vec<Type> = if !turbofish_blocked && !expr.callee.type_args.is_empty() {
-            expr.callee
-                .type_args
-                .iter()
-                .enumerate()
-                .map(|(i, ta)| {
-                    // HK turbofish: a higher-kinded parameter (`F: * -> *`)
-                    // is supplied as a bare constructor NAME
-                    // (`unwrap::<Box, i64>`). The inference path binds it to
-                    // `TypeCtor(Box)` via unify; mirror that here so the
-                    // body's `HktApp{F,[A]}` erases to `Named(Box,[A])`.
-                    // Resolving normally would yield a malformed 0-arg
-                    // `Named(Box, [])` (Box has arity 1) that trips the
-                    // use-site arity gate / path-substitution guard.
-                    if let Some(pname) = type_params.get(i)
-                        && hkt.iter().any(|(n, _)| n == pname)
-                    {
-                        Type::TypeCtor(ta.path.display_name())
-                    } else {
-                        resolve_type_expr(ta, universe, &HashMap::new(), &[])
-                    }
-                })
-                .collect()
+            turbofish_type_args(
+                &expr.callee.type_args,
+                type_params,
+                &hkt,
+                universe,
+                &tracker.current_instance_subst,
+            )
         } else {
             // Infer via unification
             let formal_types: Vec<Type> = generic_def
@@ -555,28 +682,26 @@ fn infer_unresolved_call_expr(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
-        // Re-narrow integer-LITERAL arguments to the now-known concrete
-        // (substituted) parameter types. A generic signature is NOT in
-        // `function_sigs`, so the arg loop above ran with `expected = None`
-        // (CF-I1): an `IntLit` arg at a `T` position stayed `IntLit` and
+        // Narrow every argument to the now-known concrete (substituted)
+        // parameter type, and report one that does not fit it
+        // (`narrow_generic_arguments`). A generic signature is NOT in
+        // `function_sigs`, so the arg loop above pinned an argument only as far
+        // as a turbofish or the arguments before it had bound its type
+        // parameters (CF-I1): an `IntLit` at a `T` position stayed `IntLit` and
         // would default to i64 by the end-of-typecheck mop-up. When this
         // instance binds T=i32/u32, that default mismatches the i32/u32
-        // parameter, and AIR emits an `i64.const` into an i32 call slot —
-        // an INVALID wasm module that only fails at instantiation. Mirror
-        // the non-generic path's `infer_arg_with_expected` narrowing, now
-        // that type-arg inference has supplied the concrete param types.
-        for (i, param) in generic_def.params.iter().enumerate() {
-            let Some(arg) = typed_args.get_mut(i) else {
-                continue;
-            };
-            if !matches!(arg.ty, Type::IntLit(_)) {
-                continue;
-            }
-            let concrete = resolve_type_expr(&param.ty, universe, &subst, &[]);
-            if type_is_concrete(&concrete) && type_compatible(&concrete, &arg.ty) {
-                resolve_int_literals_or_reject(arg, &concrete, codes::T071, diagnostics);
-            }
-        }
+        // parameter, and AIR emits an `i64.const` into an i32 call slot — an
+        // INVALID wasm module that only fails at instantiation.
+        narrow_generic_arguments(
+            &generic_def,
+            type_params,
+            &hkt,
+            &subst,
+            &callee_name,
+            &mut typed_args,
+            universe,
+            diagnostics,
+        );
 
         // Phase 4 (row polymorphism): bind each row variable from the actual
         // arguments' effect rows (union across occurrences = least solution;
@@ -623,23 +748,66 @@ fn infer_unresolved_call_expr(
                 format!("$!{}", names.join("$"))
             })
             .collect();
+        // The mangle is built from the generic's OWN name, never from the callee's
+        // spelling: a qualified call (`lib::pick(..)`, or the self-qualified `own::f(..)`)
+        // arrives with `callee_name == "lib::pick"`, which would otherwise mangle to
+        // `lib::lib::pick__i64` [audit-1a].
         let mangled = if mangled_args.is_empty() && row_component.is_empty() {
-            callee_name.to_string()
+            generic_def.name.clone()
         } else {
             // R2: `$`-join (not `_`) so distinct multi-arg instantiations can't
             // fuse — `g<Foo_Bar, X>` and `g<Foo, Bar_X>` produced the same
             // `_`-joined key and silently dropped the second body.
             format!(
                 "{}__{}{}",
-                callee_name,
+                generic_def.name,
                 mangled_args.join("$"),
                 row_component
             )
         };
-        let qualified = format!("{}::{}", module_name, mangled);
+        // LG-5: an instance built while a state-backed method body is being built is
+        // state-backed too (its allocations must land on the persistent channel with the
+        // body's), so it takes the suffix the method instances take (`methods.rs`).
+        // Without it a definer-keyed instance would be shared between a state-routed body
+        // and a plain caller, and whichever came first would decide where the other's
+        // allocations live. UNREACHABLE from source today and therefore unpinned:
+        // `state_mono_depth` rises only inside stdlib `Vec`/`Map` method bodies on a
+        // state-rooted receiver (`methods.rs`), and no stdlib free fn is generic. It becomes
+        // reachable, and needs its pin in `lexical_generics.rs`, the day a stdlib generic
+        // free fn is added or user types become state-colourable (spec §5.4, §9.1).
+        let mangled = if tracker.state_mono_depth > 0 {
+            format!("{mangled}{}", crate::air::STATE_VEC_MONO_SUFFIX)
+        } else {
+            mangled
+        };
+        // LG-5: the instance is named after its DEFINER and deduplicated per definer. Its
+        // body is checked in the definer's scope (LG-2), so it does not depend on who
+        // called it: two callers at one type share one body, which also removes the
+        // duplicate export name two callers used to produce (an I013 at certification).
+        let qualified = format!("{definer_module}::{mangled}");
 
         // Cache-before-check: prevents recursive deadlock
-        if tracker.reserve_specialization(&qualified, expr.span, diagnostics) {
+        // IK-1 (car C8): the key is bound to this generic as well as its arguments, so a
+        // generic elsewhere whose instance spells the same key (a method `Bx<T>::rd` beside a free
+        // `Bx__rd<T>`) is refused (T285) instead of sharing this body.
+        let generic =
+            super::super::types::generic_function_label(&definer_module, &generic_def.name);
+        if tracker.reserve_specialization(
+            &qualified,
+            &generic,
+            &concrete_args,
+            expr.span,
+            diagnostics,
+        ) {
+            // The body is checked once: inside a speculation its report is kept until a
+            // real inference uses the instance (`begin_speculation`).
+            let attempt = tracker.begin_creation(&qualified);
+            let mut own = Vec::new();
+            let diagnostics: &mut Vec<Diagnostic> = if attempt.is_some() {
+                &mut own
+            } else {
+                &mut *diagnostics
+            };
             // Phase 4: rows written in the return type are instantiated via
             // the AST/Type overlay — the type-subst map is structurally
             // incapable of touching a row (rows are `Vec<String>` on the AST
@@ -666,6 +834,18 @@ fn infer_unresolved_call_expr(
                     codes::T151,
                     format!(
                         "monomorphization depth exceeded ({MAX_MONOMORPH_DEPTH}): `{callee_name}`"
+                    ),
+                    Some(expr.span),
+                ));
+            } else if tracker.stack_reserve_low() {
+                // SO-1 (car C7): one more instance body would not fit the checker's stack.
+                // FAIL DIRECTION: closed (`stack_reserve_low`).
+                diagnostics.push(Diagnostic::error(
+                    codes::T151,
+                    format!(
+                        "generic instances nest deeper than the type checker's stack holds, at \
+                         depth {}: `{callee_name}`",
+                        tracker.depth
                     ),
                     Some(expr.span),
                 ));
@@ -701,39 +881,45 @@ fn infer_unresolved_call_expr(
                 // body check so `current_effects` can carry it.
                 let mono_row =
                     resolve_effect_row_with_vars(&generic_def.effects, universe, &row_bindings);
-                // Scoped save/restore of `current_effects` for ROW-POLY monos
-                // only (byte-identity for everything else): it is assigned
-                // once, for non-generic top-level fns, with no save/restore —
-                // so without this a closure inside this body would take the
-                // CALLER's row as its inference fallback and placeholder.
-                let saved_effects = if row_params.is_empty() {
-                    None
-                } else {
-                    Some(std::mem::replace(
-                        &mut tracker.current_effects,
-                        mono_row.clone(),
-                    ))
-                };
-                // BUG-5b: a free-fn instance body is re-checked in the CALLING
-                // module's context (`context` below — its sigs, and the checked
-                // module's `use` scope and ring), so its callee names resolve in
-                // the caller's scope, not the definer's. The instance is governed
-                // by the MEET of the definer and those scopes (round 3 — the
-                // definer alone let a trusted generic's `handle Unsafe` discharge
-                // a caller's untrusted helper, and an inner-ring generic's
-                // exemption hide a caller's FFI chain). Round 2: anything
-                // lambda-lifted out of this body is named `{caller}::__closure_N`
-                // and needs the same home, so publish it for the lift site;
-                // restored after the body so a nested instance of another
-                // module's generic cannot leak this home outward.
-                let home = tracker.instance_home(&definer_module, module_name);
-                let saved_instance_home = tracker.current_instance_home.replace(home.clone());
+                // LG-2: the body is re-checked in its DEFINER's scope — the definer's
+                // function sigs and module name (`definer_context`) and, through the
+                // tracker's scope frame, the definer's `use` scope and ring, the
+                // instance's own row as the closure-inference fallback (not the
+                // caller's: with one body per definer, the first caller's row would
+                // otherwise be baked into every caller's instance), and no expected type
+                // carried in from the call site. The caller's scope is consulted
+                // nowhere. Before this the body was checked in the CALLING module's
+                // context, so a generic reached its instantiator's PRIVATE functions by
+                // bare name (SR-019; KNOWN_GAPS "Generic functions resolve by bare name
+                // across modules", second vector), and the security walks had to take
+                // the meet of every module that scope reached. Anything lambda-lifted
+                // out of this body is homed under the same definer
+                // (`current_instance_definer`); both are restored after the body so a
+                // nested instance of another module's generic cannot leak outward.
+                let definer_sigs = tracker.definer_sigs(&definer_module, expr.span, diagnostics);
+                let definer_context =
+                    TypeCheckContext::new(&definer_sigs, actor_sigs, &definer_module, universe);
+                let frame = tracker.enter_instance_scope(
+                    &definer_module,
+                    mono_row.clone(),
+                    expr.span,
+                    diagnostics,
+                );
+                let saved_instance_definer = tracker
+                    .current_instance_definer
+                    .replace(definer_module.clone());
+                // The types the body writes take the substitution its signature took
+                // (`resolve_written_type`); restored with the definer below.
+                let saved_instance_subst = std::mem::replace(
+                    &mut tracker.current_instance_subst,
+                    written_type_subst(&subst),
+                );
                 let body = check_function_block(
                     &params,
                     &mono_ret,
                     &HashMap::new(),
                     &generic_def.body,
-                    context,
+                    definer_context,
                     tracker,
                     diagnostics,
                     &mono_param_refinements,
@@ -762,17 +948,15 @@ fn infer_unresolved_call_expr(
                     &std::collections::HashSet::new(),
                     super::super::BodyKind::Free,
                 );
-                tracker.current_instance_home = saved_instance_home;
-                if let Some(prev) = saved_effects {
-                    tracker.current_effects = prev;
-                }
-                // BUG-5b: `qualified` is prefixed with the CALLING module (a
-                // `use`-imported generic instantiates under the caller's name),
-                // so the home is recorded beside the instance for the effect and
-                // ring walks — keying on the name prefix (or on the filing
-                // module) would check an untrusted module's body under a trusted
-                // caller's authority (E002 launder).
-                tracker.instance_homes.insert(qualified.clone(), home);
+                tracker.current_instance_definer = saved_instance_definer;
+                tracker.current_instance_subst = saved_instance_subst;
+                tracker.leave_instance_scope(frame);
+                // LG-4: the instance answers to its definer — the only scope its names
+                // resolved in — for the effect and ring walks (`governing_context`), not
+                // to the module it is filed in.
+                tracker
+                    .instance_homes
+                    .insert(qualified.clone(), definer_module.clone());
                 tracker.functions.push(TypedFunction {
                     ret_flow: false,
                     name: qualified.clone(),
@@ -798,6 +982,7 @@ fn infer_unresolved_call_expr(
                 });
                 tracker.depth -= 1;
             }
+            tracker.end_creation(attempt, &qualified, own);
         }
 
         // Phase 4: the CALLER-visible return type gets the same row overlay as
@@ -851,22 +1036,18 @@ fn infer_unresolved_call_expr(
     // produce identical TypedExpr shapes — both route through
     // the SAME `infer_variant_type_args`-equivalent code below.
     {
-        // Step 1: collect candidate enum names that contain a
-        // variant matching the callee's last segment.
         let variant_segment = expr.callee.segments.last().cloned().unwrap_or_default();
-        let qualifier: Option<&String> = if expr.callee.segments.len() == 2 {
-            expr.callee.segments.first()
-        } else {
-            None
-        };
-
-        let candidate_enums: Vec<String> = if let Some(qual) = qualifier {
-            // Qualified path: only consider the named enum.
-            if universe.enums.get(qual).is_some_and(|(_, variants)| {
-                variants.iter().any(|(name, _)| name == &variant_segment)
-            }) {
-                vec![qual.clone()]
-            } else if universe.enums.contains_key(qual) {
+        // Steps 1 and 2 (candidate enums, then disambiguation) live in
+        // `classify_variant_callee`, shared with `infer_call_expr`'s payload-slot
+        // pin so the two make the same decision.
+        let chosen_enum_name: Option<String> = match classify_variant_callee(
+            &expr.callee,
+            universe,
+            tracker,
+        ) {
+            VariantCallee::Chosen(enum_name) => Some(enum_name),
+            VariantCallee::NotAVariant => None,
+            VariantCallee::NoSuchVariant(qual) => {
                 // Enum exists but variant doesn't — fire T072 and
                 // bail. This is more specific than the bare-variant
                 // "not found" path which falls through to T062.
@@ -884,64 +1065,30 @@ fn infer_unresolved_call_expr(
                     span: expr.span,
                     refinement: None,
                 };
-            } else {
-                // Qualifier is not a known enum — fall through to
-                // T062 below.
-                Vec::new()
             }
-        } else if expr.callee.segments.len() == 1 {
-            // Bare path: scan all enums for matching variant.
-            // BTreeSet for deterministic ordering per N22-PRB.
-            let mut matches: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-            for (enum_name, (_, variants)) in &universe.enums {
-                if variants.iter().any(|(name, _)| name == &variant_segment) {
-                    matches.insert(enum_name.clone());
-                }
-            }
-            matches.into_iter().collect()
-        } else {
-            // 3+ segments — not a variant call.
-            Vec::new()
-        };
-
-        // Step 2: disambiguate.
-        let chosen_enum_name: Option<String> = match candidate_enums.len() {
-            0 => None,
-            1 => Some(candidate_enums[0].clone()),
-            _ => {
-                // N5-PRB: prefer annotation context.
-                let expected_enum = match &tracker.current_expected_type {
-                    Some(Type::Named(name, _)) => Some(name.clone()),
-                    _ => None,
-                };
-                if let Some(exp) = expected_enum
-                    && candidate_enums.iter().any(|n| n == &exp)
-                {
-                    Some(exp)
-                } else {
-                    // N22-PRB: T236 ambiguous bare variant.
-                    let listed = candidate_enums
-                        .iter()
-                        .map(|n| format!("`{n}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    diagnostics.push(Diagnostic::error(
+            VariantCallee::Ambiguous(candidate_enums) => {
+                // N22-PRB: T236 ambiguous bare variant.
+                let listed = candidate_enums
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                diagnostics.push(Diagnostic::error(
                             codes::T236,
                             format!(
                                 "ambiguous bare variant `{variant_segment}` — found in enums [{listed}]; add a type annotation (`let x: EnumName<...> = {variant_segment}(...)`) or qualify the constructor (`EnumName::{variant_segment}(...)`)"
                             ),
                             Some(expr.span),
                         ));
-                    return TypedExpr {
-                        ty: Type::Error,
-                        kind: TypedExprKind::Call(TypedCallExpr {
-                            callee: callee_name,
-                            args: typed_args,
-                        }),
-                        span: expr.span,
-                        refinement: None,
-                    };
-                }
+                return TypedExpr {
+                    ty: Type::Error,
+                    kind: TypedExprKind::Call(TypedCallExpr {
+                        callee: callee_name,
+                        args: typed_args,
+                    }),
+                    span: expr.span,
+                    refinement: None,
+                };
             }
         };
 
@@ -1005,6 +1152,31 @@ fn infer_unresolved_call_expr(
                     ));
                 }
             }
+            // CF-I3 for payloads: an integer literal that its concrete declared slot
+            // cannot hold (`S::V(5000000000)` for `V(i32)`, or any integer literal
+            // for `V(f64)`) is not narrowed by the pin in `infer_call_expr`, so it
+            // stays `IntLit` — skipped by the check above — and the end-of-typecheck
+            // mop-up would default it to `i64`: 8 bytes stored into a narrower slot,
+            // past the end of the cell when that variant is the widest. Reject it,
+            // as the record-field path does. A type-parameter position is not
+            // checked here: it is pinned to the expected type's instance, and a
+            // literal that does not fit leaves the whole value incompatible with
+            // that slot, which the slot's own check reports.
+            for (formal, arg) in payload_types.iter().zip(typed_args.iter()) {
+                if let Type::IntLit(n) = arg.ty
+                    && type_is_concrete(formal)
+                {
+                    diagnostics.push(Diagnostic::error(
+                        codes::T071,
+                        format!(
+                            "enum variant `{variant_segment}` payload expected `{}`, found the \
+                             integer literal `{n}`, which does not fit it",
+                            render_type(formal)
+                        ),
+                        Some(arg.span),
+                    ));
+                }
+            }
 
             // Refinement quarantine (Phase 2): variant refinement discharge now
             // runs in the v2 obligation pass, not inline here.
@@ -1017,10 +1189,56 @@ fn infer_unresolved_call_expr(
                 for (formal, actual) in payload_types.iter().zip(typed_args.iter()) {
                     unify(formal, &actual.ty, &mut bindings);
                 }
+                // A type parameter no payload binds (`B` in `Either::L(7)`) takes the
+                // expected instance's argument, as a unit variant's parameters do (GAP 2).
+                // Left unbound it became `Type::Error`, which lowers to zero width, so
+                // under `let e: Either<i32, i64>` the construct registered and allocated
+                // `Either<i32, error>` (8 bytes) rather than the 12-byte instance its
+                // readers use. A parameter a payload did bind keeps that binding, so a
+                // payload of the wrong type still mismatches the slot.
+                if let Some(instance) = expected_enum_instance(&enum_name, &type_params, tracker) {
+                    for (param, arg) in instance {
+                        bindings.entry(param).or_insert(arg);
+                    }
+                }
                 let concrete_args: Vec<Type> = type_params
                     .iter()
                     .map(|p| bindings.get(p).cloned().unwrap_or(Type::Error))
                     .collect();
+                // SR-032: a payload whose declared type mentions a type parameter is
+                // pinned while it is inferred only when the expected type names the
+                // instance (`variant_payload_slots`). Otherwise it was typed by its own
+                // value, so `let b = B::V((1, 40));` for `enum B<T> { V((i32, T)) }`
+                // laid the tuple out as `(i64, i64)` while a `match` read it as
+                // `(i32, i64)`, and a closure taking a `(i64, i64)` was stored in a
+                // `Fn((i32, i64)) -> T` payload unchecked. Each such payload is fitted
+                // to the instance now (`fit_to_instance_slot`), and one stored
+                // otherwise is T071, as a concrete payload's mismatch is above.
+                let instance: HashMap<String, Type> = type_params
+                    .iter()
+                    .cloned()
+                    .zip(concrete_args.iter().cloned())
+                    .collect();
+                for (formal, arg) in payload_types.iter().zip(typed_args.iter_mut()) {
+                    if !type_mentions_generic(formal) {
+                        continue;
+                    }
+                    let slot = apply_subst(formal, &instance);
+                    if !fit_to_instance_slot(arg, &slot, codes::T071, diagnostics) {
+                        let mut concrete = slot;
+                        default_int_lit_in_type(&mut concrete);
+                        diagnostics.push(Diagnostic::error(
+                            codes::T071,
+                            format!(
+                                "enum variant `{variant_segment}` payload expected `{}`, found `{}`",
+                                render_type(&concrete),
+                                render_type(&arg.ty)
+                            ),
+                            Some(arg.span),
+                        ));
+                        arg.ty = Type::Error;
+                    }
+                }
                 let cty = Type::Named(enum_name.clone(), concrete_args.clone());
 
                 // T242: cap-smuggle defense at generic-enum
@@ -1140,19 +1358,16 @@ fn infer_unresolved_call_expr(
             let Some(arg) = typed_args.get_mut(idx) else {
                 break;
             };
-            // Narrow a fitting integer-LITERAL arg to the closure's concrete
-            // parameter width. The arg loop above ran with `expected = None`
-            // (the callee is a local, not a resolved sig), so an `IntLit` at
-            // an i32/u32 closure param stayed `IntLit` and would default to
-            // i64 — AIR then emits an `i64.const` into a narrow `call_indirect`
-            // slot → INVALID wasm. Mirrors the resolved-function-call and
-            // generic-call narrowing. A non-fitting / incompatible literal
-            // stays `IntLit` and is reported by the `type_compatible` check
-            // just below (overflow → T071), exactly as before.
-            if matches!(arg.ty, Type::IntLit(_))
-                && type_is_concrete(expected)
-                && type_compatible(expected, &arg.ty)
-            {
+            // Narrow each argument to the closure's concrete parameter type. The
+            // arg loop above pinned it already (`closure_param_slots`), so this
+            // is the backstop for a parameter the loop did not see: an `IntLit`
+            // left at an i32/u32 closure param would default to i64, and AIR
+            // would emit an `i64.const` into a narrow `call_indirect` slot →
+            // INVALID wasm. Mirrors the resolved-function-call and generic-call
+            // narrowing. A non-fitting / incompatible literal stays `IntLit` and
+            // is reported by the `type_compatible` check just below (overflow →
+            // T071), exactly as before.
+            if type_is_concrete(expected) && type_compatible(expected, &arg.ty) {
                 resolve_int_literals_or_reject(arg, expected, codes::T071, diagnostics);
             }
             if !type_compatible(expected, &arg.ty) {
@@ -1166,6 +1381,37 @@ fn infer_unresolved_call_expr(
                         ),
                         Some(expr.span),
                     ));
+            } else if !error_reported(diagnostics)
+                && fills_unknown_part(expected, &arg.ty, diagnostics)
+            {
+                // Remediation defect UT-1, C4 review 1: calling a closure writes each argument
+                // into its parameter. In an instance whose closure parameter a type argument
+                // nothing bound typed (`f(d)` in `callit<T>(o: Option<T>, f: Fn(T) -> i64, d:
+                // (i64, i64))`, called with `Option::None`), that parameter has no width, so the
+                // argument was laid out at its own types and the closure read it at its own:
+                // 171798692840 for a `(i32, i64)` reader. Passing that closure into the
+                // `Fn(T) -> i64` slot stays a read: the slot's parameter is the unknown one, so its
+                // caller has nothing to write into the closure's. The call here is the write. A
+                // function value whose own parameter is the unknown one is refused where it would
+                // meet a slot that fills it (`type_compatible`, `fills_unknown_part`; C4 review 2,
+                // B1), except where a generic record or enum carries it whole: a named type's
+                // type arguments are compared one way, so `H<Error>` fits `H<(i64, i64)>` although
+                // `T` types a function's parameter in `H`, and a call through that field at the
+                // concrete type writes into the parameter unrefused (UT-2, OPEN in
+                // `tests/attack/KNOWN_GAPS.md`).
+                // Fails closed: refused with the call's own code while no error has been
+                // reported, as `check_return` refuses a returned value.
+                diagnostics.push(unknown_part_write_diagnostic(
+                    codes::T071,
+                    format!(
+                        "closure-typed local `{callee_name}` cannot take argument #{} of type `{}`",
+                        idx + 1,
+                        render_unknown_parts(&arg.ty)
+                    ),
+                    unknown_part_words("its parameter's type", expected),
+                    arg.span,
+                    UnknownWriteSite::FunctionValue,
+                ));
             }
         }
         let ret_ty = (**fn_ret).clone();
@@ -1183,11 +1429,41 @@ fn infer_unresolved_call_expr(
         };
     }
 
-    diagnostics.push(Diagnostic::error(
-        codes::T062,
-        format!("undefined function `{callee_name}`"),
-        Some(expr.span),
-    ));
+    // LG-1: a generic of this bare name may exist in a module the caller has not imported
+    // — a call that compiled before generics obeyed `use`. Say so, and recommend an
+    // import only where one would succeed: a `pub` definer takes `use` or a qualified
+    // call; a private one would make both T155, so its remedy is `pub`. The longer
+    // wording is added only on this path, so a T062 with no such generic keeps its text.
+    let definers = universe.generic_definers_of(&callee_name);
+    let listed = |public: bool| -> Vec<String> {
+        definers
+            .iter()
+            .filter(|(_, visibility)| {
+                matches!(visibility, crate::ast::Visibility::Public) == public
+            })
+            .map(|(module, _)| format!("`{module}`"))
+            .collect()
+    };
+    let public = listed(true);
+    let private = listed(false);
+    let message = if !public.is_empty() {
+        format!(
+            "undefined function `{callee_name}`: a generic `{callee_name}` is defined in module \
+             {} but is not in scope here; import its module with `use sigil::<module>;` or \
+             qualify the call as `<module>::{callee_name}(...)`",
+            public.join(", ")
+        )
+    } else if !private.is_empty() {
+        format!(
+            "undefined function `{callee_name}`: a generic `{callee_name}` is defined in module \
+             {} but is private; mark it `pub` there, then import its module with \
+             `use sigil::<module>;` or qualify the call as `<module>::{callee_name}(...)`",
+            private.join(", ")
+        )
+    } else {
+        format!("undefined function `{callee_name}`")
+    };
+    diagnostics.push(Diagnostic::error(codes::T062, message, Some(expr.span)));
     TypedExpr {
         ty: Type::Error,
         kind: TypedExprKind::Call(TypedCallExpr {
@@ -1197,6 +1473,483 @@ fn infer_unresolved_call_expr(
         span: expr.span,
 
         refinement: None,
+    }
+}
+
+/// The slots a call's arguments are written to, decided before any argument is
+/// inferred (CF-I7: from the callee, the expected type and the bindings in scope,
+/// never an argument).
+enum ArgSlots {
+    /// Each argument takes its slot's type: a resolved function's parameters, an
+    /// enum variant's payloads, or a closure-typed local's parameters.
+    Params(Vec<Type>),
+    /// A generic function, or a generic enum's variant with no instance in view:
+    /// each parameter's or payload's declared type with its type parameters free
+    /// (`formals`), and the type arguments a turbofish names (`bound`). An
+    /// argument is pinned to its formal once the turbofish or the
+    /// arguments before it have bound every type parameter the formal mentions:
+    /// the construct-slot rule of a resolved call, for the slots a generic call
+    /// can already see. Before, no argument of a generic function was pinned, so
+    /// `g(true, (1, 40))` for `t: (i32, i64)` laid the tuple out as `(i64, i64)`
+    /// while the instance read it as `(i32, i64)`. Fallback 1 narrows the rest
+    /// once the instance is known (`narrow_generic_arguments`).
+    Generic {
+        formals: Vec<Type>,
+        bound: HashMap<String, Type>,
+        /// Whether a slot that mentions a function type stays unpinned: true for
+        /// a generic function, whose closure argument's effect row can bind a row
+        /// variable (`type_mentions_fn`). False for a generic enum, which declares
+        /// no row variable (E011), so its function-typed payload is pinned like
+        /// any other. With the filter, `W::F((1, 40, f), 7)` for
+        /// `F((i32, i64, Fn(i64) -> i64), T)` laid the tuple out as `(i64, i64, _)`,
+        /// and no fit reached that payload, since its type mentions no type
+        /// parameter.
+        unpin_fn_slots: bool,
+    },
+    /// Nothing to pin: an intrinsic, an unknown callee, or a call Fallback 1 or 2
+    /// rejects (a row-polymorphic turbofish, an ambiguous or missing variant).
+    Unpinned,
+}
+
+/// What the pre-loop resolution leaves for the argument loop of `infer_call_expr`,
+/// with every borrow of the tracker ended: the loop takes `&mut tracker`.
+enum PreResolution<'u> {
+    /// A non-generic callee: its parameter types, cloned out of the signature.
+    Mono(Vec<Type>),
+    /// A generic callee: its definition, borrowed from the universe, which the
+    /// argument loop never mutates.
+    Generic(&'u crate::ast::FnDef),
+    /// Nothing to pin: an intrinsic, or a callee the resolver refused (private,
+    /// cross-ring, ambiguous) — its arguments are typed only to report them.
+    Unpinned,
+    /// The resolver found no function of either kind: the variant and
+    /// closure-local fallbacks decide the slots.
+    Unresolved,
+}
+
+/// The call-site contract of a resolved callee — what the region sink, the `where
+/// region` obligations, the `@ReadOnly` gate (T253) and the exclusivity gate (T255)
+/// hold a call to — read off a non-generic signature or built from a generic
+/// definition (LG-1): a generic callee is held to exactly the contract a
+/// non-generic callee with the same parameters is. Its formals keep their type
+/// parameters free, which suffices: a `Region` parameter and an `@in r` slot are
+/// type-parameter-independent, and the mutability gate tests the ARGUMENT's type.
+struct CalleeContract {
+    params: Vec<Type>,
+    param_regions: Vec<ParamRegion>,
+    param_region_outlives: Vec<(u32, u32)>,
+    param_mutability: Vec<crate::ast::Mutability>,
+}
+
+impl CalleeContract {
+    fn of_sig(sig: &FunctionSig) -> Self {
+        Self {
+            params: sig.params.clone(),
+            param_regions: sig.param_regions.clone(),
+            param_region_outlives: sig.param_region_outlives.clone(),
+            param_mutability: sig.param_mutability.clone(),
+        }
+    }
+
+    fn of_generic(def: &crate::ast::FnDef, universe: &TypeUniverse) -> Self {
+        let type_params = crate::ast::type_kinded_param_names(def);
+        let hkt = crate::ast::hkt_params(&def.type_params);
+        Self {
+            params: def
+                .params
+                .iter()
+                .map(|p| {
+                    resolve_type_expr_kinded(&p.ty, universe, &HashMap::new(), &type_params, &hkt)
+                })
+                .collect(),
+            param_regions: universe::param_regions_of(&def.params),
+            param_region_outlives: universe::param_region_outlives_of(
+                &def.params,
+                &def.region_outlives,
+            ),
+            param_mutability: def.params.iter().map(|p| p.mutability).collect(),
+        }
+    }
+}
+
+/// The formals of a generic callee for `ArgSlots::Generic`, with the type
+/// arguments its turbofish names, resolved as Fallback 1 resolves them. A
+/// turbofish on a function with an effect-row variable is `Unpinned`: Fallback 1
+/// rejects it (E011).
+fn generic_formal_slots(
+    generic_def: &crate::ast::FnDef,
+    callee: &crate::ast::Path,
+    universe: &TypeUniverse,
+    instance_subst: &HashMap<String, Type>,
+) -> ArgSlots {
+    let type_params = crate::ast::type_kinded_param_names(generic_def);
+    let hkt = crate::ast::hkt_params(&generic_def.type_params);
+    let bound: HashMap<String, Type> = if callee.type_args.is_empty() {
+        HashMap::new()
+    } else if !crate::ast::effect_row_param_names(generic_def).is_empty() {
+        return ArgSlots::Unpinned;
+    } else {
+        type_params
+            .iter()
+            .cloned()
+            .zip(turbofish_type_args(
+                &callee.type_args,
+                &type_params,
+                &hkt,
+                universe,
+                instance_subst,
+            ))
+            .collect()
+    };
+    ArgSlots::Generic {
+        formals: generic_def
+            .params
+            .iter()
+            .map(|p| resolve_type_expr_kinded(&p.ty, universe, &HashMap::new(), &type_params, &hkt))
+            .collect(),
+        bound,
+        unpin_fn_slots: true,
+    }
+}
+
+/// A turbofish's type arguments, in order (a generic function's, and since remediation defect
+/// AF-1's second round a generic impl's associated function's, `infer_associated_fn_call`).
+/// A higher-kinded parameter
+/// (`F: * -> *`) is supplied as a bare constructor NAME (`unwrap::<Box, i64>`):
+/// the inference path binds it to `TypeCtor(Box)` via unify, and this mirrors
+/// that so the body's `HktApp{F,[A]}` erases to `Named(Box,[A])`. Resolving it
+/// normally would yield a malformed 0-arg `Named(Box, [])` (Box has arity 1)
+/// that trips the use-site arity gate / path-substitution guard.
+///
+/// A turbofish is a type the body wrote: inside an instance body it takes the instance's
+/// substitution (`instance_subst`, `resolve_written_type`), so `inner::<T>(x)` and
+/// `Vec::new::<T>()` name the instance's type. Before it, the turbofish resolved with none in
+/// scope, and such a call was refused (C5's recorded limit).
+pub(super) fn turbofish_type_args(
+    type_args: &[crate::ast::TypeExpr],
+    type_params: &[String],
+    hkt: &[(String, usize)],
+    universe: &TypeUniverse,
+    instance_subst: &HashMap<String, Type>,
+) -> Vec<Type> {
+    type_args
+        .iter()
+        .enumerate()
+        .map(|(i, ta)| {
+            if let Some(pname) = type_params.get(i)
+                && hkt.iter().any(|(n, _)| n == pname)
+            {
+                Type::TypeCtor(ta.path.display_name())
+            } else {
+                resolve_written_type(ta, universe, instance_subst)
+            }
+        })
+        .collect()
+}
+
+/// The parameter types of the closure-typed local a call names, for
+/// `ArgSlots::Params`. The closure path of `infer_unresolved_call_expr` reaches
+/// exactly this callee once nothing resolved, no generic function has the name
+/// and no enum declares it as a variant. Its arguments were inferred unpinned,
+/// so `f((1, 40))` for `f: Fn((i32, i64)) -> i64` laid the tuple out as
+/// `(i64, i64)`.
+fn closure_param_slots(
+    callee: &crate::ast::Path,
+    callee_name: &str,
+    env: &HashMap<String, Type>,
+) -> ArgSlots {
+    match env.get(callee_name) {
+        Some(Type::Fn(params, ..)) if callee.segments.len() == 1 => {
+            ArgSlots::Params(params.clone())
+        }
+        _ => ArgSlots::Unpinned,
+    }
+}
+
+/// Whether `t` contains a function type anywhere. A generic function's
+/// function-typed slot is left unpinned (`ArgSlots::Generic`'s `unpin_fn_slots`),
+/// so that no expected type reaches an argument whose closure binds the
+/// function's row variable (`bind_and_check_effect_rows`). This is a precaution:
+/// closure inference reads no expected type today. Its cost is the parts beside
+/// a function type, which are narrowed after inference instead, and an enum
+/// construct there, which is built first and is T071 where the instance reads
+/// it otherwise.
+pub(super) fn type_mentions_fn(t: &Type) -> bool {
+    match t {
+        Type::Fn(..) => true,
+        Type::Named(_, args) | Type::Tuple(args) => args.iter().any(type_mentions_fn),
+        Type::Array { elem, .. } => type_mentions_fn(elem),
+        Type::Ref(inner, _) | Type::Slice(inner) | Type::Ptr(inner) | Type::MutPtr(inner) => {
+            type_mentions_fn(inner)
+        }
+        _ => false,
+    }
+}
+
+/// What a call's callee names among the enum variants: Steps 1 and 2 of Fallback 2.
+enum VariantCallee {
+    /// The variant's enum: the only enum declaring it, or the one the expected type
+    /// names (N5-PRB).
+    Chosen(String),
+    /// `Q::V` where `Q` is an enum with no variant `V` (T072).
+    NoSuchVariant(String),
+    /// A bare variant several enums declare, none of them named by the expected type
+    /// (T236). The candidates are in `BTreeSet` order (N22-PRB).
+    Ambiguous(Vec<String>),
+    /// Not a variant constructor: no enum declares the name, the qualifier is not an
+    /// enum, or the path has three or more segments.
+    NotAVariant,
+}
+
+/// Which enum a call's callee constructs. It reads only the callee path, the
+/// universe and the expected type, never an argument (CF-I7), so `infer_call_expr`
+/// makes the same decision before its argument loop (to pin each argument to its
+/// payload slot) that Fallback 2 makes at construction.
+fn classify_variant_callee(
+    callee: &crate::ast::Path,
+    universe: &TypeUniverse,
+    tracker: &MonomorphTracker,
+) -> VariantCallee {
+    let declares = |variants: &[(String, Vec<Type>)], variant: &str| {
+        variants.iter().any(|(name, _)| name == variant)
+    };
+    let candidate_enums: Vec<String> = match callee.segments.as_slice() {
+        // Qualified path: only the named enum is a candidate.
+        [qual, variant] => match universe.enums.get(qual) {
+            Some((_, variants)) if declares(variants, variant) => vec![qual.clone()],
+            Some(_) => return VariantCallee::NoSuchVariant(qual.clone()),
+            // The qualifier is not an enum: the call falls through to T062.
+            None => return VariantCallee::NotAVariant,
+        },
+        // Bare path: every enum declaring the variant, in BTreeSet order (N22-PRB).
+        [variant] => universe
+            .enums
+            .iter()
+            .filter(|(_, (_, variants))| declares(variants, variant))
+            .map(|(name, _)| name.clone())
+            .collect::<std::collections::BTreeSet<String>>()
+            .into_iter()
+            .collect(),
+        // Three or more segments: not a variant call.
+        _ => return VariantCallee::NotAVariant,
+    };
+    match candidate_enums.as_slice() {
+        [] => VariantCallee::NotAVariant,
+        [only] => VariantCallee::Chosen(only.clone()),
+        // N5-PRB: the expected type picks among several candidates.
+        _ => match &tracker.current_expected_type {
+            Some(Type::Named(expected, _)) if candidate_enums.contains(expected) => {
+                VariantCallee::Chosen(expected.clone())
+            }
+            _ => VariantCallee::Ambiguous(candidate_enums),
+        },
+    }
+}
+
+/// The slot each argument of a variant constructor is stored into: the variant's
+/// declared payload types, with the enum's type parameters substituted from the
+/// expected type when it names this enum with fully concrete arguments — the
+/// instance a `let` annotation, a return type, a parameter or an enclosing slot
+/// asks for, as GAP 1 does for a generic record (`let e: G<i32> = G::V(3)` pins
+/// `3` to `i32`, so `unify` binds `T = i32` and the construct is the `G<i32>` the
+/// readers expect).
+///
+/// A generic enum with no instance in view takes `ArgSlots::Generic`: a payload is
+/// pinned once the payloads before it bind the type parameters its type mentions,
+/// as a generic function's argument is, and a function-typed payload too, since an
+/// enum binds no effect-row variable. Before, such a payload was never pinned,
+/// so `E::V(x, Some(5))` for `V(T, Option<T>)` with `x: i32` built the `Some` at
+/// `Option<i64>`; a payload bound later or only by a literal is fitted to the
+/// instance after the construct's bindings are known (`fit_to_instance_slot`).
+fn variant_payload_slots(
+    enum_name: &str,
+    callee: &crate::ast::Path,
+    universe: &TypeUniverse,
+    tracker: &MonomorphTracker,
+) -> ArgSlots {
+    let Some(variant) = callee.segments.last() else {
+        return ArgSlots::Unpinned;
+    };
+    let Some((type_params, variants)) = universe.enums.get(enum_name) else {
+        return ArgSlots::Unpinned;
+    };
+    let Some((_, payload_types)) = variants.iter().find(|(name, _)| name == variant) else {
+        return ArgSlots::Unpinned;
+    };
+    match expected_enum_instance(enum_name, type_params, tracker) {
+        Some(subst) => ArgSlots::Params(
+            payload_types
+                .iter()
+                .map(|payload| apply_subst(payload, &subst))
+                .collect(),
+        ),
+        None if !type_params.is_empty() => ArgSlots::Generic {
+            formals: payload_types.clone(),
+            bound: HashMap::new(),
+            unpin_fn_slots: false,
+        },
+        None => ArgSlots::Params(payload_types.clone()),
+    }
+}
+
+/// The instance of the generic enum `enum_name` that the expected type asks for, as a
+/// substitution of its type parameters: present only when the expected type names this
+/// enum with one argument per parameter and every argument is concrete (CF-I1), so a
+/// type parameter of the enclosing function is never bound into a construct. The
+/// `Ok(..)` / `Err(..)` shortcut reads its payload's slot through it too (remediation defect ST-1).
+pub(super) fn expected_enum_instance(
+    enum_name: &str,
+    type_params: &[String],
+    tracker: &MonomorphTracker,
+) -> Option<HashMap<String, Type>> {
+    match &tracker.current_expected_type {
+        Some(Type::Named(name, args))
+            if !type_params.is_empty()
+                && name == enum_name
+                && args.len() == type_params.len()
+                && args.iter().all(type_is_concrete) =>
+        {
+            Some(
+                type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// The diagnostic for argument `idx` of `callee_name`, whose type does not fit
+/// the parameter type `expected`: the protocol-aware T266 (typestate), T195 (a
+/// capability deadline) or T227 (an array size) where one applies, else T071.
+fn argument_mismatch_diagnostic(
+    callee_name: &str,
+    idx: usize,
+    expected: &Type,
+    arg: &TypedExpr,
+    universe: &TypeUniverse,
+) -> Diagnostic {
+    let arg_label = format!("argument #{}", idx + 1);
+    let site_ctx = format!("function `{callee_name}` argument #{}", idx + 1);
+    if let Some(t266) =
+        try_state_mismatch_diagnostic(expected, &arg.ty, universe, &site_ctx, arg.span)
+    {
+        // Typestate (T266): same protocol nominal, wrong state — the
+        // protocol-aware form of the generic T071 below.
+        t266
+    } else if let Some(t195) =
+        try_cap_deadline_diagnostic(expected, &arg.ty, &arg_label, &site_ctx, arg.span)
+    {
+        t195
+    } else if let Some(t227) =
+        try_array_size_mismatch_diagnostic(expected, &arg.ty, &site_ctx, arg.span)
+    {
+        t227
+    } else {
+        Diagnostic::error(
+            codes::T071,
+            format!(
+                "function `{}` expected argument of type `{}`, found `{}`",
+                callee_name,
+                render_type(expected),
+                render_type(&arg.ty)
+            ),
+            Some(arg.span),
+        )
+    }
+}
+
+/// Fallback 1, once the instance is known: fit each argument of a generic call
+/// to its parameter type with the instance's type arguments substituted
+/// (`fit_to_instance_slot`), and report one that does not fit.
+///
+/// The argument loop pins an argument only once a turbofish or the arguments
+/// before it have bound the type parameters its formal mentions, and never one
+/// whose formal mentions a function type (`type_mentions_fn`). An argument whose
+/// parameter is bound later (`g((4, 7), a)` for `t: (i32, T), a: T`), only by a
+/// literal (`g(0, (4, 7))`), inside the argument itself (`g((y, 5, 4))` for
+/// `t: (T, T, i64)` with `y: i32`), or beside a closure (`g((c, (1, 40)), 0)` for
+/// `p: (Fn(i64) -> i64, (i32, i64))`) was inferred with no slot, so its integer
+/// literals kept the `i64` default while the instance read the parameter's
+/// types. A generic call also had no argument check at all: `g(true, t)` for
+/// `t: (i32, i64)`, given a `(i64, i64)`, compiled and read the wrong bytes, and
+/// so did a closure taking a `(i64, i64)` for `Fn((i32, i64)) -> T`, at the top
+/// level or inside a tuple or an `Option`. Each argument stored otherwise than
+/// the instance reads it now gets the resolved call's diagnostic
+/// (`argument_mismatch_diagnostic`) and is poisoned to `Type::Error`.
+#[allow(clippy::too_many_arguments)]
+fn narrow_generic_arguments(
+    generic_def: &crate::ast::FnDef,
+    type_params: &[String],
+    hkt: &[(String, usize)],
+    subst: &HashMap<String, Type>,
+    callee_name: &str,
+    typed_args: &mut [TypedExpr],
+    universe: &TypeUniverse,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for (i, param) in generic_def.params.iter().enumerate() {
+        let Some(arg) = typed_args.get_mut(i) else {
+            continue;
+        };
+        let formal =
+            resolve_type_expr_kinded(&param.ty, universe, &HashMap::new(), type_params, hkt);
+        let slot = apply_subst(&formal, subst);
+        narrow_argument_to_instance_slot(callee_name, i, arg, slot, universe, diagnostics);
+    }
+}
+
+/// The generic call's argument rule, for one argument: fit it to its instance slot
+/// (`fit_to_instance_slot`), and give one stored otherwise than the instance reads it the
+/// resolved call's diagnostic (`argument_mismatch_diagnostic`), poisoning it to `Type::Error`.
+/// Run for each argument of a generic function's call (`narrow_generic_arguments`) and, since
+/// remediation defect AF-1 (car C5), of an associated function of a generic impl
+/// (`infer_associated_fn_call`), so the two are held to one rule.
+pub(super) fn narrow_argument_to_instance_slot(
+    callee_name: &str,
+    idx: usize,
+    arg: &mut TypedExpr,
+    slot: Type,
+    universe: &TypeUniverse,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !fit_to_instance_slot(arg, &slot, codes::T071, diagnostics) {
+        let mut concrete = slot;
+        default_int_lit_in_type(&mut concrete);
+        diagnostics.push(argument_mismatch_diagnostic(
+            callee_name,
+            idx,
+            &concrete,
+            arg,
+            universe,
+        ));
+        arg.ty = Type::Error;
+    }
+}
+
+/// The resolved call's argument rule, for one argument: `arg` must be compatible with its
+/// parameter's type `expected`, or it gets `argument_mismatch_diagnostic`. Run for each argument
+/// of a call resolved to a free function (`finish_resolved_call_expr`) and, since remediation
+/// defect AF-1 (car C5), of an associated function of an impl with no type parameters
+/// (`infer_associated_fn_call`), so the two are held to one rule.
+pub(super) fn check_resolved_argument(
+    callee_name: &str,
+    idx: usize,
+    expected: &Type,
+    arg: &TypedExpr,
+    universe: &TypeUniverse,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !type_compatible(expected, &arg.ty) {
+        diagnostics.push(argument_mismatch_diagnostic(
+            callee_name,
+            idx,
+            expected,
+            arg,
+            universe,
+        ));
     }
 }
 
@@ -1222,36 +1975,7 @@ fn finish_resolved_call_expr(
     }
 
     for (idx, (arg, expected)) in typed_args.iter().zip(sig.params.iter()).enumerate() {
-        if !type_compatible(expected, &arg.ty) {
-            let arg_label = format!("argument #{}", idx + 1);
-            let site_ctx = format!("function `{callee_name}` argument #{}", idx + 1);
-            if let Some(t266) =
-                try_state_mismatch_diagnostic(expected, &arg.ty, universe, &site_ctx, arg.span)
-            {
-                // Typestate (T266): same protocol nominal, wrong state — the
-                // protocol-aware form of the generic T071 below.
-                diagnostics.push(t266);
-            } else if let Some(t195) =
-                try_cap_deadline_diagnostic(expected, &arg.ty, &arg_label, &site_ctx, arg.span)
-            {
-                diagnostics.push(t195);
-            } else if let Some(t227) =
-                try_array_size_mismatch_diagnostic(expected, &arg.ty, &site_ctx, arg.span)
-            {
-                diagnostics.push(t227);
-            } else {
-                diagnostics.push(Diagnostic::error(
-                    codes::T071,
-                    format!(
-                        "function `{}` expected argument of type `{}`, found `{}`",
-                        callee_name,
-                        render_type(expected),
-                        render_type(&arg.ty)
-                    ),
-                    Some(arg.span),
-                ));
-            }
-        }
+        check_resolved_argument(&callee_name, idx, expected, arg, universe, diagnostics);
     }
 
     // Wall 4 Step 7: discharge per-arg refinement obligations.
@@ -1266,9 +1990,23 @@ fn finish_resolved_call_expr(
         ));
     }
 
-    let kind = if universe.extern_fns.contains(&callee_name) {
+    // An extern call is a call that RESOLVED to an extern declaration, so the test is on the
+    // resolved signature. Matching the bare callee name against every extern in the program
+    // turned a module's own `fn fs_read` into an FFI import whenever any module, even an
+    // inner-ring one, declared an extern of that name: untrusted code reached the host with no
+    // `#[trusted]` anywhere in the program. FAIL DIRECTION: a resolved local function is never
+    // an FFI call; an extern still is.
+    //
+    // The call is named by the extern's DECLARED name, never by the callee's spelling, because
+    // that name is the host import that every later pass binds. A module may call its own extern
+    // as `u::fs_read` (or `sigil::u::fs_read`). As an import name that spelling is not an
+    // identifier, so the formal gate refused the program with an internal-error code (I013),
+    // although the bare spelling compiles. A qualified spelling reaches here only when it names
+    // the module the call resolves in (`call_resolve.rs`): an extern is private, so a qualified
+    // call into another module stops at T155 in `infer_call_expr`.
+    let kind = if let Some(declared) = universe.extern_fns.get(&sig.qualified_name) {
         TypedExprKind::ExternCall(TypedExternCallExpr {
-            extern_name: callee_name,
+            extern_name: declared.clone(),
             args: typed_args,
         })
     } else {
@@ -1297,7 +2035,10 @@ fn finish_resolved_call_expr(
 }
 
 /// Phase 4 (row polymorphism): bind every effect-row variable from the actual
-/// arguments, then enforce row acceptance on Fn-typed formals.
+/// arguments, then enforce row acceptance on Fn-typed formals. Run for a generic
+/// function's call and, since remediation defect AF-1's second round (C5 review 1,
+/// B2), for an associated function of a generic impl (`infer_associated_fn_call`),
+/// whose instance fit compares layouts and never rows.
 ///
 /// BINDING. For a formal `f: Fn(..) -> .. ! { C…, e }` paired with an actual
 /// of type `Fn(.., row)`, the variable's least solution is `row \ C`; across
@@ -1316,7 +2057,7 @@ fn finish_resolved_call_expr(
 /// `actual_row ⊆ resolve(C) ∪ binding(e)`. For variable rows this holds by
 /// construction of the binding; for concrete rows it is a real rejection
 /// (E001 at the call site).
-fn bind_and_check_effect_rows(
+pub(super) fn bind_and_check_effect_rows(
     generic_def: &crate::ast::FnDef,
     row_params: &[String],
     typed_args: &[TypedExpr],

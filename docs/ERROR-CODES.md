@@ -20,7 +20,7 @@ registry at [`crates/sigil-compiler/src/diagnostics/registry.rs`](../crates/sigi
 | `C` | Z3 capability proofs | C001–C099 |
 | `F` | FFI / foreign types | F001–F099 |
 | `S` | Source-limit / forge gates | S001–S099 |
-| `Y` | Codegen (Wasm emit) — reserved | Y001–Y099 |
+| `Y` | Codegen: constructs lowering or Wasm emission refuses | Y001–Y099 |
 | `I` | Internal compiler error | I001–I099 |
 
 **Range policy**: 001–799 are compiler-emitted; 800–899 are reserved for
@@ -252,6 +252,8 @@ Arithmetic operators (`+`, `-`, `*`, `/`) require both operands to be the same n
 ### T055 — Comparison operator requires comparable operands
 
 Comparison operators (`<`, `<=`, etc.) require operands of compatible types. Cast or normalize the types before comparing.
+
+`==` and `!=` compare scalars, `str`, and a fieldless enum (by variant) with a value of the same enum. They refuse a record, a tuple, an array, an enum with a payload variant (`Option` and `Result` included), a reference, a slice and a closure, which have no value equality (SD-1, audit of 2026-11-10): compare the parts one by one, or `match` an enum's variants. Raw pointers, `ActorRef`, capability values, `Region` and `Slot` compare by identity, unless a raw pointer's target or a `Slot`'s type argument is or holds a `u256` or `i256` (`Slot<u256>`, a pointer to a `u256` or to a record with a `u256` field): that comparison is refused, as is any operand holding a wide integer that is not itself a bare `u256`.
 
 ### T060 — Undefined local
 
@@ -631,26 +633,22 @@ outer-ring function placed after an inner-ring module still fires E001. That exe
 by the host boundary, not by the absence of effects: `alloc` is an inner-ring primitive and it
 does perform the registered `Alloc` effect — it is simply not charged to a row there. What
 inner-ring code cannot do is reach the host, and two fences carry that: R003 rejects an inner-ring
-`extern` call and R004 rejects a direct inner→outer call (only `grant` crosses). E003 is a weaker,
-row-hygiene fence, not a host-boundary one (see its entry below).
+`extern` call and R004 rejects every call across the ring boundary, one made inside a `grant` body
+included (a `grant` closure runs in its caller's ring). E003 is a weaker, row-hygiene fence, not a
+host-boundary one (see its entry below).
 
 **Emitter 1 (effect checker), generic code:** a monomorphized generic instance — and any closure
-lambda-lifted while its body is re-checked — is walked unless EVERY module governing it is
-inner-ring. Its governing modules are the module that DEFINES the generic plus every module whose
-scope resolved names in the re-checked body: a free-fn generic resolves its callee names in the
-CALLING module's scope, and an impl-method generic falls back to the calling module's `use` scope.
-So an inner-ring generic instantiated from inner-ring code is exempt exactly as its non-generic
-twin is, an inner-ring generic instantiated from an outer-ring module is walked, and module order
-never matters. (On `main` at `ae026aec` the instance was checked under the program's FIRST
-module's ring instead: an inner-ring first module let an outer-ring generic escape this check and
-an outer-ring first module effect-checked an inner-ring generic; the governing meet closed both
-directions — see `docs/SOUNDNESS_MATRIX.md` SND-EFFECT-001 and SR-019.) The meet governs this
-CHECK only: the instance is still emitted in the ring of the module it is filed under (the
-program's first module), so where that ring differs from a calling module's ring the program is
-refused at emission with R007 whatever this check decided — an inner-ring generic instantiated
-from its own module behind an outer-ring first module passes this check and is refused there (see
-R007; issue #768). The type checker's generic call-site row
-check also raises E001 and consults no module at all — Emitter 2 below.
+lambda-lifted while its body is checked — is walked unless the module that DEFINES the generic is
+inner-ring (`docs/specs/lexical-generics.md`, LG-4). Its body is checked in the definer's scope
+(LG-2/LG-3), so the definer is the only module whose names it can reach and the only module whose
+ring and trust it answers to: an inner-ring generic is exempt exactly as its non-generic twin is,
+an outer-ring generic is walked, and neither module order nor the instantiating module matters.
+(On `main` at `ae026aec` the instance was checked under the program's FIRST module's ring instead,
+and BUG-5b's governing meet then took every module whose scope the body had reached — see
+`docs/SOUNDNESS_MATRIX.md` SND-EFFECT-001 and SR-019.) The instance is also EMITTED in its
+definer's ring (LG-5), so a program this check accepts is not refused at emission for it (R007 is
+a backstop; see R007). The type checker's generic call-site row check also raises E001 and
+consults no module at all — Emitter 2 below.
 
 **Emitter 2 (type checker, generic callees) — RING-BLIND, and not the routing gap above.** When
 the callee is a GENERIC function, `bind_and_check_effect_rows` enforces row contravariance on each
@@ -683,16 +681,12 @@ no `Unsafe` in a row for E003 to reject. Pinned by
 `crates/sigil-compiler/tests/effect_ring_scope.rs`.
 
 **Scope, generic code:** a `handle Unsafe` inside a generic function — bare or inside a closure
-written in it — holds the `#[trusted]` authority only if EVERY module governing the instance is
-trusted: the module that DEFINES the generic and every module whose scope resolved names in the
-re-checked body (the calling module, for a free-fn generic; the calling module's `use` scope, for
-an impl-method generic). So it is rejected in an untrusted module's generic whoever calls it, AND
-in a trusted module's generic instantiated from an untrusted module, in any module order — the
-instance's callee names resolve in the caller's scope, so the caller's code could run under the
-handle. The non-generic twin of the second case is accepted; to use `handle Unsafe` in a generic,
-instantiate it only from trusted modules, or make the function non-generic. Passing this check is
-not the whole story for a generic: an instance filed in another ring than its caller is refused at
-emission with R007 (see R007; #768).
+written in it — holds the `#[trusted]` authority iff the module that DEFINES the generic is
+trusted (`docs/specs/lexical-generics.md`, LG-4). The body is checked in the definer's scope, so
+only the definer's code can run under the handle: it is rejected in an untrusted module's generic
+whoever calls it, and accepted in a trusted module's generic whoever instantiates it, in any module
+order — exactly the non-generic twin's verdicts. (BUG-5b's meet rejected the trusted generic from
+an untrusted caller because the body then resolved names in the caller's scope; SR-019.)
 
 ### E003 — Inner-ring function declares a privilege effect
 
@@ -711,65 +705,142 @@ host are R003 and R004.
 
 ### R001 — Outer-ring code cannot own capabilities
 
-Capabilities live in the inner ring. Pass a borrowed capability via `grant(&cap, fn(ref) -> ...)` instead of taking ownership in outer-ring code.
+Outer-ring code cannot own a capability, as a parameter, a return value, or a local. Keep the code
+that owns and uses the capability in an inner-ring module. Outer-ring code may take a borrowed
+`&Cap` parameter, but no call crosses the ring boundary, a call made inside a `grant` body
+included (see R004), so an inner-ring capability cannot be handed to outer-ring code.
 
 **Scope, generic code (R001 and R002):** a monomorphized generic instance is held to the
-outer-ring cap rules if ANY module governing it is outer-ring — the module that DEFINES the
-generic or any module whose scope resolved names in its re-checked body — whatever module sorts
-first. So an outer-ring generic that owns a cap is R001 (and one returning a cap-reference type is
-R002) even with an inner-ring module first, an inner-ring generic instantiated from inner-ring
-code is judged exactly as its non-generic twin, and the same inner-ring generic instantiated from
-an outer-ring module is held to the outer rules too. These rules decide the ring CHECK; emission
-still follows the filing module, so a generic this check accepts is refused with R007 when its
-instance is filed in another ring than its caller (see R007; #768).
+outer-ring cap rules iff the module that DEFINES the generic is outer-ring
+(`docs/specs/lexical-generics.md`, LG-4), whatever module sorts first and whoever instantiates it:
+an outer-ring generic that owns a cap is R001 (and one returning a cap-reference type is R002)
+even with an inner-ring module first, and an inner-ring generic is judged exactly as its
+non-generic twin. An outer-ring module reaches an inner-ring generic only through `use`, and that
+call is R004 at the call site (LG-1). The instance is emitted in its definer's ring (LG-5), so a
+generic this check accepts is not refused at emission (see R007).
 
-### R002 — Capability reference escapes its grant scope
+### R002 — Capability reference returned from an outer-ring function
 
-A `&cap T` reference is only valid inside the `grant(...)` closure body. Return owned data, not the capability reference.
+An outer-ring function may not return a type containing a `&cap T` reference. The check is
+structural, through tuples, arrays, closure parameters and returns, and generic arguments. Return
+owned data instead. This is a return-type test only: it does not track a reference's lifetime
+against its `grant(...)` scope, which the ownership pass confines separately (O007).
 
 ### R003 — Inner-ring code cannot call `extern` functions
 
-Move the FFI call into a `#[ring(outer)] #[trusted]` module and expose it through a safe wrapper that the inner ring calls via grants.
+Inner-ring code cannot reach FFI, directly or through another module: a call into an outer-ring
+wrapper is a cross-ring call (R004), a call made inside a `grant` body included. If the calling
+module is FFI surface code, declare it `#[ring(outer)] #[trusted]`; outer-ring code cannot own
+capabilities (R001) or call inner-ring modules (R004). Otherwise keep the FFI call out of
+inner-ring code.
 
-**Scope, generic code:** a monomorphized generic instance is held to R003 if ANY module governing
-it is inner-ring — the module that DEFINES the generic or any module whose scope resolved names in
-its re-checked body — whatever module sorts first. So an extern call in an inner-ring generic is
-R003 wherever it is instantiated, and so is an outer-ring generic whose body resolves an `extern`
-declared by its inner-ring caller. A generic this check accepts can still be refused with R007 at
-emission (see R007; #768).
+**Scope, generic code:** a monomorphized generic instance is held to R003 iff the module that
+DEFINES the generic is inner-ring (`docs/specs/lexical-generics.md`, LG-4), whatever module sorts
+first. An extern call in an inner-ring generic is R003 wherever it is instantiated. An outer-ring
+generic cannot reach an inner-ring caller's `extern` at all: its body resolves names in its own
+module (LG-2), where that extern is not in scope (T062 bare, T155 qualified), and the inner
+caller's call into the outer generic is R004 (LG-1).
 
-### R004 — Direct cross-ring call requires a grant
+### R004 — Call across the ring boundary
 
-Inner and outer rings can only interact via `grant(&cap, fn(ref) -> ...)`. Direct calls across the boundary are forbidden.
+No call crosses the ring boundary, in either direction. `grant` is not a way across: it lends a
+borrowed capability to a closure that runs in the caller's own ring, so a cross-ring call made
+inside a `grant` body is rejected like any other. Declare the calling module
+`#[ring(outer)] #[trusted]` if it needs FFI-backed code, or call only modules in its own ring.
+
+The message names the fix for the direction. An inner-ring caller is told to add
+`#[ring(outer)] #[trusted]`. An outer-ring caller is already in the outer ring, and `#[trusted]`
+would not change its ring, so it is told to remove `#[ring(outer)]`, and `#[trusted]` if present,
+when the module does not need FFI, or else to call only outer-ring modules. (`#[trusted]` alone
+does not parse, so leaving it behind is not an option.)
+
+**Scope:** the type checker raises R004 at the source call site, for a call to a GENERIC free
+function exactly as for a non-generic one (`docs/specs/lexical-generics.md`, LG-1): a generic
+resolves through the caller's own module, its `use` imports or a qualified path, and a `use`'d
+generic in the other ring is R004 at the call. Calls INSIDE a generic function's body are judged
+against the ring of the module that DEFINES the generic (LG-2), whoever instantiates it, so such an
+R004 names the definer's own cross-ring call and its fix applies to the definer. (Until LG the
+generic resolved program-wide by bare name, bypassing this rule, and its body was judged against
+the instantiating module's ring — `tests/attack/KNOWN_GAPS.md`, closed.) Generic methods were never
+split this way, because a method call resolves only within the caller's ring.
 
 ### R005 — Compatibility alias for T109 ring-error sanitization
 
 Retained for diagnostic-code compatibility; not emitted. Cross-ring rich errors are rejected as
 T109; use `ErrorCode` (`u32`).
 
-### R007 — Monomorphized generic instance is filed in the other ring
+### R007 — A lowered call crosses the ring boundary
 
-A monomorphized generic instance is filed in the FIRST module of the compilation unit and takes
-that module's ring, so every caller of the generic must be in that ring. In a two-ring program a
-generic defined and called inside one ring can therefore land in the other ring, and the call has
-no emittable index even though the source contains no cross-ring call. If the generic is defined
-in the caller's own module, declare that module first; if it is defined in the other ring, the
-call crosses the ring boundary in source as well, so move the generic into the caller's ring.
-Otherwise keep the generic and its callers in a single-ring program.
+After lowering, this call's callee is emitted in the other ring's module, which has no index for
+it. No call written in source reaches here: a cross-ring source call is R004, and a monomorphized
+generic instance is emitted in its definer's ring (`docs/specs/lexical-generics.md`, LG-5), beside
+every caller R004 admits. The call was inserted by lowering — an f-string with a hole in an
+`#[ring(outer)]` module lowers to the inner-ring stdlib string helpers (`str_concat`, `str_itoa`),
+which the outer ring cannot call (issue #772). Build the string without an f-string hole in
+outer-ring code, or move the formatting into an inner-ring module.
 
-This gate runs AFTER the ring and effect checks, which judge an instance under the governing meet
-of its defining module and the modules whose scope resolved its names (see R001, R003, E001 and
-E002), not under its filing module. So a program those checks ACCEPT — for example an inner-ring
-generic instantiated from its own module behind an outer-ring first module — is still refused
-here when the instance's filing ring differs from its caller's. The refusal is fail-closed and
-stands until instances are emitted into their governing ring
-(issue #768).
+The gate (`ring_check::check_air_ring_placement`) runs over the exact AIR the emitter receives,
+after the ring and effect checks, and the emitter's narrated ICE is its backstop. History: until
+LG-5 an instance was filed in the FIRST module of the compilation unit and took that module's
+ring, so in a two-ring program a generic defined and called inside one ring landed in the other
+ring and was refused here (SR-018's bound, #768); the hint then told users to reorder modules.
+That filing is gone, and so is the refusal.
 
-The gate checks the lowered program, so it catches only a call that still crosses the ring
-boundary after lowering. A generic currently resolves by bare name from ANY module of the
-compilation unit (bypassing module privacy and R004); when the instance lands in the caller's
-ring, that source-level cross-ring call is not caught here (open gap, recorded in
-`tests/attack/KNOWN_GAPS.md`).
+### R008 — Outer-ring `extern` requires `#[trusted]`
+
+Declaring an `extern` binds a host function, and only a `#[trusted]` module may do that. Add
+`#[trusted]` after the module's `#[ring(outer)]`, or call the host function through a trusted
+module's wrapper instead, such as the stdlib `fs` module; calling such a wrapper needs only the
+outer ring. Generic code resolves names in the module that defines it, so a generic may call only
+its own module's `extern`, and only when that module is `#[trusted]`.
+
+**Scope:** the check is on the declaration, so it fires even when nothing calls the extern. It
+covers outer-ring modules only. An inner-ring module cannot be `#[trusted]` at all (R006), and any
+call it makes to an `extern` is already R003.
+
+The call half repeats the verdict at the call inside generic code. A generic body resolves names
+in its DEFINER's scope (`docs/specs/lexical-generics.md`, LG-2/LG-3) and an `extern` is private to
+its module, so the only extern a generic can call is its own module's, which the declaration half
+already holds to that module's trust; the call half names the definer at the call, the same rule
+`handle Unsafe` follows (E002). A call counts as an extern call only when it resolves to an extern
+declaration; a local function that shares an extern's name stays an ordinary call. (Until LG-2 the
+body resolved names in the instantiating module's scope, so an untrusted generic could reach a
+trusted module's extern and the call half held it to the meet of every governing module — which
+over-rejected a trusted module's generic wrapper when an untrusted module instantiated it first,
+SR-019. Both are gone: the untrusted generic's call does not resolve, T062, and the trusted wrapper
+is accepted from any module.)
+
+### R009 — Messaging, spawn or capability operation in outer-ring code
+
+The outer-ring module has no host import for `send`, `ask`, `spawn` or a capability operation
+(`.restrict()`, `.split()`, `.draw()`, `mint`), so outer-ring code cannot use them. Move the code
+that messages, spawns or operates on a capability into an inner-ring module. Outer-ring code is FFI
+surface: it cannot own a capability (R001), and no call crosses the ring boundary (R004), so it
+cannot reach that code by a call either.
+
+**Scope:** the check runs on the lowered program just before Wasm emission, on every function that
+lowering places in the outer ring, as R007 does. It reports each operation once per function, at
+the function's declaration. Earlier checks refuse most of these shapes first. R014 refuses an actor
+declared in an outer-ring module, so an operation on an outer-ring actor's state never reaches this
+check from source. R001 refuses a capability operation whose result is bound to a variable. What
+reaches R009 from source today: a message (`send` or `ask`) from an outer-ring function to an
+inner-ring actor it is handed an `ActorRef` to, and a capability operation whose result is never
+bound and that needs no actor, such as `mint FileAccess for f;` in a function that holds the
+minting authority. R009 refuses any other such statement that reaches emission. Before R009 and
+R014, these shapes passed every checker and crashed the compiler at emission (SR-033).
+
+### R014 — Actor declared in an outer-ring module
+
+The actor runtime hosts only the inner-ring module, so an actor declared in a `#[ring(outer)]`
+module could never run. Declare the actor in an inner-ring module. An outer-ring module is FFI
+surface: it holds functions, such as a tool's `tool_main`, and not actors.
+
+**Scope:** the check runs during type checking, on every actor declared in an outer-ring module,
+and reports each one at its declaration. `wasm::emit` places an outer-ring actor's init and
+handlers in the outer module, and every actor runtime path bootstraps the inner module alone, so
+before R014 such an actor compiled and then failed at bootstrap with a missing handler export
+(SR-036). An outer-ring module that declares no actor is unaffected, and so is an inner-ring actor
+beside it.
 
 ### R010 — Non-capability spawn argument
 
@@ -806,6 +877,10 @@ diagnostic envelope (so the agent loop sees a uniform shape).
 | R816 | Effect set mismatch between certificate and runtime |
 | R820 | Certificate provenance did not validate |
 | R821 | Shipped WASM module could not be bound to the certificate's source |
+| R822 | Capability grants do not match the tool entry's parameters |
+| R823 | Request stopped by the server at a limit (`sigil-mcp`'s time or heap limit for a request worker) |
+| R824 | Request's worker process ended without an answer (`sigil-mcp`: a stack overflow, an abort, a kill) |
+| R825 | Grant request refused by the operator's grant ceiling (`sigil-mcp`: a grant outside the ceiling, or any grant on a server started without one) |
 
 ---
 
@@ -857,13 +932,37 @@ _No F-codes are currently emitted. F001 (`Ptr<T>` outside extern context) is res
 
 Reduce the source size, split it into smaller modules, or invoke compilation through `compile_named_module` (no built-in size limit) instead of `compile_tool_with_limits`.
 
-### S002 — Tool module missing `tool_main`
+### S002 — Tool module missing `tool_main`, or `tool_main` is not the forge entry ABI
 
-Add `pub fn tool_main(input_ptr: i64, input_len: i64) -> i64` to the module. See `lang-ref.md` for the entry-point ABI.
+Export `pub fn tool_main(input_ptr: i64, input_len: i64) -> i64` (the inputs may be `i32`). Parameters after the two inputs must be capability types, each granted by the host with `sigil forge --grant-cap <Type>`; any other parameter, another return type, or fewer parameters is a signature the forge cannot call, and is refused instead of being called with made-up arguments. See `lang-ref.md` for the entry-point ABI.
 
 ### S003 — Source must not be empty
 
 Provide source text — at minimum a `module <name>;` declaration.
+
+### S004 — Too many modules in compilation unit
+
+A single compilation accepts at most 256 modules. Split the workload across multiple compiles, or consolidate small modules.
+
+### S005 — Source byte cap exceeded
+
+Total source bytes across all modules must be at most 5 MB. Trim unused code, split into separate compilations, or factor large constants into out-of-band data.
+
+### S006 — Function count cap exceeded
+
+A single compilation accepts at most 10,000 functions across all modules. Split modules or factor common logic.
+
+### S007 — Nesting depth cap exceeded (expression, block, or type)
+
+An expression, block, or type nests deeper than the parser's recursion limit (128). Refactor deeply nested constructs into intermediate `let` bindings.
+
+### S009 — Taint analysis work budget exceeded
+
+The taint analysis of one function took more steps than its work budget, which the message states: deep loop nests, many branches over wide records or many-candidate pointers, or very long names multiply its work. Split the function, or move inner loops and branches into helper functions.
+
+### S010 — Taint analysis compilation work budget exceeded
+
+The taint analysis of one compilation took more steps than its work budget, which the message states: every function's walks and the analysis of the call graph count together, and no further function is analysed once it runs out. Split the program into separate compilations.
 
 ---
 

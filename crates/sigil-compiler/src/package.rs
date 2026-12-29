@@ -28,6 +28,9 @@ use crate::{
     compile_library_project_with_context, source::SourceFile,
 };
 
+mod local_sources;
+pub use local_sources::{LocalPackageDependency, create_local_package_lock_with_dependencies};
+
 pub const PACKAGE_PROTOCOL_VERSION: &str = "sigil-package-v1";
 pub const RESOLVER_CONTRACT: &str = "sigil-resolver-v1";
 pub const PACKAGE_CERTIFICATE_SCHEMA: &str = "2";
@@ -316,7 +319,7 @@ impl PackageCompilation {
             .collect();
         let manifest = serde_json::to_vec(&serde_json::json!({
             "schema_version": "sigil-package-evidence-v1", "files": inventory,
-            "proof_tier": "solver_verified", "admission": "not_evaluated"
+            "proof_tier": self.proof_tier(), "admission": "not_evaluated"
         }))
         .map_err(|e| PackageError::infrastructure("E_EVIDENCE", e.to_string()))?;
         #[cfg(unix)]
@@ -440,6 +443,15 @@ impl PackageCompilation {
         }
     }
 
+    /// The proof tier this compilation can honestly claim, read from the
+    /// capability witness every time it is named. Every envelope, certificate,
+    /// evidence manifest and artifact identity that states a tier derives it
+    /// here, so none can carry `solver_verified` while the Z3 flow-sensitive
+    /// proofs were skipped.
+    pub fn proof_tier(&self) -> &'static str {
+        proof_tier(&self.compilation)
+    }
+
     /// Produce the deterministic package-aware wrapper. The legacy/base
     /// certificate stays at schema v9 and keeps its single-file behavior; only
     /// this explicit package path emits the wrapper.
@@ -448,12 +460,7 @@ impl PackageCompilation {
         let public_api = package_public_api(&self.graph, &self.compilation);
         let public_api_hash =
             package_public_api_hash(&public_api).expect("package public API is serializable");
-        let proof_tier = if self.compilation.capability_report.solver_verified {
-            "solver_verified"
-        } else {
-            "structural_only"
-        }
-        .to_owned();
+        let proof_tier = self.proof_tier().to_owned();
         let artifact_identity_hash = package_artifact_identity_hash(
             &self.graph,
             &self.compilation,
@@ -2861,12 +2868,7 @@ fn package_artifact_preimage(
     frame(&mut digest, graph.graph_hash.as_bytes());
     frame(&mut digest, graph.source_framing_hash.as_bytes());
     frame(&mut digest, compiler_identity_hash.as_bytes());
-    let proof_tier = if compilation.capability_report.solver_verified {
-        "solver_verified"
-    } else {
-        "structural_only"
-    };
-    frame(&mut digest, proof_tier.as_bytes());
+    frame(&mut digest, proof_tier(compilation).as_bytes());
     frame(&mut digest, public_api_hash.as_bytes());
     frame(&mut digest, RUNTIME_VERSION.as_bytes());
     frame(&mut digest, &compilation.wasm_inner);
@@ -2877,6 +2879,18 @@ fn package_artifact_preimage(
         frame(&mut digest, b"outer-absent");
     }
     digest.0
+}
+
+/// `solver_verified` when the Z3 flow-sensitive proofs ran and discharged,
+/// otherwise `structural_only`: the two tiers package acceptance and the
+/// release gates distinguish. Derived, never copied, from
+/// `capability_report.solver_verified`, the witness the solver gate decides on.
+pub fn proof_tier(compilation: &Compilation) -> &'static str {
+    if compilation.capability_report.solver_verified {
+        "solver_verified"
+    } else {
+        "structural_only"
+    }
 }
 
 fn package_source_set_hash(sources: &[PackageSource]) -> String {
@@ -3012,6 +3026,31 @@ const COMPILER_ID_INPUTS: &[(&str, &[u8])] = &[
     ),
     ("src/formal_v9.rs", include_bytes!("formal_v9.rs")),
     ("src/fuel.rs", include_bytes!("fuel.rs")),
+    ("src/functional.rs", include_bytes!("functional.rs")),
+    (
+        "src/functional/artifact/air.rs",
+        include_bytes!("functional/artifact/air.rs"),
+    ),
+    (
+        "src/functional/artifact/binding.rs",
+        include_bytes!("functional/artifact/binding.rs"),
+    ),
+    (
+        "src/functional/artifact/typed.rs",
+        include_bytes!("functional/artifact/typed.rs"),
+    ),
+    (
+        "src/functional/artifact/wasm.rs",
+        include_bytes!("functional/artifact/wasm.rs"),
+    ),
+    (
+        "src/functional/artifact.rs",
+        include_bytes!("functional/artifact.rs"),
+    ),
+    (
+        "src/functional/engine-v1.toml",
+        include_bytes!("functional/engine-v1.toml"),
+    ),
     ("src/lexer.rs", include_bytes!("lexer.rs")),
     ("src/lib.rs", include_bytes!("lib.rs")),
     ("src/memory.rs", include_bytes!("memory.rs")),
@@ -3021,8 +3060,16 @@ const COMPILER_ID_INPUTS: &[(&str, &[u8])] = &[
     ),
     ("src/ownership.rs", include_bytes!("ownership.rs")),
     ("src/package.rs", include_bytes!("package.rs")),
+    (
+        "src/package/local_sources.rs",
+        include_bytes!("package/local_sources.rs"),
+    ),
     ("src/parser.rs", include_bytes!("parser.rs")),
     ("src/parser/limits.rs", include_bytes!("parser/limits.rs")),
+    (
+        "src/refinement_decide.rs",
+        include_bytes!("refinement_decide.rs"),
+    ),
     ("src/registries.rs", include_bytes!("registries.rs")),
     ("src/ring_check.rs", include_bytes!("ring_check.rs")),
     ("src/slot_escape.rs", include_bytes!("slot_escape.rs")),
@@ -3191,6 +3238,7 @@ mod compiler_identity_coverage_tests {
             "dependency/sigil-abi/Cargo.toml".to_owned(),
             "dependency/sigil-abi/src/lib.rs".to_owned(),
             "dependency/sigil-abi/src/host_contract.rs".to_owned(),
+            "src/functional/engine-v1.toml".to_owned(),
         ]);
         rust_sources(&manifest, &manifest.join("src"), &mut observed);
         let declared: BTreeSet<String> = COMPILER_ID_INPUTS
@@ -3205,6 +3253,24 @@ mod compiler_identity_coverage_tests {
         assert_eq!(
             declared, observed,
             "compiler identity source coverage drift"
+        );
+    }
+
+    #[test]
+    fn compiler_identity_records_capture_configuration() {
+        let features = env!("SIGIL_COMPILER_FEATURES");
+        let enabled = features.split(',').any(|name| name == "functional-capture");
+        assert_eq!(enabled, cfg!(feature = "functional-capture"));
+        let mut changed: Vec<_> = features
+            .split(',')
+            .filter(|name| !name.is_empty() && *name != "functional-capture")
+            .collect();
+        if !enabled {
+            changed.push("functional-capture");
+        }
+        assert_ne!(
+            compiler_identity_hash_with_features(features),
+            compiler_identity_hash_with_features(&changed.join(","))
         );
     }
 

@@ -394,6 +394,92 @@ fn main() -> i64 {
         "module m;\nenum A { X }\nenum B { X }\nfn main() -> i64 { return 0; }",
         f,
     )
+    # ── a record literal builds a declared record, named as declared (the compiler's T066/T121,
+    #    IR-01 class b) ────────────────────────────────────────────────────────────────────────
+    expect_trap(
+        "a record literal of an undeclared name is refused, not built",
+        "module m;\nfn main() -> i64 { let y = R { a: 1 }; return y.a; }",
+        f,
+    )
+    expect_trap(
+        "a record literal of an enum's name is refused",
+        "module m;\nenum E { A, B }\nfn main() -> i64 { let e = E { a: 1 }; return e.a; }",
+        f,
+    )
+    expect_trap(
+        "a module-qualified record literal is refused, as the compiler refuses it",
+        "module m;\nrecord P { x: i64 }\nfn main() -> i64 { let p = m::P { x: 1 }; return p.x; }",
+        f,
+    )
+    expect_trap(
+        "a record literal of an undeclared name is refused at load, even where it never runs",
+        "module m;\nfn never() -> i64 { let y = R { a: 1 }; return y.a; }\n"
+        "fn main() -> i64 { return 0; }",
+        f,
+    )
+    expect(
+        "a record literal of a declared record still builds",
+        run("module m;\nrecord P { x: i64 }\nfn main() -> i64 { let p = P { x: 7 }; return p.x; }"),
+        7,
+        f,
+    )
+
+    # ── a record literal gives each declared field exactly once, and no other (the compiler's
+    #    T284/T120, IR-04) ────────────────────────────────────────────────────────────────────
+    expect_trap(
+        "a record literal that omits a field is refused, not built short",
+        "module m;\nrecord P { x: i64, z: i64 }\nfn main() -> i64 { let p = P { x: 7 }; return p.x; }",
+        f,
+    )
+    expect_trap(
+        "a record literal that omits a field is refused at load, even where it never runs",
+        "module m;\nrecord P { x: i64, z: i64 }\nfn never() -> i64 { let p = P { x: 7 }; return p.x; }\n"
+        "fn main() -> i64 { return 0; }",
+        f,
+    )
+    expect_trap(
+        "a record literal that repeats a field is refused, not last-write-wins",
+        "module m;\nrecord P { a: i64, b: i64 }\nfn main() -> i64 { let p = P { a: 7, b: 9, a: 8 }; return p.a; }",
+        f,
+    )
+    expect_trap(
+        "a record literal with a field the record does not declare is refused",
+        "module m;\nrecord P { a: i64, b: i64 }\nfn main() -> i64 { let p = P { a: 7, b: 9, zz: 5 }; return p.a; }",
+        f,
+    )
+    expect(
+        "a record literal giving every field once, in any order, still builds",
+        run("module m;\nrecord P { a: i64, b: i64 }\nfn main() -> i64 { let p = P { b: 9, a: 7 }; return p.a * 100 + p.b; }"),
+        709,
+        f,
+    )
+    # ── `==` on an aggregate is refused, as the compiler refuses it (SD-1, decision b) ────────
+    expect_trap(
+        "`==` on two tuples is refused, not answered structurally",
+        "module m;\nfn main() -> bool { let a: (i64, i64) = (1, 2); let b: (i64, i64) = (1, 2); "
+        "return a == b; }",
+        f,
+    )
+    expect_trap(
+        "`!=` on two Vecs is refused (a Vec is a record to the compiler)",
+        "module m;\nfn main() -> bool ! { Alloc } { let a: Vec<i64> = Vec::new(); "
+        "let b: Vec<i64> = Vec::new(); return a != b; }",
+        f,
+    )
+    # One digit per comparison, 1 for true: two separately built values of one fieldless enum
+    # are equal when their variants are, as the compiler's tag compare answers.
+    expect(
+        "`==` / `!=` on a fieldless enum compare by variant (the compiler's tag compare)",
+        run("module m;\nenum C { R, G, B }\n"
+            "fn mk(k: i64) -> C { if k == 0 { return C::R; } if k == 1 { return C::G; } return C::B; }\n"
+            "fn b(c: bool) -> i64 { if c { return 1; } return 0; }\n"
+            "fn main() -> i64 { let c: C = C::G; let d: C = c; let mut r: i64 = 0; "
+            "r = r * 10 + b(c == C::G); r = r * 10 + b(c == C::R); r = r * 10 + b(c != C::G); "
+            "r = r * 10 + b(c == d); r = r * 10 + b(mk(2) == mk(2)); r = r * 10 + b(mk(0) == mk(1)); "
+            "r = r * 10 + b(C::R == C::R); return r; }"),
+        1001101,
+        f,
+    )
     expect_trap(
         "store8 outside the allocated region traps",
         "module m;\nfn main() -> i64 ! { Alloc } { let p: i64 = alloc(2); "

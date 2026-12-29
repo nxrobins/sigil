@@ -1,0 +1,104 @@
+// Decode one six-bit symbol at a time. At most six bits remain pending.
+// The result starts with 0 on success. A single 1 means malformed input.
+module tool;
+
+fn value_of(c: i64) -> i64 {
+    if c < 65 {
+        if c < 48 {
+            if c == 43 {
+                return 62;
+            } else {
+                if c == 47 {
+                    return 63;
+                } else {
+                    return 64;
+                }
+            }
+        } else {
+            if c < 58 {
+                return c + 4;
+            } else {
+                return 64;
+            }
+        }
+    } else {
+        if c < 91 {
+            return c - 65;
+        } else {
+            if c < 97 {
+                return 64;
+            } else {
+                if c < 123 {
+                    return c - 71;
+                } else {
+                    return 64;
+                }
+            }
+        }
+    }
+}
+
+pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! { Alloc } {
+    let out = alloc(input_len * 3 / 4 + 1);
+    store8(out, 1);
+    let err = out * 4294967296 + 1;
+    let mut i = 0;
+    let mut j = 1;
+    let mut carry = 0;
+    let mut scale = 1;
+    while i < input_len {
+        let c = load8(input_ptr + i);
+        if c == 61 {
+            if carry > 0 {
+                return err;
+            } else {
+            }
+            if scale == 16 {
+                scale = 2;
+            } else {
+                if scale == 4 {
+                    scale = 0;
+                } else {
+                    if scale == 2 {
+                        scale = 0;
+                    } else {
+                        return err;
+                    }
+                }
+            }
+        } else {
+            if scale == 0 {
+                return err;
+            } else {
+            }
+            if scale == 2 {
+                return err;
+            } else {
+            }
+            let v = value_of(c);
+            if v == 64 {
+                return err;
+            } else {
+            }
+            let next = carry * 64 + v;
+            if scale == 1 {
+                carry = next;
+                scale = 64;
+            } else {
+                let divisor = scale / 4;
+                let octet = next / divisor;
+                store8(out + j, octet);
+                j = j + 1;
+                carry = next - octet * divisor;
+                scale = divisor;
+            }
+        }
+        i = i + 1;
+    }
+    if scale > 1 {
+        return err;
+    } else {
+    }
+    store8(out, 0);
+    return out * 4294967296 + j;
+}

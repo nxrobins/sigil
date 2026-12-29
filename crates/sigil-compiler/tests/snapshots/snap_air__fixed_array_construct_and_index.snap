@@ -75,6 +75,7 @@ AirProgram {
                             base_ptr: VarId(
                                 0,
                             ),
+                            base_kind: Aggregate,
                             index: VarId(
                                 2,
                             ),

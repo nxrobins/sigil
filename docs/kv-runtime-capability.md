@@ -46,9 +46,24 @@ key bytes are hashed, never interpreted.
 - `get(ns, key)` → packed value bytes; `-404` when absent. Empty
   values are legal and distinct from absent.
 - `put(ns, key, value)` → `0`. Create-or-replace, last-put-wins.
-  Atomic publish (sibling temp file + rename): a concurrent reader
-  sees the old value or the new one, never a torn write. Durability
-  matches `fs::write` — OS write-back, no fsync.
+  Atomic publish (a sibling temp file of the put's own, created
+  exclusively, then rename): a concurrent reader sees the old value or
+  the new one, never a torn write, and concurrent puts of one key each
+  succeed. Until 2026-11-10 every put of a key shared one temp file,
+  so concurrent puts tore each other and the loser answered `-500`
+  (HB-04). Durability matches `fs::write` — OS write-back, no fsync.
+  A put that fails tries to remove its temp file; one it cannot remove
+  stays, like a crashed put's. A put whose PROCESS dies
+  between creating the temp file and the rename leaves
+  `<sha256(key)>.kv.<pid>.<n>.tmp` beside the key's file, and nothing
+  removes it: such a file is never read as a value (only
+  `<sha256(key)>.kv` is), so it costs disk only. The old shared name
+  left at most one per key; per-put names have no such bound. The host
+  does not sweep them. It cannot tell a dead writer's file from a live
+  one's, but a sweep by age would still be safe: removing a live put's
+  file fails only that put (`-500`), never another key's value. None is
+  implemented; an operator removes old `*.tmp` files in a kv root, or
+  all of them while no host serves it.
 - `delete(ns, key)` → `0`; `-404` when the key was absent.
 
 Error codes across all three: `-403` no grant for the namespace,
@@ -72,7 +87,9 @@ fixture directories, or use `TimeGrant::Frozen`-style pinned setups.
 ## Wiring
 
 - **CLI:** `sigil forge tool.sigil --kv NS=DIR --kv-write NS=DIR`
-  (repeatable). Roots are canonicalized at grant construction.
+  (repeatable). Roots are canonicalized at grant construction; a DIR that
+  does not resolve, or names a file, refuses the run (`R800`), as for
+  `--fs`.
 - **MCP:** `sigil_forge` grant args gain `"kv": ["NS=DIR", ...]` and
   `"kv_write": ["NS=DIR", ...]`. Malformed descriptors are DROPPED
   (fail closed), not widened.

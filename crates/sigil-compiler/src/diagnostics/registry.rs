@@ -87,8 +87,8 @@ define_catalog! {
     },
     CodeEntry {
         code: S002,
-        title: "Tool module missing `tool_main`",
-        default_hint: "Add `pub fn tool_main(input_ptr: i64, input_len: i64) -> i64` to the module. See `lang-ref.md` for the entry-point ABI.",
+        title: "Tool module missing `tool_main`, or `tool_main` is not the forge entry ABI",
+        default_hint: "Export `pub fn tool_main(input_ptr: i64, input_len: i64) -> i64` (the inputs may be `i32`). Parameters after the two inputs must be capability types, each granted by the host with `sigil forge --grant-cap <Type>`; any other parameter, another return type, or fewer parameters is a signature the forge cannot call, and is refused instead of being called with made-up arguments. See `lang-ref.md` for the entry-point ABI.",
         category: Category::SourceLimit,
     },
     CodeEntry {
@@ -119,6 +119,18 @@ define_catalog! {
         code: S007,
         title: "Nesting depth cap exceeded (expression, block, or type)",
         default_hint: "An expression, statement block, or type expression nests deeper than the parser's recursion limit (128). This usually means machine-generated or adversarial input; refactor deeply nested constructs into intermediate `let` bindings. The cap bounds recursive descent so pathological input raises this diagnostic instead of overflowing the stack and aborting.",
+        category: Category::SourceLimit,
+    },
+    CodeEntry {
+        code: S009,
+        title: "Taint analysis work budget exceeded",
+        default_hint: "The taint analysis of one function took more steps than its work budget, which the message states. A step is one statement or expression visited, or one unit of the analysis's state copied, joined or compared: a binding, a record field, a candidate region of a pointer, or a stretch of a long name. Every walk of the function counts, one per `@Flow` instantiation and per actor-dispatch round. A loop body is re-walked on every pass of each loop around it, and every branch copies and merges the state, so deep loop nests, many branches over wide records or pointers with many candidate regions, and very long names multiply the work. This usually means machine-generated or adversarial input; split the function, or move inner loops and branches into helper functions. The budget bounds the work spent on any one function, so such a function is refused rather than analysed at a cost that grows without limit.",
+        category: Category::SourceLimit,
+    },
+    CodeEntry {
+        code: S010,
+        title: "Taint analysis compilation work budget exceeded",
+        default_hint: "The taint analysis of one compilation took more steps than its work budget, which the message states. Every walk of every function counts (each function also has a budget of its own, S009), and so does the work done once for the whole program: the analysis of its call graph, which grows with the length of its call chains, and naming a `@Flow` function in each of its diagnostics. Once the budget runs out no further function is analysed, and the compilation is refused as a whole. This usually means machine-generated or adversarial input, or a very large program; split it into separate compilations. The budget bounds the analysis's total work, so such a compilation is refused rather than analysed at a cost that grows without limit.",
         category: Category::SourceLimit,
     },
     // ── Parser ──
@@ -471,13 +483,13 @@ define_catalog! {
     CodeEntry {
         code: T024,
         title: "Secret-dependent array index (CT005)",
-        default_hint: "Indexing by a `@SecretCT` value leaks the index through cache state. Iterate the full array under a `@Public` counter and `ct_select` the wanted element by bitwise mask.",
+        default_hint: "Indexing by a `@SecretCT` value, or slicing at a `@SecretCT` bound, leaks the position through cache state. Iterate the full array under a `@Public` counter and `ct_select` the wanted element by bitwise mask.",
         category: Category::Effect,
     },
     CodeEntry {
         code: T025,
         title: "Secret-dependent memory address (CT006)",
-        default_hint: "`load8`/`store8` at a `@SecretCT` pointer is rejected — the access pattern is observable via cache state. Use a `@Public` base address and bitwise-mask the loaded data instead.",
+        default_hint: "`load8`/`store8` (or `vec_load`/`vec_store`) at a pointer whose bits are `@SecretCT` is rejected — the access pattern is observable via cache state. A `@Public` pointer stays a public address whatever its buffer holds: keep addresses public and bitwise-mask the loaded data instead.",
         category: Category::Effect,
     },
     CodeEntry {
@@ -624,7 +636,7 @@ define_catalog! {
     CodeEntry {
         code: R001,
         title: "Outer-ring code cannot own capabilities",
-        default_hint: "Capabilities live in the inner ring. Pass a borrowed capability via `grant(&cap, fn(ref) -> ...)` instead of taking ownership in outer-ring code.",
+        default_hint: "Outer-ring code cannot own a capability. Keep the code that owns and uses the capability in an inner-ring module. Outer-ring code may take a borrowed `&Cap` parameter, but no call crosses the ring boundary, including one made inside a `grant` body (R004), so an inner-ring capability cannot be handed to outer-ring code.",
         category: Category::Ring,
     },
     CodeEntry {
@@ -636,13 +648,13 @@ define_catalog! {
     CodeEntry {
         code: R003,
         title: "Inner-ring code cannot call `extern` functions",
-        default_hint: "Two ways to fix: (1) move the FFI to a `#[ring(outer)] #[trusted]` module and call the outer module's wrapper from the inner ring via `grant(&cap, fn(ref) -> ...)`, or (2) declare the calling module itself as `#[ring(outer)] #[trusted]` if it's the FFI surface module.",
+        default_hint: "Inner-ring code cannot reach FFI, directly or through another module: a call into an outer-ring wrapper is a cross-ring call (R004), including one made inside a `grant` body. Declare the calling module itself `#[ring(outer)] #[trusted]` if it is FFI surface code (outer-ring code cannot own capabilities, R001, or call inner-ring modules, R004), or keep the FFI call out of inner-ring code.",
         category: Category::Ring,
     },
     CodeEntry {
         code: R004,
-        title: "Direct cross-ring call requires a grant",
-        default_hint: "Inner and outer rings can only interact via `grant(&cap, fn(ref) -> ...)`. Direct calls across the boundary are forbidden.",
+        title: "Call across the ring boundary",
+        default_hint: "No call crosses the ring boundary, in either direction, including one made inside a `grant` body: `grant` lends a borrowed capability to a closure that runs in the caller's own ring. Declare the calling module `#[ring(outer)] #[trusted]` if it needs FFI-backed code, or call only modules in its own ring.",
         category: Category::Ring,
     },
     CodeEntry {
@@ -659,8 +671,26 @@ define_catalog! {
     },
     CodeEntry {
         code: R007,
-        title: "Monomorphized generic instance is filed in the other ring",
-        default_hint: "A monomorphized generic instance is filed in the FIRST module of the compilation unit and takes that module's ring, so every caller of the generic must be in that ring. If the generic is defined in the caller's own module, declare that module first; if it is defined in the other ring, the call crosses the ring boundary in source as well, so move the generic into the caller's ring. Otherwise keep the generic and its callers in a single-ring program.",
+        title: "A lowered call crosses the ring boundary",
+        default_hint: "After lowering, this call's callee is emitted in the other ring's module, which has no index for it. No call written in source reaches here: a cross-ring source call is R004, and a monomorphized generic instance is emitted in its definer's ring, beside every caller R004 admits. The call was inserted by lowering — an f-string in an `#[ring(outer)]` module lowers to the inner-ring stdlib string helpers (`str_concat`, `str_itoa`), which the outer ring cannot call. Build the string without an f-string hole in outer-ring code, or move the formatting into an inner-ring module.",
+        category: Category::Ring,
+    },
+    CodeEntry {
+        code: R008,
+        title: "Outer-ring `extern` requires `#[trusted]`",
+        default_hint: "Declaring an `extern` binds a host function, and only a `#[trusted]` module may do that. Add `#[trusted]` after the module's `#[ring(outer)]`, or call the host function through a trusted module's wrapper instead, such as the stdlib `fs` module; calling such a wrapper needs only the outer ring. Generic code resolves names in the module that defines it, so a generic may call only its own module's `extern`, and only when that module is `#[trusted]`.",
+        category: Category::Ring,
+    },
+    CodeEntry {
+        code: R009,
+        title: "Messaging, spawn or capability operation in outer-ring code",
+        default_hint: "The outer-ring module has no host import for `send`, `ask`, `spawn` or a capability operation (`.restrict()`, `.split()`, `.draw()`, `mint`), so outer-ring code cannot use them. Move the code that messages, spawns or operates on a capability into an inner-ring module. Outer-ring code is FFI surface: it cannot own a capability (R001), and no call crosses the ring boundary (R004), so it cannot reach that code by a call either.",
+        category: Category::Ring,
+    },
+    CodeEntry {
+        code: R014,
+        title: "Actor declared in an outer-ring module",
+        default_hint: "The actor runtime hosts only the inner-ring module, so an actor declared in a `#[ring(outer)]` module could never run. Declare the actor in an inner-ring module. An outer-ring module is FFI surface: it holds functions, such as a tool's `tool_main`, and not actors.",
         category: Category::Ring,
     },
     CodeEntry {
@@ -788,8 +818,8 @@ define_catalog! {
     },
     CodeEntry {
         code: R808,
-        title: "I/O grant set exceeds per-category cap",
-        default_hint: "Each grant category (`fs`, `fs_write`, `net`, `time`, `random`) is capped at 256 entries. Reduce the grant list, or split the workload across multiple tool invocations with narrower grant sets.",
+        title: "I/O grant set refused before the tool ran",
+        default_hint: "The tool did not run: its grant set did not stand, and the message names why. A grant category holds at most 256 entries: reduce the list, or split the workload across invocations with narrower grant sets. A filesystem or key-value grant root must resolve to an existing directory: fix the path. A root that is empty, missing or not a directory is refused, never widened and never silently dropped.",
         category: Category::Internal,
     },
     CodeEntry {
@@ -798,7 +828,7 @@ define_catalog! {
         default_hint: "The supplied certificate does not match the source. Inspect the structured `differences` list in the envelope data — typical causes are a tampered cert, a mismatched source file, or a cert generated by a different compiler version that produces different proof obligations.",
         category: Category::Internal,
     },
-    // ── Certificate gating (R810-R821; R810-R816 from iteration 36 of Spec A + E) ──
+    // ── Certificate gating (R810-R822; R810-R816 from iteration 36 of Spec A + E) ──
     CodeEntry {
         code: R810,
         title: "Certificate file unreadable, not a regular file, or over 1 MB",
@@ -849,8 +879,8 @@ define_catalog! {
     },
     CodeEntry {
         code: R817,
-        title: "Certificate not solver-verified (Z3 proofs did not run)",
-        default_hint: "The cert records `solver_verified: false`: it was produced by a solver-off toolchain (`--no-default-features`), so the Z3 flow-sensitive proofs — capability flow (C002-C004) and refinement discharge (T210/T215/…) — never ran. Only the structural half was checked. The run/forge gate fails closed rather than vouch for unverified obligations. Rebuild the compiler with the `solver` feature and re-emit the cert, or, for dev/CI only, set `SIGIL_ALLOW_UNVERIFIED_CERT=1` to accept the structural-only artifact deliberately.",
+        title: "Certificate not solver-verified (Z3 capability-flow proofs did not run)",
+        default_hint: "The cert records `solver_verified: false`: it was produced by a solver-off toolchain (`--no-default-features`), so the Z3 flow-sensitive capability-flow proofs (C002-C004) never ran; refinement contracts were decided by the native decider (design-by-contract DBC-1) and the structural rules as always, so the unverified half is capability flow. The run/forge gate fails closed rather than vouch for unverified obligations. Rebuild the compiler with the `solver` feature and re-emit the cert, or, for dev/CI only, set `SIGIL_ALLOW_UNVERIFIED_CERT=1` to accept the artifact without the capability-flow proofs deliberately.",
         category: Category::Internal,
     },
     CodeEntry {
@@ -866,9 +896,35 @@ define_catalog! {
         category: Category::Internal,
     },
     CodeEntry {
+        code: R822,
+        title: "Capability grants do not match the tool entry's parameters",
+        default_hint: "The tool's `tool_main` takes capability parameters after its two inputs; the host grants them on `sigil forge` with `--grant-cap <Type>`, one flag per capability TYPE the entry takes. The gate is bidirectional: a type the entry takes but no flag grants is refused, and so is a flag for a type the entry does not take. The message names both directions. `sigil check --json` lists the entry's types under `entry_caps`. The library executors (`sigil-serve`, `sigil-mcp`) grant no entry capabilities, so a tool whose entry takes any is refused there.",
+        category: Category::Internal,
+    },
+    CodeEntry {
         code: R821,
         title: "Shipped WASM module could not be bound to the certificate's source",
         default_hint: "`sigil verify-cert --wasm <path>` binds the shipped module to a fresh compilation of `--source`: the bytes must validate as a WebAssembly module, hash to the cert's `wasm_inner_fingerprint`, and that fingerprint must be re-derived from the source by this compiler. The message names the broken link — bytes that are not a valid module, or a skipped re-derivation because the cert's `compiler_version` differs from this binary. A hash match against the cert's own field is never reported as OK on its own: re-verify with the compiler version that emitted the cert, or re-emit it with `sigil check <source> --cert <path> --emit-wasm <path>`.",
+        category: Category::Internal,
+    },
+    // ── Request workers (R823-R824; `sigil-mcp` runs each source-taking request in a worker) ──
+    CodeEntry {
+        code: R823,
+        title: "Request stopped by the server at a limit",
+        default_hint: "The server ran this request in a worker process and stopped it at one of its limits before it reached a verdict: the message names the limit (the time limit, the heap limit, or the size of answer the server reads). Nothing was checked or run to completion, so this is neither a verdict on the source nor an acceptance; what a forge had already done under its grants before it was stopped (a file written, perhaps only in part) stays done. A program that needs that much time or memory to compile is usually very deeply nested or very long, or instantiates generics heavily: shrink it, or split it into modules. A request can also reach the time limit before its worker ran at all, when the operating system held back the worker's start (on macOS, the first starts of a newly built binary can wait for the system's code assessment): then the source is not at fault, and the request can be sent again. The operator sets the limits when starting `sigil-mcp`, with `SIGIL_MCP_TIME_LIMIT_SECS` and `SIGIL_MCP_HEAP_LIMIT_MIB`.",
+        category: Category::Internal,
+    },
+    CodeEntry {
+        code: R824,
+        title: "Request's worker process ended without an answer",
+        default_hint: "The server ran this request in a worker process, which ended without a usable answer: the message says how (a signal such as SIGABRT after a stack overflow, a kill by the operating system, or an answer that was not a response to this request) and quotes the end of what the worker wrote to stderr. No verdict was reached, and the server is still running; what a forge had already done under its grants before its worker died (a file written, perhaps only in part) stays done. The compiler is not meant to end this way, so report the input; a worker that the operating system kills under memory pressure ends this way too. The same code answers a request for which no worker could start, and then the input is not at fault: the server's binary was replaced on disk or can no longer be read since the server started (restart the server), or the operating system refused to start the worker (the message quotes its error, such as a permission denied).",
+        category: Category::Internal,
+    },
+    // ── Grant ceiling (R825; `sigil-mcp` holds a request's grants to its operator's ceiling) ──
+    CodeEntry {
+        code: R825,
+        title: "Grant request refused by the operator's grant ceiling",
+        default_hint: "The tool did not run. The server's operator sets a grant ceiling, the most any request may be granted, and this request asked for something outside it: the message names the grant and what the ceiling allows in that category. Ask for less: a host the ceiling names, a directory inside one it allows, a key-value namespace or a secret by its NAME alone (the operator holds the directory and the value), fuel at or under its maximum. A server started with no ceiling grants nothing, so every request that carries a grant is refused with this code until the operator starts it with `SIGIL_MCP_GRANT_CEILING=<file>` (or, to grant whatever a request asks for, `SIGIL_MCP_ALLOW_CALLER_GRANTS=1`). A request is never narrowed to fit: it is granted as asked or refused whole. Widening the ceiling is the operator's decision, not the caller's.",
         category: Category::Internal,
     },
     // ── Type checking — declarations & assignments ──
@@ -966,7 +1022,7 @@ define_catalog! {
     CodeEntry {
         code: T055,
         title: "Comparison operator requires comparable operands",
-        default_hint: "Comparison operators (`<`, `<=`, etc.) require operands of compatible types. Cast or normalize the types before comparing.",
+        default_hint: "Comparison operators (`<`, `<=`, etc.) require operands of compatible types. Cast or normalize the types before comparing. `==` and `!=` compare scalars, `str`, and a fieldless enum with a value of the same enum; they refuse a record, a tuple, an array, an enum with a payload variant (`Option` and `Result` included), a reference, a slice and a closure, which have no value equality: compare the parts one by one, or `match` an enum's variants.",
         category: Category::TypeCheck,
     },
     // ── Type checking — undefined names ──
@@ -1609,8 +1665,8 @@ define_catalog! {
     // ── PR P16: [T; N] array-type syntax size out of range or non-literal ──
     CodeEntry {
         code: T239,
-        title: "Array-type size is out of range or not an integer literal",
-        default_hint: "PR P16 / N3-P16: `[T; N]` array-type syntax admits only integer literals in `0..=65535` (inclusive). Negative literals (`[i64; -1]`), oversized literals (`[i64; 65536]`), non-literal expressions (`[i64; foo]`, `[i64; 1+2]`), or missing parts (omitted `;`, omitted `]`) all fire T239 at parse time. To fix: write the size as a non-negative integer literal, e.g. `[i64; 64]`. SIGIL does not admit const-expression sizes or const declarations in size position in this arc (AG-P16-A, AG-P16-B); use a literal. For larger arrays exceeding the 65535-element cap, redesign with a heap-allocated growable collection (Vec<T> with `! { Alloc }` effect) or split into fixed-size chunks. Note: the cap exists to prevent pathological memory exhaustion at compile time and to fit comfortably in a u32 index space; future PR can raise it if a real fixture demands.",
+        title: "Array size or array-repeat count is out of range, over the expansion budget, or not an integer literal",
+        default_hint: "PR P16 / N3-P16: `[T; N]` array-type syntax admits only integer literals in `0..=65535` (inclusive). Negative literals (`[i64; -1]`), oversized literals (`[i64; 65536]`), non-literal expressions (`[i64; foo]`, `[i64; 1+2]`), or missing parts (omitted `;`, omitted `]`) all fire T239 at parse time. To fix: write the size as a non-negative integer literal, e.g. `[i64; 64]`. SIGIL does not admit const-expression sizes or const declarations in size position in this arc (AG-P16-A, AG-P16-B); use a literal. For larger arrays exceeding the 65535-element cap, redesign with a heap-allocated growable collection (Vec<T> with `! { Alloc }` effect) or split into fixed-size chunks. Note: the cap exists to prevent pathological memory exhaustion at compile time and to fit comfortably in a u32 index space; future PR can raise it if a real fixture demands. An array-repeat LITERAL `[elem; N]` takes the same literal count, and is held to an expansion budget as well, because it is expanded into N copies when it is parsed: the array-repeat literals of one source file may expand to a bounded number of units in total (one per element, plus one per byte of a string element; the message gives the budget and what the file would have spent). To fix: use a smaller count, or fill a `Vec` in a loop.",
         category: Category::Parser,
     },
     // ── PR D: AIR-monomorphization for generic impl methods ──
@@ -1809,6 +1865,20 @@ define_catalog! {
         code: T122,
         title: "Cannot access field on non-record value",
         default_hint: "Field access (`.x`) is only valid on values of `record` types. Restructure to project from a record.",
+        category: Category::TypeCheck,
+    },
+    // ── Type checking — record literals (IR-04) ──
+    CodeEntry {
+        code: T284,
+        title: "Record literal does not give every declared field exactly once",
+        default_hint: "A record literal must give each field its `record` declaration declares, each exactly once: add the missing field, or remove the repeated one. Record fields have no default values, and a record is laid out by its declaration, so a literal that omits or repeats a field is refused rather than built short or with a field in another's slot. A field the record does not declare is T120.",
+        category: Category::TypeCheck,
+    },
+    // ── Type checking — instance names (IK-1, car C7) ──
+    CodeEntry {
+        code: T285,
+        title: "Two instances, or an instance and a declared function, would share one name",
+        default_hint: "Each instance of a generic function, method or enum is named after its type arguments, and its body is checked once under that name. Two calls whose type arguments spell the same name (a record named `ref_P` beside `&P`, a record named `error` beside a type nothing determined), or an instance whose name a declared function or method already has (`ap__i64` beside `ap<T>` called at `i64`), would share one body, so the program is refused rather than read one instance's argument at another's layout. Rename the record, function or method whose name collides.",
         category: Category::TypeCheck,
     },
     // ── Type checking — actor state (immutable-after-init) ──
@@ -2022,6 +2092,31 @@ define_catalog! {
         title: "Internal compiler error: formal CSIR verification failed",
         default_hint: "Compilation failed closed because typed/AIR projection, canonical CSIR encoding, the statically linked Lean runtime, or the proved version-8 joint verifier did not produce a successful verdict. This is a compiler/toolchain integrity failure, not a source policy diagnostic. Please file an issue with a minimal reproducer and the complete I013 message.",
         category: Category::Internal,
+    },
+    CodeEntry {
+        code: I014,
+        title: "Internal compiler error: refinement backends disagree",
+        default_hint: "The native refinement decider (`refinement_decide.rs`, every build) and Z3 (solver builds) returned different verdicts for the same obligation. A solver build runs both on every refinement obligation as a differential (design-by-contract spec, DBC1-3); a disagreement means one backend is wrong, so compilation fails closed rather than trust either. Z3's verdict and its own diagnostic are reported beside this code. Report the program as a compiler bug.",
+        category: Category::Internal,
+    },
+    // ── Lowering refusals (Y-prefix, codegen; IR-01) ──
+    CodeEntry {
+        code: Y001,
+        title: "A construct's stdlib helper is not in scope",
+        default_hint: "The construct lowers to a call into an ambient stdlib module the compilation does not hold: a `u256` operator to `u256.sigil`'s `u256_*` functions, an f-string to `string.sigil`'s `str_concat`, `str_itoa` and `str_of_bool`. A module of your own with the stdlib module's name (`module string;`) replaces it, so it must define the helper the message names; otherwise rename your module.",
+        category: Category::Codegen,
+    },
+    CodeEntry {
+        code: Y002,
+        title: "An operator has no instruction for its operands' types",
+        default_hint: "The operation reached the backend with operand types no instruction combines, which the type checker should have refused: a negative literal beside a `u256` (`1000 * -1` where a `u256` is expected keeps the `-1` an `i64`, and no `u256` holds it), a value whose type the checker left unresolved (a type parameter no payload binds), or an integer literal or range pattern on a `u256` scrutinee (`match x { 5 => .. }` with `x: u256` compares the value with an `i64`). Give each operand the type you mean, keep negative values out of `u256` arithmetic, and test a `u256` against a constant with `==` on a `u256` (`if x == u256_from_i64(5)`) rather than with a pattern.",
+        category: Category::Codegen,
+    },
+    CodeEntry {
+        code: Y003,
+        title: "Two instances or functions the lowering files under one name differ",
+        default_hint: "The lowering files each generic record instance's field layout, and each function, under its name, and two that differ reached the same name: two instances of one record whose fields lie differently (a generic record at the unit type, as the result of a function that returns nothing gives it, and the same record at a record the program declares as `record unit { .. }`: both are filed as `Bx__unit`), or two functions (one the source names like a closure the compiler lifts, `__closure_0`). Instances whose fields lie alike share one layout and are not refused. Rename the record or the function so the two spell apart.",
+        category: Category::Codegen,
     },
     // ── Module-set / multi-file project (M-prefix, Wall 5 Step 1) ──
     CodeEntry {

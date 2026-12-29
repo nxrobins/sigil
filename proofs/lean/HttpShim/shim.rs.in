@@ -1,0 +1,195 @@
+const MAX_FFI_STRING_BYTES: usize = 64 * 1024;
+const MAX_HTTP_REQUEST_BODY_BYTES: usize = 5 * 1024 * 1024;
+const MAX_OUTBOUND_HEADER_BYTES: usize = 8 * 1024;
+fn pack_error(code: u32) -> i64 {
+    // Use the sign bit to indicate error: -(code as i64)
+    -(i64::from(code))
+}
+fn pack_ptr_len(ptr: u32, len: u32) -> i64 {
+    ((ptr as i64) << 32) | (len as i64)
+}
+fn guest_bytes(
+    memory: &wasmtime::Memory,
+    store: &impl wasmtime::AsContext,
+    (ptr, len): GuestSlice,
+    limit: usize,
+) -> Result<Vec<u8>, u32> {
+    if len < 0 || ptr < 0 {
+        return Err(400);
+    }
+    let len = len as usize;
+    if len > limit {
+        return Err(413);
+    }
+    let ptr = ptr as usize;
+    let end = ptr.checked_add(len).ok_or(400u32)?;
+    // Validate the entire slice before copying or allocating any bytes.
+    memory
+        .data(store)
+        .get(ptr..end)
+        .map(<[u8]>::to_vec)
+        .ok_or(400)
+}
+fn parse_http_url(url: &str, grants: &IoGrants, method: HttpMethod) -> Result<String, u32> {
+    let parsed = url::Url::parse(url).map_err(|_| 400u32)?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return Err(400u32),
+    }
+
+    let host = parsed.host_str().ok_or(400u32)?.to_ascii_lowercase();
+    if !grants.net_allowed(&host, method) {
+        return Err(403u32);
+    }
+
+    Ok(parsed.to_string())
+}
+fn substitute_secrets(blob: &str, grants: &IoGrants) -> Result<String, u32> {
+    const OPEN: &str = "{{secret:";
+    const CLOSE: &str = "}}";
+    let mut out = String::with_capacity(blob.len());
+    let mut rest = blob;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + OPEN.len()..];
+        let Some(end) = after.find(CLOSE) else {
+            return Err(400);
+        };
+        let name = &after[..end];
+        let Some(value) = grants.secret_value(name) else {
+            return Err(403);
+        };
+        match std::str::from_utf8(value) {
+            Ok(s) => out.push_str(s),
+            Err(_) => return Err(500),
+        }
+        rest = &after[end + CLOSE.len()..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+type GuestSlice = (i32, i32);
+type ShimResult = Result<i64, u32>;
+struct Guest<'a> {
+    caller: Caller<'a, EphemeralData>,
+    memory: wasmtime::Memory,
+    bump: wasmtime::Global,
+}
+enum Headers {
+    None,
+    Plain(GuestSlice),
+    Secret(GuestSlice),
+}
+impl<'a> Guest<'a> {
+    fn run(mut caller: Caller<'a, EphemeralData>, op: impl FnOnce(&mut Self) -> ShimResult) -> i64 {
+        let Ok((memory, bump)) = get_guest_memory_and_bump(&mut caller) else {
+            return pack_error(500);
+        };
+        op(&mut Self {
+            caller,
+            memory,
+            bump,
+        })
+        .unwrap_or_else(pack_error)
+    }
+
+    fn grants(&self) -> &IoGrants {
+        &self.caller.data().grants
+    }
+
+    fn bytes(&self, slice: GuestSlice, limit: usize) -> Result<Vec<u8>, u32> {
+        guest_bytes(&self.memory, &self.caller, slice, limit)
+    }
+
+    fn string(&self, slice: GuestSlice, limit: usize) -> Result<String, u32> {
+        String::from_utf8(self.bytes(slice, limit)?).map_err(|_| 400)
+    }
+
+    fn output(&mut self, data: &[u8], shim: Option<&str>) -> ShimResult {
+        let ptr =
+            write_to_guest(&self.memory, &self.bump, &mut self.caller, data).map_err(|_| 500u32)?;
+        let len = data.len() as u32;
+        let result = pack_ptr_len(ptr, len);
+        if let Some(name) = shim {
+            trace::shim_exit(name, result, len);
+        }
+        Ok(result)
+    }
+
+    fn http(&mut self, url: GuestSlice, body: Option<GuestSlice>, headers: Headers) -> ShimResult {
+        let method = if body.is_some() {
+            HttpMethod::Post
+        } else {
+            HttpMethod::Get
+        };
+        // Validate the destination and grant before reading a body or resolving
+        // placeholders. The expanded header blob never enters guest memory.
+        let url = self.string(url, MAX_FFI_STRING_BYTES)?;
+        let url = parse_http_url(&url, self.grants(), method)?;
+        let body = body
+            .map(|slice| self.bytes(slice, MAX_HTTP_REQUEST_BODY_BYTES))
+            .transpose()?;
+        let mut fields = Vec::new();
+        if let Headers::Plain(slice) | Headers::Secret(slice) = headers {
+            // The header ABI uses 431 even for a negative length cast to usize.
+            if slice.1 as usize > MAX_OUTBOUND_HEADER_BYTES {
+                return Err(431);
+            }
+            let mut blob = self.string(slice, MAX_OUTBOUND_HEADER_BYTES)?;
+            if matches!(headers, Headers::Secret(_)) {
+                blob = substitute_secrets(&blob, self.grants())?;
+            }
+            for line in blob.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                let (name, value) = line.split_once(':').ok_or(400u32)?;
+                fields.push((name.trim().to_owned(), value.trim().to_owned()));
+            }
+        }
+        // The bounded fetcher revalidates redirects and refuses to forward headers.
+        let response = http_fetch_body_bounded(method, url, body, self.grants(), fields)?;
+        self.output(&response, None)
+    }
+}
+fn callback(caller:Caller<'_,EphemeralData>, k:u8, [p,n,b,m,h,l]:[i32;6])->i64 { match k {
+0 => (|caller: Caller<'_, EphemeralData>, p: i32, n: i32| {
+                Guest::run(caller, |g| g.http((p, n), None, Headers::None))
+            })(caller,p,n),
+1 => (|caller: Caller<'_, EphemeralData>,
+             url: i32,
+             url_len: i32,
+             body: i32,
+             body_len: i32| {
+                Guest::run(caller, |g| {
+                    g.http((url, url_len), Some((body, body_len)), Headers::None)
+                })
+            })(caller,p,n,b,m),
+2 => (|caller: Caller<'_, EphemeralData>,
+             url: i32,
+             url_len: i32,
+             body: i32,
+             body_len: i32,
+             h: i32,
+             len: i32| {
+                Guest::run(caller, |g| {
+                    g.http(
+                        (url, url_len),
+                        Some((body, body_len)),
+                        Headers::Plain((h, len)),
+                    )
+                })
+            })(caller,p,n,b,m,h,l),
+3 => (|caller: Caller<'_, EphemeralData>,
+             url: i32,
+             url_len: i32,
+             body: i32,
+             body_len: i32,
+             h: i32,
+             len: i32| {
+                Guest::run(caller, |g| {
+                    g.http(
+                        (url, url_len),
+                        Some((body, body_len)),
+                        Headers::Secret((h, len)),
+                    )
+                })
+            })(caller,p,n,b,m,h,l),
+_ => unreachable!(), } }

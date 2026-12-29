@@ -49,9 +49,12 @@ The 98 labels from the retired projections remain in `RETIRED_LANE_CORPUS`. The 
 `retired_lane_cases_are_exact_or_poisoned` check records their case-by-case disposition:
 
 - 79 single-ring cases are final-Wasm byte exact;
-- `multi-module free fns` and `multi-module impl` are outer-ring AIR exact;
-- 17 explicitly listed boundary cases poison, covering unsupported string-match, closure, and
-  stateful-actor forms.
+- `multi-module free fns`, `multi-module impl` and, since SHP-7a, `closure: multi-module` are
+  outer-ring AIR exact;
+- 7 explicitly listed boundary cases poison (`RETIRED_LANE_POISON_CASES`), covering the
+  unsupported string-match form, a closure held by an impl method or an actor member, and the
+  stateful-actor forms; the closure cases in free functions left the list with SHP-7a, nine of
+  them Wasm byte exact.
 
 The disposition lists are ratchets. A case may move from poison to exact when support is added,
 but a new silent divergence fails before either list comparison.
@@ -64,8 +67,9 @@ but a new silent divergence fails before either list comparison.
 - Closures outside the exact surface poison rather than disappearing.
 - Unsupported expression, statement, memory, fuel, or Wasm forms taint the owning function and
   force `ai_encode_wasm` to return `!!` for the module.
-- Multi-module outer-ring programs are compared at the exact AIR boundary when the oracle does not
-  expose a single inner Wasm module.
+- Multi-module outer-ring programs are compared at the exact AIR boundary in the AIR suites; their
+  final Wasm, both modules, is compared by `pipeline_differential.rs` and the never-diverge gate
+  ([sh-wasm.md](sh-wasm.md), SHP-2b).
 
 ## Required verification
 

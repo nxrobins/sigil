@@ -1,0 +1,23 @@
+// expect-ok
+// Z3 corpus #111: axis-1 — a `length()` clause resolved at construction, satisfied.
+//
+// WHAT THIS FIXTURE PROVES
+//
+// `Buf` carries `where len == items.length()`, a bound that names a sibling
+// fixed array. The collector resolves it at the construction site to the
+// array's declared size, a property of the type and so the same at every
+// site, before any obligation is built; `len: 4` then fits `len == 4` and
+// the construction is accepted, by Z3 with the solver and by the native
+// decider without. Before DBC-1b no corpus fixture constructed a valid
+// `length()` record: the unresolved clause reached Z3's single-value query
+// and panicked there (an internal error found by the DBC-0b probe).
+module sigil;
+
+record Buf { len: i64, items: [i64; 4] } where len == items.length()
+
+entry actor Main {
+    on Tick() -> i64 {
+        let b: Buf = Buf { len: 4, items: [1, 2, 3, 4] };
+        return b.len;
+    }
+}

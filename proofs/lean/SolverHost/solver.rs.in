@@ -1,0 +1,108 @@
+const MAX_Z3_QUERY_BYTES: usize = 1024 * 1024;
+const Z3_RUNTIME_RLIMIT: u32 = 1_000_000;
+fn pack_error(code: u32) -> i64 {
+    // Use the sign bit to indicate error: -(code as i64)
+    -(i64::from(code))
+}
+fn guest_bytes(
+    memory: &wasmtime::Memory,
+    store: &impl wasmtime::AsContext,
+    (ptr, len): GuestSlice,
+    limit: usize,
+) -> Result<Vec<u8>, u32> {
+    if len < 0 || ptr < 0 {
+        return Err(400);
+    }
+    let len = len as usize;
+    if len > limit {
+        return Err(413);
+    }
+    let ptr = ptr as usize;
+    let end = ptr.checked_add(len).ok_or(400u32)?;
+    // Validate the entire slice before copying or allocating any bytes.
+    memory
+        .data(store)
+        .get(ptr..end)
+        .map(<[u8]>::to_vec)
+        .ok_or(400)
+}
+fn z3_solve_smtlib2(query: &str) -> i64 {
+    z3_solve_smtlib2_with_rlimit(query, Z3_RUNTIME_RLIMIT)
+}
+fn z3_solve_smtlib2_with_rlimit(query: &str, rlimit: u32) -> i64 {
+    let cfg = z3::Config::new();
+    let ctx = z3::Context::new(&cfg);
+    let solver = z3::Solver::new(&ctx);
+    let mut params = z3::Params::new(&ctx);
+    params.set_u32("rlimit", rlimit);
+    solver.set_params(&params);
+
+    // `from_string` returns () and SWALLOWS SMT-LIB2 parse errors (the
+    // Context installs a null error handler), so it cannot be trusted to
+    // signal failure on its own.
+    solver.from_string(query);
+
+    // MI3/CM1 — parse-error gate: if nothing parsed into an assertion, the
+    // query was malformed or empty. Refuse to let `check()` on an empty
+    // solver return a spurious Sat. Reject as malformed — NEVER 0/1.
+    if solver.get_assertions().is_empty() {
+        return pack_error(400);
+    }
+
+    // Sanctioned carve-out (census-pinned by the compiler's
+    // tests/z3_guard_fences.rs): this is the RUNTIME Cap<Z3> shim — it
+    // solves queries handed to it by running SIGIL programs under an
+    // explicit Z3 grant, a different trust domain from the compiler's
+    // verifier. The compile-time fragment guard's allowlist does not
+    // govern it; its soundness contract is NC1 (non-verdict outcomes
+    // are never read as sat/unsat — see docs/z3-runtime-capability.md).
+    #[allow(clippy::disallowed_methods)]
+    let result = solver.check();
+    match result {
+        z3::SatResult::Sat => 1,
+        z3::SatResult::Unsat => 0,
+        // NC1 — "don't know" is never "proven": a distinct negative code.
+        z3::SatResult::Unknown => pack_error(408),
+    }
+}
+type GuestSlice = (i32, i32);
+pub(super) fn callback(caller: Caller<'_, EphemeralData>,p:i32,n:i32)->i64 {(move |mut caller: Caller<'_, EphemeralData>,
+                      query_ptr: i32,
+                      query_len: i32|
+                      -> i64 {
+                    // NC2/CM2 — authority FIRST: deny before any memory
+                    // access, allocation, parse, or solver construction.
+                    if !caller.data().grants.z3_allowed() {
+                        crate::trace::shim_exit("z3_check", pack_error(403), 0);
+                        return pack_error(403);
+                    }
+                    // NC3/CM3 — bound the query length before reading.
+                    if query_len < 0 {
+                        return pack_error(400);
+                    }
+                    if query_len as usize > MAX_Z3_QUERY_BYTES {
+                        return pack_error(413);
+                    }
+                    let (memory, _bump_global) = match get_guest_memory_and_bump(&mut caller) {
+                        Ok(exports) => exports,
+                        Err(_) => return pack_error(500),
+                    };
+                    let query = match guest_bytes(
+                        &memory,
+                        &caller,
+                        (query_ptr, query_len),
+                        MAX_Z3_QUERY_BYTES,
+                    )
+                    .and_then(|data| String::from_utf8(data).map_err(|_| 400u32))
+                    {
+                        Ok(s) => s,
+                        Err(code) => return pack_error(code),
+                    };
+                    // NC3 — z3's `Solver::from_string` does
+                    // `CString::new(src).unwrap()`, which PANICS on an
+                    // interior NUL. Reject NUL before handing it over.
+                    if query.as_bytes().contains(&0) {
+                        return pack_error(400);
+                    }
+                    z3_solve_smtlib2(&query)
+                })(caller,p,n)}

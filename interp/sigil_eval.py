@@ -119,6 +119,9 @@ class Interp:
     def __init__(self) -> None:
         self.fns: dict[str, Node] = {}
         self.records: dict[str, Node] = {}
+        # Each record's declared field names, for the field-set check `load` runs on every record
+        # literal (`_check_record_literals`, IR-04).
+        self.record_fields: dict[str, frozenset] = {}
         self.enums: dict[str, Node] = {}
         self.variant_owner: dict[str, str] = {}
         self.methods: dict[str, dict[str, Node]] = {}
@@ -154,6 +157,7 @@ class Interp:
             elif k == "record":
                 self._no_dup(self.records, item.a, "record")
                 self.records[item.a] = item
+                self.record_fields[item.a] = frozenset(fld.a for fld in item.b)
             elif k == "enum":
                 self._no_dup(self.enums, item.a, "enum")
                 self.enums[item.a] = item
@@ -176,6 +180,40 @@ class Interp:
                 # No silent `else`: an item kind the parser learns but the loader does not would
                 # otherwise be dropped without a word — the repo's own "walker forgot an arm" class.
                 raise SigilError(f"loader does not handle declaration kind {k!r}")
+        self._check_record_literals(program)
+
+    def _check_record_literals(self, program: Node) -> None:
+        """Every record literal in `program` builds a DECLARED record, named by its bare declared
+        name — the compiler's T066/T121 (IR-01 class b) — and gives each of its fields exactly
+        once, and no other (T284/T120, IR-04). Checked once, at load, as the compiler
+        checks it statically: a bad literal on a path that never runs is refused too, and
+        evaluating a literal pays nothing. Records loaded by an EARLIER `load` count; one a later
+        `load` would declare does not, which refuses rather than accepts."""
+        stack: list = [program]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(node)
+                continue
+            if not isinstance(node, Node):
+                continue
+            if node.kind == "record_lit":
+                path = node.a
+                if len(path) != 1 or path[0] not in self.records:
+                    raise SigilError(
+                        f"record literal of `{'::'.join(path)}`, which names no declared record"
+                    )
+                # Each declared field exactly once, and no other — the compiler's T284/T120
+                # (IR-04). Unchecked, a short `Rec` answered no read, and a repeated field kept
+                # its LAST value where the compiler laid the second one into the next slot.
+                names = [f.a for f in node.items]
+                declared = self.record_fields[path[0]]
+                if len(names) != len(declared) or set(names) != declared:
+                    raise SigilError(
+                        f"record literal `{path[0]}` gives fields {names}, not each of "
+                        f"{sorted(declared)} exactly once"
+                    )
+            stack.extend((node.a, node.b, node.c, node.d, node.items))
 
     def const(self, name: str):
         if name in self.consts:
@@ -487,6 +525,7 @@ class Interp:
             v = self.eval(e.b, env)
             return (not v) if e.a == "!" else wrap64(-v)
         if k == "record_lit":
+            # Its name was checked when the program loaded (`_check_record_literals`).
             return Rec(e.a[-1], {f.a: self.eval(f.b, env) for f in e.items})
         if k == "path":
             return self.eval_path(e, env)
@@ -518,15 +557,40 @@ class Interp:
         if op == ">=":
             return a >= b
         if op in ("==", "!="):
-            # Python `==` on these is IDENTITY, so `Some(1) == Some(1)` is False and a record
-            # compares unequal to a structurally identical one. Rather than guess which semantics
-            # SIGIL intends and silently answer, refuse. Zero such comparisons in the certified
-            # source (it uses `.bytes_eq()` throughout).
+            # Two values of one enum whose every variant is fieldless compare by VARIANT: the
+            # compiler compares their tags (SD-1, the lowering half). The variant names an enum
+            # declares are unique program-wide (checked at load), so equal names are equal tags.
+            if isinstance(a, EnumVal) and isinstance(b, EnumVal):
+                owner = self.variant_owner.get(a.variant)
+                if (
+                    owner is not None
+                    and owner == self.variant_owner.get(b.variant)
+                    and all(not v.b for v in self.enums[owner].b)
+                ):
+                    same = a.variant == b.variant
+                    return same if op == "==" else not same
+            # Python `==` on the rest is IDENTITY, so `Some(1) == Some(1)` is False and a record
+            # compares unequal to a structurally identical one. The compiler refuses `==` on a
+            # record and on an enum with a payload variant (T055), so refuse, as it does. Zero
+            # such comparisons in the certified source (it uses `.bytes_eq()` throughout).
             if isinstance(a, (EnumVal, Rec)) or isinstance(b, (EnumVal, Rec)):
                 raise SigilError(
-                    f"`{op}` on a record or enum is unimplemented — Python identity would silently "
-                    f"disagree with SIGIL's semantics"
+                    f"`{op}` on a record or an enum with a payload variant is refused, as the "
+                    f"compiler refuses it (T055)"
                 )
+            # A tuple, or a `Vec` (substituted as a Python list; a record to the compiler): the
+            # compiler refuses `==` on both (T055, SD-1 decision b), so answering structurally
+            # here would accept what it refuses.
+            if isinstance(a, (tuple, list)) or isinstance(b, (tuple, list)):
+                raise SigilError(f"`{op}` on a tuple or Vec is refused, as the compiler refuses it")
+            # The compiler's whole SD-1 rule (owner decision b and its 2026-11-11 follow-up):
+            # scalars and `str` compare by value; an enum whose every variant is fieldless by tag
+            # (by variant, above); every other aggregate,
+            # a reference, a slice and a closure are refused (T055); raw pointers, `ActorRef`,
+            # capability values, `Region` and `Slot` compare by identity. This interpreter holds
+            # no value of those last eight kinds: it parses no borrow (`&x`), slice expression,
+            # closure literal, `region` block, `actor` or `cap type` (a `&T` or `Fn(..)`
+            # parameter type parses, but no program can pass it a value), so none reaches here.
             # `str` values are Python `bytes` here, and the compiler's `str ==` compares BYTES
             # (air.rs `emit_str_bytes_eq`, PR #699: length first, then a byte scan), so Python's
             # content equality on `bytes` IS the compiler's semantics — fall through. Before that

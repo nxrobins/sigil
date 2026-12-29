@@ -147,6 +147,14 @@ pub fn tool_error_to_diagnostic(err: &ToolError) -> DiagnosticJson {
         ToolError::FuelExhausted { .. } => (codes::R801, "Fuel exhausted"),
         ToolError::Trapped { .. } => (codes::R803, "Tool trapped during execution"),
         ToolError::NoEntryPoint => (codes::R804, "Tool module missing `tool_main` entry point"),
+        ToolError::EntryArity { .. } => (
+            codes::R804,
+            "Tool entry point takes fewer than its two inputs",
+        ),
+        ToolError::EntryCapsUngranted { .. } => (
+            codes::R822,
+            "Capability grants do not match the tool entry's parameters",
+        ),
     };
     diag_from_parts(code, title, err.to_string())
 }

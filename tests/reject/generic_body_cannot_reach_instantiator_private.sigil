@@ -1,0 +1,15 @@
+// T062: a generic body resolves names in its definer's scope, so the instantiating module's private function is not visible to it, as it is not to a non-generic body (LG-2, docs/specs/lexical-generics.md)
+// expect-error: T062
+module lib;
+pub fn twice<T>(x: T, y: i64) -> i64 {
+    let r: i64 = secret_helper(y); // MUTATION_SITE
+    return y;
+}
+module host;
+use sigil::lib;
+fn secret_helper(y: i64) -> i64 {
+    return y * 2;
+}
+pub fn run(y: i64) -> i64 {
+    return twice(1, y);
+}

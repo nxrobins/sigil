@@ -210,6 +210,51 @@ enum AnyListener {
     Unix(UnixListener),
 }
 
+#[cfg(all(
+    feature = "functional-pilot",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[path = "required_server.rs"]
+mod required_server;
+#[cfg(all(
+    feature = "functional-pilot",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use required_server::RequiredServer;
+
+/// Single raw Public POST endpoint. No externally configured routes,
+/// envelope reinterpretation, durable scheduler or ordinary tool coexist.
+#[cfg(all(
+    feature = "functional-pilot",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub fn start_required(
+    config: &std::path::Path,
+    address: SocketAddr,
+    fuel: u64,
+) -> anyhow::Result<RequiredServer> {
+    use sigil_runtime::ephemeral::pilot::companion::required::{Required, Route};
+    if !address.ip().is_loopback() {
+        anyhow::bail!("unsupported listener");
+    }
+    let owner =
+        Required::open(config, Route::Serve(fuel)).map_err(|r| anyhow::anyhow!(r.code()))?;
+    let host = ToolHost::required(owner.calls().clone(), fuel);
+    let route = crate::config::Route {
+        path: "/pilot".into(),
+        tool: "pilot".into(),
+        content_type: "application/octet-stream".into(),
+        input: InputMode::Raw,
+        output: OutputMode::Raw,
+    };
+    let http = HttpConfig {
+        bind: address.to_string(),
+        routes: vec![route],
+        max_inflight: 4,
+    };
+    Ok(RequiredServer::new(start(&http, Arc::new(host))?, owner))
+}
+
 pub fn start(config: &HttpConfig, host: Arc<ToolHost>) -> anyhow::Result<HttpServer> {
     let (listener, bound) = if let Some(path) = config.bind.strip_prefix("unix:") {
         #[cfg(unix)]
@@ -317,10 +362,11 @@ fn dispatch_connection<S>(
 }
 
 fn handle_connection<S: Read + Write>(stream: &mut S, routes: &[RouteEntry], host: &ToolHost) {
+    let required = host.requires_pilot();
     // Bytes read past one request's body are the NEXT request's head.
     let mut leftover: Vec<u8> = Vec::new();
     for served in 0..MAX_REQUESTS_PER_CONNECTION {
-        let request = match read_request(stream, &mut leftover) {
+        let request = match read_request(stream, &mut leftover, required) {
             Ok(request) => request,
             Err(failure) => {
                 // A clean EOF or idle timeout BETWEEN requests is the
@@ -331,7 +377,8 @@ fn handle_connection<S: Read + Write>(stream: &mut S, routes: &[RouteEntry], hos
                 return;
             }
         };
-        let keep_alive = request.keep_alive && served + 1 < MAX_REQUESTS_PER_CONNECTION;
+        let keep_alive =
+            !required && request.keep_alive && served + 1 < MAX_REQUESTS_PER_CONNECTION;
 
         let Some((route, params)) = match_route(routes, &request.path) else {
             write_response(
@@ -679,14 +726,56 @@ impl RequestFailure {
     }
 }
 
+// Check the raw framing before the ordinary parser normalizes anything.
+// The exact body (including an empty one) is the entire Public input.
+fn pilot_head(bytes: &[u8]) -> bool {
+    if bytes.len() + 4 > MAX_HEADER_BYTES || !bytes.is_ascii() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut lines = text.split("\r\n");
+    if lines.next() != Some("POST /pilot HTTP/1.1") {
+        return false;
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        let key = name.to_ascii_lowercase();
+        if !names.insert(key.clone()) || value.bytes().any(|c| c.is_ascii_control()) {
+            return false;
+        }
+        let value = value.trim();
+        match key.as_str() {
+            "content-length"
+                if value.bytes().all(|b| b.is_ascii_digit())
+                    && value.parse::<usize>().is_ok_and(|n| n <= 4096) => {}
+            "host" if !value.is_empty() => (),
+            "connection" if value.eq_ignore_ascii_case("close") => (),
+            "content-type" if value.eq_ignore_ascii_case("application/octet-stream") => (),
+            "user-agent" | "accept" => (),
+            _ => return false,
+        }
+    }
+    names.contains("content-length") && names.contains("host")
+}
+
 fn read_request<S: Read + Write>(
     stream: &mut S,
     leftover: &mut Vec<u8>,
+    required: bool,
 ) -> Result<Request, RequestFailure> {
+    let started = std::time::Instant::now();
     // Start from any bytes the previous request over-read, then
     // accumulate until the blank line, capped.
     let mut buf: Vec<u8> = std::mem::take(leftover);
     let header_end = loop {
+        if required && started.elapsed() >= IO_TIMEOUT {
+            return Err(RequestFailure::new(408, "Request Timeout", "rejected\n"));
+        }
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             break pos;
         }
@@ -723,6 +812,9 @@ fn read_request<S: Read + Write>(
         buf.extend_from_slice(&chunk[..n]);
     };
 
+    if required && !pilot_head(&buf[..header_end]) {
+        return Err(RequestFailure::new(400, "Bad Request", "rejected\n"));
+    }
     let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let mut lines = header_text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
@@ -791,6 +883,9 @@ fn read_request<S: Read + Write>(
         *leftover = body.split_off(content_length);
     }
     while body.len() < content_length {
+        if required && started.elapsed() >= IO_TIMEOUT {
+            return Err(RequestFailure::new(408, "Request Timeout", "rejected\n"));
+        }
         let mut chunk = vec![0u8; (content_length - body.len()).min(64 * 1024)];
         let n = stream
             .read(&mut chunk)
@@ -801,6 +896,9 @@ fn read_request<S: Read + Write>(
         body.extend_from_slice(&chunk[..n]);
     }
 
+    if required && (started.elapsed() >= IO_TIMEOUT || !leftover.is_empty()) {
+        return Err(RequestFailure::new(400, "Bad Request", "rejected\n"));
+    }
     Ok(Request {
         method,
         path,

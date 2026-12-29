@@ -1,0 +1,13 @@
+module sigil;
+entry actor Main {
+    state { mut count: i64 }
+    on Tick(expected: i64, steps: i64) -> i64 {
+        if count != expected { trap(); }
+        let mut left: i64 = steps;
+        while left > 0 {
+            count = count + 1;
+            left = left - 1;
+        }
+        return count;
+    }
+}

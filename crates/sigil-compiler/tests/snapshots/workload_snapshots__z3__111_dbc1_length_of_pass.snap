@@ -1,0 +1,79 @@
+---
+source: crates/sigil-compiler/tests/workload_snapshots.rs
+expression: "&result"
+---
+WorkloadResult {
+    refine_diags: [],
+    refine_workload: RefinementWorkload {
+        obligations: [
+            LiteralFits {
+                clause: RefinementClause {
+                    field: "len",
+                    op: Eq,
+                    rhs: Literal(
+                        4,
+                    ),
+                    span: Span {
+                        start: 780,
+                        end: 807,
+                        source: SourceId(
+                            4294967295,
+                        ),
+                    },
+                },
+                value: Narrow(
+                    4,
+                ),
+                site: Span {
+                    start: 872,
+                    end: 907,
+                    source: SourceId(
+                        4294967295,
+                    ),
+                },
+                on_violated: Diagnostic {
+                    code: DiagnosticCode(
+                        "T210",
+                    ),
+                    severity: Error,
+                    message: "record construction violates refinement: field `len` supplied with literal `4`, but predicate `len == 4` is refutable",
+                    hint: None,
+                    span: Some(
+                        Span {
+                            start: 872,
+                            end: 907,
+                            source: SourceId(
+                                4294967295,
+                            ),
+                        },
+                    ),
+                    source_name: None,
+                    suggested_edits: None,
+                },
+                on_timeout: Diagnostic {
+                    code: DiagnosticCode(
+                        "T210",
+                    ),
+                    severity: Error,
+                    message: "Z3 timed out within rlimit budget while discharging refinement on field `len` against literal `4`; treat as a budget-exceeded variant of T210 (no counterexample available)",
+                    hint: None,
+                    span: Some(
+                        Span {
+                            start: 872,
+                            end: 907,
+                            source: SourceId(
+                                4294967295,
+                            ),
+                        },
+                    ),
+                    source_name: None,
+                    suggested_edits: None,
+                },
+            },
+        ],
+    },
+    cap_diags: [],
+    cap_workload: AirCapabilityWorkload {
+        obligations: [],
+    },
+}

@@ -1,0 +1,16 @@
+#[ring(outer)] #[trusted] module tool;
+extern "C" fn time_now() -> i64 ! { FFI, Unsafe };
+
+pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! { Alloc, FFI, Unsafe } {
+    let ms: i64 @Internal = time_now();
+    let buf: i64 @Internal = alloc(8);
+    store8(buf + 0, ms & 255);
+    store8(buf + 1, (ms >> 8) & 255);
+    store8(buf + 2, (ms >> 16) & 255);
+    store8(buf + 3, (ms >> 24) & 255);
+    store8(buf + 4, (ms >> 32) & 255);
+    store8(buf + 5, (ms >> 40) & 255);
+    store8(buf + 6, (ms >> 48) & 255);
+    store8(buf + 7, (ms >> 56) & 255);
+    return (buf * 4294967296) + 8;
+}

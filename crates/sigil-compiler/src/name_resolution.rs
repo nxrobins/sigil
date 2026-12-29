@@ -483,6 +483,9 @@ fn resolve_module_items(
 ) -> (Vec<ResolvedItem>, Vec<Diagnostic>, u32) {
     let mut diagnostics = Vec::new();
     let mut seen = HashMap::<String, Span>::new();
+    // The trait (if any) and the impl block of the first impl method filed in `seen` under each
+    // mangled name (IK-1, its sixth part, car C8; the `ImplDef` arm below).
+    let mut impl_methods = HashMap::<String, (Option<String>, Span)>::new();
     let mut items = Vec::new();
 
     for item in &module.items {
@@ -539,8 +542,12 @@ fn resolve_module_items(
         //
         // KNOWN GAPS (still fail-open; each needs dispatch/coherence-aware
         // handling, tracked in tests/duplicate_name_census.rs): effect-op
-        // names, trait-method names, cross-impl-block method names, extern-fn
-        // params, and in-pattern binders (`let (a, a)`, `match V(x, x)`).
+        // names, trait-method names, extern-fn params, and in-pattern binders
+        // (`let (a, a)`, `match V(x, x)`). Impl methods are filed by their
+        // mangled names with the item names (N002), so two of one name on one
+        // type, in one impl block or two, are refused here since car C8, but
+        // for two blocks of one (trait, type) pair, which the coherence check
+        // refuses (T250).
         match item {
             Item::EnumDef(e) => {
                 let mname = module.name.clone();
@@ -611,6 +618,45 @@ fn resolve_module_items(
                         &format!("{}::{}", i.type_name, method.name),
                         &method.params,
                     ));
+                    // IK-1, its sixth part (car C8's third commit; C7's last review, its S1): a
+                    // method is compiled and called by its mangled name, `Type__method`, which a
+                    // function the source declares can also take (`Cx::get` beside a plain
+                    // `Cx__get`), as can a second method of that name on that type; one name then
+                    // ran one body for both. Each method's mangled name is filed beside the
+                    // module's item names, so the second of any two definitions of one name is
+                    // refused here (N002), at both. Filing it assigns no DefId: an impl is not an
+                    // item with a name of its own. FAIL DIRECTION: closed.
+                    let mangled = format!("{}__{}", i.type_name, method.name);
+                    // Two impl blocks of one (trait, type) pair define each of their methods
+                    // twice. That repeat is the coherence check's to refuse
+                    // (`validate_trait_impls`: T250 at the second block, or T248 or T249 at each
+                    // when its trait is not in scope or its type is not local), which refuses
+                    // every program holding one, so it is not filed again here: N002 would
+                    // replace that verdict, which the self-hosted checker mirrors
+                    // (`typecheck_differential.rs`). FAIL DIRECTION: closed; the coherence check
+                    // refuses the program.
+                    let repeats_its_pair = i.trait_name.is_some()
+                        && impl_methods
+                            .get(&mangled)
+                            .is_some_and(|(t, block)| *t == i.trait_name && *block != i.span);
+                    if repeats_its_pair {
+                        continue;
+                    }
+                    impl_methods
+                        .entry(mangled.clone())
+                        .or_insert_with(|| (i.trait_name.clone(), i.span));
+                    if let Some(previous) = seen.insert(mangled.clone(), method.span) {
+                        diagnostics.push(Diagnostic::error(
+                            codes::N002,
+                            format!(
+                                "duplicate definition `{mangled}` in module `{}`: the method \
+                                 `{}::{}` is compiled under that name, which another \
+                                 definition takes",
+                                module.name, i.type_name, method.name
+                            ),
+                            Some(previous.join(method.span)),
+                        ));
+                    }
                 }
             }
             Item::EffectDecl(e) => {
@@ -635,9 +681,9 @@ fn resolve_module_items(
             }
             // Handled by dedicated passes / other pipeline stages:
             //   ActorDef  → N003 handlers / N004 state fields / N005 params
-            //   ImplDef   → T229 impl type params (parser); METHOD-name dedup
-            //               across impl blocks is a KNOWN GAP (needs
-            //               coherence-aware handling).
+            //   ImplDef   → T229 impl type params (parser); a method's name is
+            //               filed by its mangled spelling with the item
+            //               names (N002, the arm above).
             //   EffectDecl / TraitDef → op-/method-NAME dedup is a KNOWN GAP
             //               (needs dispatch-aware handling).
             //   ExternFnDecl → params are unreachable here: the grammar

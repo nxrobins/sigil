@@ -9,6 +9,7 @@ name = "sigil"
 path = "src/main.rs"
 
 [features]
+functional-pilot = ["solver", "sigil-runtime/functional-pilot"]
 # Enable the full Z3-backed verification path (capability flow C002-C004 +
 # refinement discharge T210/T215/…). OFF by default so the stock build carries
 # no z3 in its TCB — but a RELEASE / distribution build should turn it on:

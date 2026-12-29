@@ -65,12 +65,16 @@ production corpus.
 
 ## 4. Wiring
 
-### Cached refinement path
+### Refinement path
 
-`z3_cache::check_cached_with_model` runs the guard before any L1 or L2 lookup,
-then records the successful report. A cache miss reaches `fresh_check`, which
-runs the guard again immediately before `.check()`. The second walk protects
-against a callback adding assertions between lookup and solve.
+`z3_cache::evaluate` runs the guard and records the successful report before
+choosing a verdict source. Ordinary compilation and `check_cached_with_model`
+use the existing L1 and L2 policy. For functional observations,
+[`evaluate`](../../crates/sigil-compiler/src/z3_cache.rs) forces a fresh
+solve before any cache access. Both this path and ordinary
+misses reach `fresh_check`, which runs the guard again immediately before
+`.check()`. The second walk protects against a callback adding assertions
+between lookup and solve.
 
 Cache hits are still guarded and recorded. A rejected query performs no cache
 lookup, statistics update, or write.

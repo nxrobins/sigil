@@ -461,3 +461,337 @@ fn json_check_inline_error_emits_to_stdout_not_stderr() {
         "stdout must contain the JSON envelope, got:\n{stdout}"
     );
 }
+
+// ── The forge entry's capability parameters (R822 / S002) ──────────────────
+//
+// A `tool_main` may take capability parameters after its two inputs; each is a
+// grant the host makes with `--grant-cap <Type>`, both directions gated. Until
+// 2026-10-29 `compile_tool` chose the entry by NAME and the runtime handed every
+// parameter past the first the input length, so a tool declaring
+// `d: Declassify` declassified with a handle nobody granted.
+
+const CAP_ENTRY_TOOL: &str = r#"module tool;
+cap type DeclassifyCT {}
+cap type Declassify {}
+pub fn tool_main(input_ptr: i64, input_len: i64, c: DeclassifyCT, d: Declassify) -> i64 ! { Alloc } {
+    let s: i64 @SecretCT = load8(input_ptr);
+    let mid: i64 @Secret = declassify_ct(s + 1, c);
+    let v: i64 @Public = declassify(mid, d);
+    let out: i64 = alloc(1);
+    store8(out, v);
+    return out * 4294967296 + 1;
+}
+"#;
+
+fn write_temp_tool(stem: &str, source: &str) -> String {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock must be after epoch")
+        .as_nanos();
+    let path =
+        std::env::temp_dir().join(format!("sigil_{stem}_{}_{nonce}.sigil", std::process::id()));
+    std::fs::write(&path, source).expect("write temp tool");
+    path.to_str().expect("temp path is UTF-8").to_owned()
+}
+
+fn diagnostic_codes(envelope: &Value) -> Vec<String> {
+    envelope["diagnostics"]
+        .as_array()
+        .expect("diagnostics is an array")
+        .iter()
+        .map(|d| d["code"].as_str().expect("code is a string").to_owned())
+        .collect()
+}
+
+#[test]
+fn forge_refuses_an_entry_capability_nobody_granted() {
+    let path = write_temp_tool("cap_ungranted", CAP_ENTRY_TOOL);
+    let (exit, out, _err) = run_cli_env(
+        &["forge", &path, "--json", "--input-hex", "05"],
+        &[("SIGIL_ALLOW_UNVERIFIED_CERT", "1")],
+    );
+    assert_ne!(exit, 0, "an ungranted entry capability must not run");
+    let envelope: Value = serde_json::from_str(out.trim()).expect("forge stdout is JSON");
+    assert_eq!(envelope["status"], "error");
+    assert_eq!(diagnostic_codes(&envelope), vec!["R822".to_owned()]);
+    let message = envelope["diagnostics"][0]["message"]
+        .as_str()
+        .expect("message is a string");
+    assert!(
+        message.contains("DeclassifyCT") && message.contains("Declassify"),
+        "{message}"
+    );
+
+    // Granting one of the two types is still an under-grant, named by type.
+    let (exit, out, _err) = run_cli_env(
+        &[
+            "forge",
+            &path,
+            "--json",
+            "--input-hex",
+            "05",
+            "--grant-cap",
+            "DeclassifyCT",
+        ],
+        &[("SIGIL_ALLOW_UNVERIFIED_CERT", "1")],
+    );
+    assert_ne!(exit, 0);
+    let envelope: Value = serde_json::from_str(out.trim()).expect("forge stdout is JSON");
+    assert_eq!(diagnostic_codes(&envelope), vec!["R822".to_owned()]);
+    let message = envelope["diagnostics"][0]["message"]
+        .as_str()
+        .expect("message is a string");
+    assert!(message.contains("[Declassify]"), "{message}");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn forge_runs_an_entry_whose_capabilities_the_host_granted() {
+    let path = write_temp_tool("cap_granted", CAP_ENTRY_TOOL);
+    let (exit, out, err) = run_cli_env(
+        &[
+            "forge",
+            &path,
+            "--json",
+            "--input-hex",
+            "05",
+            "--grant-cap",
+            "Declassify",
+            "--grant-cap",
+            "DeclassifyCT",
+        ],
+        &[("SIGIL_ALLOW_UNVERIFIED_CERT", "1")],
+    );
+    assert_eq!(exit, 0, "granted on both types, the tool runs: {err}");
+    let envelope: Value = serde_json::from_str(out.trim()).expect("forge stdout is JSON");
+    assert_eq!(envelope["status"], "ok");
+    assert_eq!(envelope["data"]["output_hex"], "06");
+    assert_eq!(
+        envelope["data"]["entry_caps"],
+        serde_json::json!(["DeclassifyCT", "Declassify"]),
+        "the forge envelope names what was granted, in parameter order"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn forge_refuses_a_grant_the_entry_does_not_take() {
+    let path = write_temp_tool(
+        "cap_overgrant",
+        "module tool;\npub fn tool_main(input_ptr: i64, input_len: i64) -> i64 { return 0; }\n",
+    );
+    let (exit, out, _err) = run_cli_env(
+        &["forge", &path, "--json", "--grant-cap", "Declassify"],
+        &[("SIGIL_ALLOW_UNVERIFIED_CERT", "1")],
+    );
+    assert_ne!(
+        exit, 0,
+        "a flag for a type the entry does not take is refused"
+    );
+    let envelope: Value = serde_json::from_str(out.trim()).expect("forge stdout is JSON");
+    assert_eq!(diagnostic_codes(&envelope), vec!["R822".to_owned()]);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn check_json_reports_the_entry_capabilities() {
+    let path = write_temp_tool("cap_check", CAP_ENTRY_TOOL);
+    let (exit, out, err) = run_cli(&["check", &path, "--json"]);
+    assert_eq!(exit, 0, "the entry is the ABI: {err}");
+    let envelope: Value = serde_json::from_str(out.trim()).expect("check stdout is JSON");
+    assert_eq!(
+        envelope["data"]["entry_caps"],
+        serde_json::json!(["DeclassifyCT", "Declassify"])
+    );
+    let _ = std::fs::remove_file(&path);
+
+    let plain = write_temp_tool(
+        "cap_check_plain",
+        "module tool;\npub fn tool_main(input_ptr: i64, input_len: i64) -> i64 { return 0; }\n",
+    );
+    let (exit, out, _err) = run_cli(&["check", &plain, "--json"]);
+    assert_eq!(exit, 0);
+    let envelope: Value = serde_json::from_str(out.trim()).expect("check stdout is JSON");
+    assert_eq!(envelope["data"]["entry_caps"], serde_json::json!([]));
+    let _ = std::fs::remove_file(&plain);
+}
+
+#[test]
+fn check_refuses_a_tool_main_the_forge_cannot_call() {
+    let path = write_temp_tool(
+        "cap_check_bad_abi",
+        "module tool;\npub fn tool_main(input_ptr: i64, input_len: i64, extra: i64) -> i64 { return extra; }\n",
+    );
+    let (exit, out, _err) = run_cli(&["check", &path, "--json"]);
+    assert_ne!(
+        exit, 0,
+        "an extra parameter that is not a capability is no entry"
+    );
+    let envelope: Value = serde_json::from_str(out.trim()).expect("check stdout is JSON");
+    assert_eq!(envelope["status"], "error");
+    assert_eq!(diagnostic_codes(&envelope), vec!["S002".to_owned()]);
+    let message = envelope["diagnostics"][0]["message"]
+        .as_str()
+        .expect("message is a string");
+    assert!(message.contains("`extra`"), "{message}");
+    let _ = std::fs::remove_file(&path);
+}
+
+// HB-01 (audit 2026-11-10): a function whose name only contains `tool_main`, declared before the
+// entry, taking another capability type. Until 2026-11-10 the compiler reported that function's
+// types (`entry_caps: ["Harmless"]`), the forge gated `--grant-cap` against them, and the runtime
+// called the real entry, whose `Declassify` parameter the `Harmless` grant then filled. The bodies
+// return one constant byte each, `D` from the decoy and `E` from the entry, so a run's output
+// names the function that ran; neither touches its capability: the question is which function
+// the host is asked to grant for, not what a grant permits.
+const DECOY_BEFORE_ENTRY_TOOL: &str = "module tool;\ncap type Declassify {}\ncap type Harmless {}\n\
+    pub fn a_tool_main(input_ptr: i64, input_len: i64, h: Harmless) -> i64 ! { Alloc } {\n\
+        let out: i64 = alloc(1);\n        store8(out, 68);\n        return out * 4294967296 + 1;\n    }\n\
+    pub fn tool_main(input_ptr: i64, input_len: i64, d: Declassify) -> i64 ! { Alloc } {\n\
+        let out: i64 = alloc(1);\n        store8(out, 69);\n        return out * 4294967296 + 1;\n    }\n";
+
+#[test]
+fn forge_gates_the_capability_types_of_the_entry_not_of_a_decoy() {
+    let path = write_temp_tool("cap_decoy", DECOY_BEFORE_ENTRY_TOOL);
+    let (exit, out, err) = run_cli(&["check", &path, "--json"]);
+    assert_eq!(exit, 0, "{err}");
+    let envelope: Value = serde_json::from_str(out.trim()).expect("check stdout is JSON");
+    assert_eq!(
+        envelope["data"]["entry_caps"],
+        serde_json::json!(["Declassify"]),
+        "check reports the entry's capability types, not the decoy's"
+    );
+
+    let (exit, out, _err) = run_cli_env(
+        &["forge", &path, "--json", "--grant-cap", "Harmless"],
+        &[("SIGIL_ALLOW_UNVERIFIED_CERT", "1")],
+    );
+    assert_ne!(exit, 0, "the decoy's type grants nothing the entry takes");
+    let envelope: Value = serde_json::from_str(out.trim()).expect("forge stdout is JSON");
+    assert_eq!(diagnostic_codes(&envelope), vec!["R822".to_owned()]);
+
+    let (exit, out, err) = run_cli_env(
+        &["forge", &path, "--json", "--grant-cap", "Declassify"],
+        &[("SIGIL_ALLOW_UNVERIFIED_CERT", "1")],
+    );
+    assert_eq!(
+        exit, 0,
+        "granted the entry's own type, the tool runs: {err}"
+    );
+    let envelope: Value = serde_json::from_str(out.trim()).expect("forge stdout is JSON");
+    assert_eq!(envelope["status"], "ok");
+    assert_eq!(
+        envelope["data"]["output_text"], "E",
+        "the entry ran, not the decoy (`D`)"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+// HB-02 (audit 2026-11-10), decision (a): an entry declared above `@Public` is refused by every
+// host. Until 2026-11-10 only `run --package` refused it, and `forge` handed the entry's `@Secret`
+// result to the caller with no capability, grant or declassification. A single-file `check`,
+// which certifies a tool before `forge` runs it, refuses it with the same code: an agent learns at
+// `check` what the host will answer, and so does sigil-mcp's `sigil_check`. `check --package` does
+// not check the entry yet (OPEN, tests/attack/KNOWN_GAPS.md).
+const SECRET_RESULT_TOOL: &str =
+    "module tool;\npub fn tool_main(input_ptr: i64, input_len: i64) -> i64 @Secret { return 0; }\n";
+
+#[test]
+fn forge_refuses_an_entry_declared_above_public() {
+    let path = write_temp_tool("secret_result", SECRET_RESULT_TOOL);
+    for (command, args) in [
+        ("forge", vec!["forge", &path, "--json", "--input", "Q"]),
+        ("check", vec!["check", &path, "--json"]),
+    ] {
+        let (exit, out, _err) = run_cli_env(&args, &[("SIGIL_ALLOW_UNVERIFIED_CERT", "1")]);
+        assert_ne!(
+            exit, 0,
+            "{command}: an entry declared above @Public must not pass"
+        );
+        let envelope: Value = serde_json::from_str(out.trim()).expect("stdout is JSON");
+        assert_eq!(envelope["status"], "error", "{command}");
+        assert_eq!(envelope["command"], command);
+        assert_eq!(
+            diagnostic_codes(&envelope),
+            vec!["S002".to_owned()],
+            "{command}"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+// HB-03 (audit 2026-11-10): a grant root that does not resolve to a directory is refused before
+// the tool runs. Until 2026-11-10 `forge` kept the raw path when canonicalization failed, and the
+// runtime's prefix test is true of every path for the empty one, so `--fs ""` (an unset
+// variable, say) granted the whole filesystem. The tool reads the file its input names.
+const FS_READ_TOOL: &str = "#[ring(outer)] #[trusted] module tool;\n\
+    extern \"C\" fn fs_read(path: i32, path_len: i32) -> i64 ! { FFI, Unsafe };\n\
+    pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { FsIO, Alloc, FFI, Unsafe } {\n\
+        return fs_read(input_ptr, input_len);\n\
+    }\n";
+
+#[test]
+fn forge_refuses_a_grant_root_that_does_not_resolve() {
+    let tool = write_temp_tool("fs_root", FS_READ_TOOL);
+    let scratch = std::env::temp_dir().join(format!(
+        "sigil_fs_root_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock must be after epoch")
+            .as_nanos()
+    ));
+    let granted = scratch.join("granted");
+    std::fs::create_dir_all(&granted).expect("create the granted directory");
+    std::fs::write(granted.join("inside.txt"), b"inside").expect("write inside the grant");
+    let outside = scratch.join("outside.txt");
+    std::fs::write(&outside, b"outside").expect("write outside the grant");
+    let outside = outside.to_str().expect("temp path is UTF-8");
+    let missing = granted.join("missing");
+    let missing = missing.to_str().expect("temp path is UTF-8");
+
+    for flags in [
+        ["--fs", ""],
+        ["--fs", missing],
+        ["--fs", outside],
+        ["--kv", &format!("n={missing}")],
+        ["--kv-write", &format!("n={missing}")],
+    ] {
+        let (exit, out, _err) = run_cli_env(
+            &[
+                "forge", &tool, "--json", flags[0], flags[1], "--input", outside,
+            ],
+            &[("SIGIL_ALLOW_UNVERIFIED_CERT", "1")],
+        );
+        assert_ne!(exit, 0, "{flags:?} must not run the tool");
+        let envelope: Value = serde_json::from_str(out.trim()).expect("forge stdout is JSON");
+        assert_eq!(envelope["status"], "error", "{flags:?}");
+        // The forge refused it, after argument parsing accepted the flag.
+        assert_eq!(envelope["command"], "forge", "{flags:?}");
+        assert_eq!(
+            diagnostic_codes(&envelope),
+            vec!["R800".to_owned()],
+            "{flags:?}"
+        );
+    }
+
+    let granted_dir = granted.to_str().expect("temp path is UTF-8");
+    let inside = granted.join("inside.txt");
+    let (exit, out, err) = run_cli_env(
+        &[
+            "forge",
+            &tool,
+            "--json",
+            "--fs",
+            granted_dir,
+            "--input",
+            inside.to_str().expect("temp path is UTF-8"),
+        ],
+        &[("SIGIL_ALLOW_UNVERIFIED_CERT", "1")],
+    );
+    assert_eq!(exit, 0, "a real directory grants what is inside it: {err}");
+    let envelope: Value = serde_json::from_str(out.trim()).expect("forge stdout is JSON");
+    assert_eq!(envelope["data"]["output_text"], "inside");
+    let _ = std::fs::remove_dir_all(&scratch);
+    let _ = std::fs::remove_file(&tool);
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -110,3 +111,59 @@ def test_filter_by_id(tasks_dir):
 def test_filter_unknown_id_raises(tasks_dir):
     with pytest.raises(ValueError, match="not found"):
         load_tasks(tasks_dir, only=["task999_nope"])
+
+
+# The four @Secret-input tasks. Since 2026-11-10 every host refuses a tool entry whose result is
+# declared above @Public (decision a of the 2026-11-10 audit, HB-02), so these teach an explicit,
+# granted release: the entry takes a `Declassify` capability the host grants and returns @Public.
+SECRET_RELEASE_TASKS = (
+    "task101_secret_length",
+    "task103_secret_mask",
+    "task105_secret_xor_hex",
+    "task121_secret_rot13",
+)
+
+
+def _result_labels(signature: str) -> list[str]:
+    """The labels a `tool_main` signature declares on its RESULT (between `->` and the effect row
+    or the end), e.g. ["Secret"] for `-> i64 @Secret ! { Alloc }`."""
+    result = signature.split("->", 1)[1].split("!", 1)[0]
+    return re.findall(r"@(\w+)", result)
+
+
+def test_no_task_declares_a_result_above_public(specs):
+    """No task may teach an entry that every host refuses. Anti-stub first: the detector must see
+    a planted label on a result, and must not mistake an input's label for one."""
+    assert _result_labels("pub fn tool_main(a: i64, b: i64) -> i64 @Secret ! { Alloc }") == ["Secret"]
+    assert _result_labels("pub fn tool_main(a: i64 @Secret, b: i64 @Secret) -> i64 ! { Alloc }") == []
+    for spec in specs:
+        assert _result_labels(spec.signature) == [], f"{spec.id}: {spec.signature}"
+
+
+def test_a_granted_capability_is_declared_in_source_not_hidden(specs):
+    """The prompt tells an agent to declare a granted capability's type and take it as a
+    parameter, never lists it among the grants the source must not mention (H3 review round 1):
+    the four tasks' reference sources do both, and the required signature names the parameter."""
+    from sigil_bench.generator import _build_user_message
+
+    hidden = "## Host-supplied grants (informational — do NOT mention in source)"
+    declared = "## Host-granted capabilities (declare each in source)"
+    by_id = {spec.id: spec for spec in specs}
+    for task_id in SECRET_RELEASE_TASKS:
+        message = _build_user_message(by_id[task_id], [])
+        assert hidden not in message, task_id
+        assert declared in message, task_id
+        assert "`Declassify`: declare `cap type Declassify {}`" in message, task_id
+    # A task with I/O grants alone keeps the informational section and gains no capability one.
+    io_only = next(spec for spec in specs if spec.required_grants.to_mcp().keys() == {"fs"})
+    message = _build_user_message(io_only, [])
+    assert hidden in message and declared not in message, io_only.id
+
+
+def test_secret_tasks_release_through_a_granted_declassify(specs):
+    by_id = {spec.id: spec for spec in specs}
+    for task_id in SECRET_RELEASE_TASKS:
+        spec = by_id[task_id]
+        assert spec.required_grants.caps == ["Declassify"], task_id
+        assert spec.required_grants.to_mcp() == {"caps": ["Declassify"]}, task_id
+        assert "release: Declassify) -> i64 ! { Alloc }" in spec.signature, task_id

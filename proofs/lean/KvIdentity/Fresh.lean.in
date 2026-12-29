@@ -1,0 +1,61 @@
+import Evidence
+
+/- Successful puts with a fresh private temporary file, modeled separately
+   from the historical fixed-name protocol. The chosen name is illustrative.
+   No claim about OS behavior, failed puts or concurrent writers follows. -/
+namespace KvIdentity.Fresh
+open KeyValue
+open Lean (toJson)
+
+def publish (d : Disk) (s : Slot) (tmp : Address) (xs : Octets) : Disk :=
+  let staged := writing d tmp (fun _ => xs)
+  assign (assign staged tmp none) (site s .value) (staged.files tmp)
+
+theorem preserves (d : Disk) (s : Slot) (tmp : Address) (xs : Octets)
+    (unused : d.files tmp = none) (apart : tmp ≠ site s .value)
+    (fresh : ∀ a f, d.files a = some f → f.id < d.next) :
+    let out := publish d s tmp xs
+    out.files (site s .value) = some ⟨d.next,xs⟩ ∧
+    out.next = d.next + 1 ∧ out.files tmp = none ∧
+    out.files (site s .temp) = d.files (site s .temp) ∧
+    (∀ a, a ≠ site s .value → out.files a = d.files a) ∧
+    (∀ a f, d.files a = some f → f.id ≠ d.next) := by
+  have away (a : Address) (ne : a ≠ site s .value) :
+      (publish d s tmp xs).files a = d.files a := by
+    by_cases same : a = tmp
+    · subst a; simp [publish,assign,ne,unused]
+    · simp [publish,writing,assign,ne,same,unused]
+  exact ⟨by simp [publish,writing,assign,unused], by simp [publish,writing,assign,unused],
+    (away tmp apart).trans unused, away _ (by simp [site_eq]), away,
+    fun a f h => Nat.ne_of_lt (fresh a f h)⟩
+
+def observed (i : Session) (r : Receipt) (base : Disk) : IO Disk := do
+  if i.method != .put || r.code != 0 then return base
+  let .selected intent s := gate i.context.policy i.request
+    | throw (IO.userError "ungranted successful put")
+  let .put xs := intent.op | throw (IO.userError "unexpected operation")
+  let tmp := (s.root, leaf s.name .value ++ Controls.bytes ".1.0.tmp")
+  unless (i.disk.files tmp).isNone && tmp != site s .value && tmp != site s .temp do
+    throw (IO.userError "temporary name collision")
+  return publish i.disk s tmp xs
+
+def check : IO Unit := do
+  for on in [true,false] do
+    for n in List.range 4 do
+      for g in List.range 8 do
+        for state in List.range 4 do
+          for (k,m) in [Kind.put,.get,.delete].zipIdx do
+            let i := Controls.fixture Witness.fixture n g state k
+            let some r := i.guestRun Witness.subject | throw (IO.userError "guest")
+            let some y := inspect Witness.subject i i.tickets | throw (IO.userError "inspection")
+            unless y.returned == some r.code && r == i.result do
+              throw (IO.userError "receipt")
+            let disk ← observed i r y.disk
+            let data := if k == .get && r.code ≥ 0 then returned i.request r else []
+            Controls.row [toJson n,toJson g,toJson state,toJson m,toJson r.code,
+              Controls.binary data,Controls.contents (stem (Witness.fixture n)) disk,
+              toJson (if on then Controls.signal k r else [])]
+
+#print axioms preserves
+#eval check
+end KvIdentity.Fresh

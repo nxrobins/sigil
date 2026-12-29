@@ -1,0 +1,33 @@
+{
+  "audits": {
+    "CompilationIdentity/Audit.lean": [
+      14,
+      "259f3253f95172d85b1787cbe68c0e3ac5a3f2742ad2c7f40747041fa72454e2"
+    ],
+    "ParserSecurity/Audit.lean": [
+      67,
+      "423bf33d146261b196d9347cbb9d9b956fdd058c927d6269e6e7b8f9cf82914d"
+    ]
+  },
+  "inputs": {
+    "CompilationIdentity/Audit.lean": "fed6cd9365376b51d4d79d7d066f836b30809568bacf77d710c161c62db722f5",
+    "CompilationIdentity/Controls.lean": "9ea4cb1d8d4aadfaf30c2dc66304025934ea33ecef5326e27a391a77de014335",
+    "CompilationIdentity/Entry.lean": "342d7c3f32d4712521aa4ea075ca6e7e20787769cb33ad1c3e3e162617d82360",
+    "CompilationIdentity/Join.lean": "ed0bb972591af94aa437b14f2406dfffcbb8251e53b8e78d05c98af0369d2822",
+    "CompilationIdentity/Raw.lean": "9dd89701ea2cb7d07990f51733ba56656414eb30a659de8e0e9faa6dac3a641a",
+    "CompilationIdentity/fixtures/carrier.xz.b64": "270b3b09876bb8b80476fdcd8b617690c18859b46c42b0ac5aadda42ed45e9db",
+    "CompilationIdentity/fixtures/identity.xz.b64": "b258e312797fca4cc49486be8f6f02eee19577172e5658d3a0f8f434ee86e049",
+    "Functional/Wasm/Witness.lean": "88f98fc72457e96a178a95b055e5bc736814d2a3e9e306878b3043933bee2270",
+    "ParserSecurity/Agreement.lean": "5b6044694135711f03a6ed7c9abad9f02bb24c75126553bc4903f2b94345faa9",
+    "ParserSecurity/Audit.lean": "9b671146e81ba8c0311800acfdabe837f1e25b46e012ce8bd3d15667c75c4308",
+    "ParserSecurity/Authority.lean": "fff29b4c9ba915e36812bae8b0e9cfee344a745372ab8d01cf2684d92cb95cfd",
+    "ParserSecurity/Claim.lean": "aec4252dafe5cc33130f389cfac1fa1ae46f171ca7845c34722e07468413a19c",
+    "ParserSecurity/Controls.lean": "ecb52ae041aae7c10664d7f859882058d70bd63fcdb8a256031b52da184989c4",
+    "ParserSecurity/History.lean": "b26b53f8c52e8657cc46805bd0eb78952a93f28b34429b38d2c026bbaa53444c",
+    "ParserSecurity/Operands.lean": "a582cb4954cae4f729a0c2ebea7da0d102cb78eb68fcedadda3b79154768749d",
+    "ParserSecurity/Outcome.lean": "e7ee95888b6e3172b1c76546f0e8fb3169a65619544b0e22acdc1b2f20c3d855",
+    "ParserSecurity/Page.lean": "c130075372889adb9ac1c15dd84f2de889663c76b91f9e4920975662453e2233",
+    "ParserSecurity/Prefix.lean": "8f4d08e4245a5785e9014cd91750c47fb2d2e4b86dcf28a8e61faf1cb1a21c78",
+    "ParserSecurity/Visibility.lean": "14780523bb37d3b6793dc54ddbdc2d984615f2e1267fd3c352199fb5366278bc"
+  }
+}

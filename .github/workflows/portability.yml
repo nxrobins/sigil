@@ -1,0 +1,399 @@
+name: Portability
+
+# The macOS and Windows legs of CI, off the per-merge path. Measured on 2026-10-14
+# (run 38665488423): the macOS leg is 18 minutes billed at 10x and the Windows leg
+# 35 minutes at 2x, 252 of the 345 runner-minutes a merge to main costs, for
+# evidence that does not change per merge. Since 2026-10-15 this lane runs on a
+# schedule, and then only when main has moved since its last green scheduled run,
+# on a manual dispatch, and at once on a pull request labelled `ci-portability`.
+# It was ci.yml's `portability` job from 2026-08-23 to 2026-10-15; the job below is
+# that job unchanged but for its gate.
+#
+# Its own file, not a job in ci.yml: a `schedule` trigger on ci.yml would start
+# every lane in that file each night, and a job-level `if` on each of them is the
+# shape bench/tests/test_ci_hygiene.py forbids (a guard-rejected revision must not
+# buy builds; a passing one keeps every lane). A skipped job still reports a check
+# run, so this lane could join branch protection one day; a path-filtered
+# workflow reports nothing (workflow-lint.yml records the 2026-08-02 outage).
+
+on:
+  schedule:
+    # Daily at 09:17 UTC. The gate job makes it a no-op when main has not moved
+    # since the last green scheduled run, so a quiet week costs nothing.
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+  pull_request:
+    # `labeled` only: the label takes effect at once, and an ordinary push to a
+    # pull request never pays for this lane.
+    types: [labeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # The gate reads this workflow's own run history for the last green schedule.
+  actions: read
+
+jobs:
+  gate:
+    name: main moved since the last green portability run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci-portability'
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Decide whether the matrix runs
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "$GITHUB_EVENT_NAME: the matrix runs"
+            exit 0
+          fi
+          last="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow portability.yml --event schedule \
+            --status success --branch main --limit 1 --json headSha --jq '.[0].headSha // ""')"
+          if [ "$last" = "$GITHUB_SHA" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "main is still $GITHUB_SHA, covered by the last green scheduled run"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "main moved from ${last:-<no green run yet>} to $GITHUB_SHA"
+          fi
+
+  portability:
+    needs: gate
+    # The gate above decides; see the file header for when this lane runs.
+    if: needs.gate.outputs.run == 'true'
+    # Phase 0 of the prebuilt-binary distribution channel. Every other job
+    # in this file is `runs-on: ubuntu-latest`, so SIGIL has never been
+    # compiled on macOS or Windows in CI — "we publish binaries for these
+    # targets" is currently a promise with no evidence behind it. This job
+    # buys the evidence BEFORE a release workflow starts uploading
+    # artifacts nobody has proven run.
+    #
+    # Scope is the host-facing surface, deliberately NOT the full
+    # workspace: wasmtime and Cranelift are the portable part of this
+    # stack, while `std::path` handling, file I/O, and line endings are
+    # what actually differ per platform — and those live in the CLI, the
+    # compiler frontend, the foreign frontends, and the serve host.
+    # sigil-runtime's
+    # differential suites are excluded because they execute a multi-MB
+    # merged wasm tool per fixture and are the `test` job's critical path
+    # (850s on a 2-core runner); paying that again on three more runners
+    # buys portability signal that the smoke steps below already give for
+    # a fraction of the clock.
+    #
+    # Windows checkout leaves CRLF line endings in the working tree
+    # (autocrlf is on by default on the runner image). That is NOT
+    # incidental — it is the realistic condition for a Windows user
+    # writing .sigil files, and the lexer's handling of it is exactly the
+    # kind of thing this job exists to discover.
+    #
+    # x86_64-apple-darwin is CROSS-BUILT from the arm64 runner rather than
+    # given a macos-13 leg of its own. Measured, not assumed: a macos-13
+    # entry was queued for the whole of two runs and never got a runner —
+    # there is no x86_64 macOS capacity to allocate here, so that leg
+    # reported nothing at all. Cross-building from macos-14 also halves the
+    # macOS billing (macOS minutes bill at 10x).
+    #
+    # It gives up less than expected. The image README documents no
+    # Rosetta 2, but the runner has it — measured, by the probe below
+    # taking its positive branch on the first run. So this lane both
+    # BUILDS and EXECUTES the Intel binary: cross-built, `file`-verified
+    # as x86_64, then run through `--version` and a wasmtime forge.
+    #
+    # The probe is kept as a REGRESSION GUARD, not dead weight. Rosetta is
+    # an undocumented property of the image and can disappear without
+    # notice; if it does, the lane degrades to build-only and says so by
+    # name instead of quietly reporting the same green it does today.
+    #
+    # NOTE: do not add this to branch protection as a required check until
+    # it has been green for every target. Its first job is to report what
+    # the non-Linux targets cost, not to block.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            cross_target: x86_64-apple-darwin
+          # GNU, not MSVC, and that is forced rather than preferred. The mandatory Lean
+          # verifier is compiled and linked into every Rust build, and the pinned toolchain
+          # publishes Windows only as `x86_64-w64-windows-gnu`: clang, libc++, mingw. Its
+          # generated C initializes a flexible array member with `= {}`, which ISO C forbids in
+          # every edition and `cl.exe` rejects under every `/std` level (measured 2026-09-07:
+          # 164x C7757, after two `<stdatomic.h>` gates in front of it), and its archives are
+          # Itanium-mangled, which the MSVC C++ runtime can never resolve. The MSVC leg had
+          # therefore never once linked since the verifier became mandatory. build.rs refuses
+          # that ABI by name; this is the target that matches Lean's own.
+          - os: windows-latest
+            target: x86_64-pc-windows-gnu
+    runs-on: ${{ matrix.os }}
+    # 50 for macOS, 75 for Windows, against the 30 the other jobs use. Both are
+    # measurements, and the cap has to clear a COLD-cache run with room to spare
+    # or the lane reports infrastructure noise instead of portability.
+    #
+    # macOS keeps the 50 measured on this job's first run, where cold-cache
+    # Windows spent 11m17s on the release build and 17m32s on the test step and
+    # tripped a 30m cap during post-job cache save with every actual step
+    # already passed, while macos-14 finished the same work in 9m11s.
+    #
+    # Windows needs 75 as of 2026-09-07, when the leg moved to the GNU target.
+    # That changed the rust-cache key (it is keyed by target triple), so the
+    # first GNU run was necessarily cold, and it was cancelled at exactly 50m00s
+    # with the last of its seven steps still running: 10.6 min for the release
+    # build, 31.4 min for the CLI/compiler/frontends/serve suite, and 4.7 min
+    # into the host-profile step when the axe fell. The main suite roughly
+    # doubled against the MSVC-era 17m32s, which is what mingw link times over
+    # ~200 test binaries carrying the statically linked Lean verifier cost.
+    # 75 clears the 45.1 min that did complete with half again as much headroom
+    # for the step that did not. Warm runs are far cheaper and unaffected by
+    # this ceiling; it exists only so a cold cache cannot red the lane.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 75 || 50 }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          # `targets` is empty for legs with no cross_target, which the
+          # action treats as "host target only". Naming a target here only adds
+          # it to `stable`, which rust-toolchain.toml then redirects away from,
+          # so the targets this repository actually builds are listed in that
+          # file instead -- x86_64-pc-windows-gnu included.
+          targets: ${{ matrix.cross_target }}
+
+      - name: Install pinned Lean verifier toolchain
+        uses: ./.github/actions/setup-lean
+
+      - name: Point the GNU-Windows target at a clang/LLD toolchain
+        # Lean's Windows archives are clang output, and their `operator new` /
+        # `operator delete` are LLVM COFF weak externals
+        # (`.weak._ZdlPv.default.__clang_call_terminate`). GNU ld will not extract an archive
+        # member for one, and does not report it as a missing symbol either: it fails with
+        # `relocation truncated to fit: IMAGE_REL_AMD64_REL32 against undefined symbol
+        # 'operator delete(void*)'` at every call site, which reads like an address-range
+        # problem and is not one. ld.lld resolves them. Measured on a cross-link of this
+        # workspace: identical inputs, GNU ld fails and LLD produces a PE32+ binary.
+        #
+        # So the C compiler stays mingw gcc (it compiles Lean's generated C happily) and only
+        # the LINKER moves to clang driving lld. clang on Windows defaults to the MSVC target,
+        # hence the explicit `--target`; Rust's windows-gnu target asks for `-lgcc_eh -lgcc`,
+        # which live in the GCC support directory rather than the sysroot, hence the `-L`.
+        #
+        # Fail closed and by name: every path this step needs is checked here, because the
+        # alternative is discovering a missing MSYS2 or LLVM in the middle of a link.
+        # Everything here is DISCOVERED from the tools themselves rather than hardcoded. The
+        # first attempt hardcoded MSYS2's mingw64 prefix and failed on this image, which ships
+        # MSYS2 without that subsystem while providing gcc 15.2.0 elsewhere; asking gcc where
+        # its own libgcc lives is both shorter and immune to the next image reshuffle.
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcc_path="$(command -v gcc || true)"
+          if [ -z "$gcc_path" ]; then
+            for candidate in \
+              "/c/ProgramData/chocolatey/bin/gcc.exe" \
+              "/c/msys64/mingw64/bin/gcc.exe" \
+              "/c/mingw64/bin/gcc.exe"; do
+              if [ -x "$candidate" ]; then gcc_path="$candidate"; break; fi
+            done
+          fi
+          test -n "$gcc_path" \
+            || { echo "::error::the GNU-Windows lane found no gcc on PATH or in any known image location"; exit 1; }
+          machine="$("$gcc_path" -dumpmachine)"
+          case "$machine" in
+            *mingw*) ;;
+            # A Cygwin or MSYS gcc targets a POSIX emulation layer, not native Windows, and
+            # would produce a binary this lane has no interest in proving.
+            *) echo "::error::gcc at $gcc_path targets $machine, not mingw"; exit 1 ;;
+          esac
+          gcc_lib="$(dirname "$("$gcc_path" -print-libgcc-file-name)")"
+          test -f "$gcc_lib/libgcc.a" \
+            || { echo "::error::no libgcc.a beside $gcc_lib"; exit 1; }
+          # Rust's windows-gnu target asks the driver for crt2.o out of the sysroot. The two
+          # mingw layouts in the wild put it either directly under the toolchain root or under
+          # a <triple> subdirectory, so probe for the one that actually holds it.
+          mingw_root="${gcc_lib%/lib/gcc/*}"
+          sysroot=""
+          for candidate in "$mingw_root" "$mingw_root/$machine"; do
+            if [ -f "$candidate/lib/crt2.o" ]; then sysroot="$candidate"; break; fi
+          done
+          test -n "$sysroot" \
+            || { echo "::error::no lib/crt2.o under $mingw_root or $mingw_root/$machine"; exit 1; }
+          clang_path="$(command -v clang || true)"
+          if [ -z "$clang_path" ] && [ -x "/c/Program Files/LLVM/bin/clang.exe" ]; then
+            clang_path="/c/Program Files/LLVM/bin/clang.exe"
+            echo "$(cygpath -w "/c/Program Files/LLVM/bin")" >> "$GITHUB_PATH"
+          fi
+          test -n "$clang_path" \
+            || { echo "::error::the GNU-Windows lane needs clang, which drives ld.lld"; exit 1; }
+          # Check for the ld.lld binary itself. `clang -fuse-ld=lld --version` proves nothing:
+          # --version never links, so it exits 0 with an unused-argument warning even when no
+          # lld is installed, and the lane would then fail much later inside the real link.
+          command -v ld.lld >/dev/null 2>&1 || test -x "$(dirname "$clang_path")/ld.lld.exe" \
+            || { echo "::error::no ld.lld beside $clang_path; GNU ld cannot link Lean's clang archives"; exit 1; }
+          echo "gcc $gcc_path ($machine); libgcc in $gcc_lib; sysroot $sysroot; clang $clang_path"
+          # gcc's own bin directory stays on PATH so the built binaries find libgcc_s_seh-1.dll
+          # and libwinpthread-1.dll when the smoke steps run them.
+          echo "$(cygpath -w "$(dirname "$gcc_path")")" >> "$GITHUB_PATH"
+          {
+            # Every later cargo step in this job builds for the host by default, and the
+            # runner's host toolchain is MSVC -- the one ABI this lane cannot use. Setting the
+            # default target once here keeps those steps identical across the two legs instead
+            # of appending `--target` to each of them and inviting the next added step to
+            # forget it and quietly test the wrong ABI.
+            echo "CARGO_BUILD_TARGET=x86_64-pc-windows-gnu"
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=clang"
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-Clink-arg=--target=x86_64-w64-windows-gnu -Clink-arg=--sysroot=$(cygpath -m "$sysroot") -Clink-arg=-fuse-ld=lld -Clink-arg=-L$(cygpath -m "$gcc_lib")"
+            echo "CC_x86_64_pc_windows_gnu=gcc"
+            echo "AR_x86_64_pc_windows_gnu=ar"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          # Distinct key per target so the runners don't evict each other's
+          # artifacts.
+          key: ${{ matrix.target }}
+          cache-on-failure: "true"
+          # Saved on main only; the `test` job's cache step records why.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the release artifact
+        # --release specifically: this is the binary the release workflow
+        # will ship, and opt-level differences have historically been where
+        # platform-specific miscompiles and link failures surface.
+        run: cargo build --release -p sigil
+
+      - name: Smoke — `sigil --version` reports its own verification tier
+        # `cargo run` rather than a hardcoded ./target path so the step is
+        # identical on Windows (sigil.exe) and Unix. The binary must ANSWER
+        # this rather than exit 2 — an installer's upgrade check has no
+        # other way to read the installed version.
+        run: cargo run --release -p sigil -- --version
+
+      - name: Smoke — compile a file from disk
+        # Path handling, file reads, and (on Windows) CRLF through the
+        # lexer. `check` is the narrowest command that exercises all three.
+        run: cargo run --release -p sigil -- check tools/task001_echo.sigil
+
+      - name: Smoke — forge end-to-end through wasmtime
+        # The full ephemeral path on this host: compile, instantiate in a
+        # fresh Wasmtime store, run against input, discard. This is the
+        # step that would catch a wasmtime backend that does not work on
+        # the target, which no amount of `cargo build` would reveal.
+        #
+        # SIGIL_ALLOW_UNVERIFIED_CERT: the CLI pins sigil-compiler to
+        # `default-features = false`, so this binary is solver-off and the
+        # R817 gate fails closed on `forge` — correctly, since nothing
+        # discharged the refinement obligations. Same opt-in the
+        # `bench-tests` job uses. This step is asking "does wasmtime work
+        # on this target", not "is the artifact proven"; the gate itself is
+        # covered by the compiler's own suites on ubuntu.
+        env:
+          SIGIL_ALLOW_UNVERIFIED_CERT: "1"
+        run: cargo run --release -p sigil -- forge tools/task001_echo.sigil --input hello
+
+      - name: Test (CLI + compiler + foreign frontends + serve host)
+        # sigil-serve was added here on 2026-07-30, after a Windows-only
+        # break sat on main from the day the crate landed (#669). A test
+        # helper ASSERTED its temp path contained no backslash instead of
+        # escaping it into the config JSON — vacuous on `/tmp/...`, a hard
+        # panic on `C:\Users\...`. This lane existed and still missed it,
+        # because the package list was never widened when serve landed.
+        # The crate is squarely inside the stated scope above: a host
+        # process whose entire job is paths, file I/O, and on-disk config.
+        #
+        # It brings `tests/scheduler_durability.rs`, the one timing-
+        # sensitive suite in the crate (real sleeps; `wait_until` ceilings
+        # up to 10s against work that takes well under 1s). The ceilings
+        # carry ~20x margin, so it should hold on a 2-core runner — but if
+        # this lane starts flaking on that binary specifically, narrow the
+        # serve leg to a separate build-and-test step that skips it rather
+        # than dropping the whole crate back out.
+        run: cargo test -p sigil -p sigil-compiler -p sigil-frontends -p sigil-serve --no-default-features
+
+      - name: Test host-profile codec and runtime binding portability
+        run: |
+          cargo test -p sigil-abi -p sigil-runtime --no-default-features --test host_contract --test host_profile_lean_parity --test host_profile_binding --test runtime_import_contract
+          cargo test -p sigil-formal-bridge --test host_profile_parity
+          cargo test -p sigil-formal-bridge --test v9_declaration_parity
+          cargo test -p sigil-formal-bridge --test v9_production_verifier
+          cargo test -p sigil-compiler --no-default-features --test formal_v9_declarations
+
+      - name: Install pinned Intel Lean runtime for the cross-build
+        if: matrix.cross_target == 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(tr -d '\r\n' < proofs/lean/lean-toolchain)"
+          test "$toolchain" = "leanprover/lean4:v4.32.0-rc1" \
+            || { echo "::error::update the target-runtime artifact and checksum for $toolchain"; exit 1; }
+          archive="$RUNNER_TEMP/lean-4.32.0-rc1-darwin.tar.zst"
+          runtime_root="$RUNNER_TEMP/lean-x86_64"
+          curl -sSfL \
+            "https://github.com/leanprover/lean4/releases/download/v4.32.0-rc1/lean-4.32.0-rc1-darwin.tar.zst" \
+            -o "$archive"
+          printf '%s  %s\n' \
+            '70aa84790e3b4524d40e2b7413063993a33cae632cc5bdb540e173d6355e5efc' \
+            "$archive" | shasum -a 256 -c -
+          mkdir -p "$runtime_root"
+          zstd -d --stdout "$archive" | tar -xf - -C "$runtime_root"
+          prefix="$runtime_root/lean-4.32.0-rc1-darwin"
+          lipo -info "$prefix/lib/lean/libleanrt.a" | grep -q 'x86_64' \
+            || { echo "::error::downloaded Lean runtime is not x86_64"; exit 1; }
+          echo "SIGIL_LEAN_TARGET_PREFIX=$prefix" >> "$GITHUB_ENV"
+
+      - name: Cross-build ${{ matrix.cross_target }} release artifact
+        # Stands in for a runner GitHub will not give us (see the matrix
+        # comment). Proves the release binary COMPILES AND LINKS for Intel
+        # Macs — which is where a target-specific break would show up: the
+        # C dependencies (ring's per-arch asm, bundled SQLite) and the
+        # wasmtime/Cranelift x86_64 backend all have to build.
+        #
+        # `file` is the check that this is real: without it the step passes
+        # just as happily if cargo silently produced an arm64 binary, and
+        # the lane would claim Intel coverage it does not have.
+        if: matrix.cross_target
+        run: |
+          set -euo pipefail
+          cargo build --release -p sigil --target "${{ matrix.cross_target }}"
+          bin="target/${{ matrix.cross_target }}/release/sigil"
+          file "$bin"
+          file "$bin" | grep -q 'x86_64' \
+            || { echo "::error::$bin is not an x86_64 binary — cross-build did not target ${{ matrix.cross_target }}"; exit 1; }
+
+      - name: Smoke — ${{ matrix.cross_target }} binary (Rosetta, if present)
+        # Execution coverage for the cross-built target. Rosetta 2 IS
+        # present on the arm64 runner despite being absent from the image
+        # README, so the positive branch is the one that runs today and
+        # Intel Macs get the same `--version` + wasmtime forge check as
+        # every other target.
+        #
+        # The conditional stays because that availability is undocumented
+        # and therefore unpromised. If the image drops Rosetta, this
+        # reports the lost coverage by name rather than letting the lane
+        # keep reporting green over a silently narrower check.
+        if: matrix.cross_target
+        env:
+          SIGIL_ALLOW_UNVERIFIED_CERT: "1"
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.cross_target }}/release/sigil"
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "Rosetta 2 available — executing the ${{ matrix.cross_target }} binary."
+            arch -x86_64 "$bin" --version
+            arch -x86_64 "$bin" forge tools/task001_echo.sigil --input hello
+          else
+            echo "::notice::No Rosetta 2 on this runner. ${{ matrix.cross_target }} is BUILD-VERIFIED ONLY — this lane provides no execution coverage for Intel Macs, and the release workflow must not claim otherwise."
+          fi

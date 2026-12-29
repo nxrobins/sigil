@@ -33,8 +33,9 @@
 //! exactly that in the outer ring). The defensible statement is narrower: no
 //! inner-ring primitive performs an effect that REACHES THE HOST. The host
 //! boundary is `extern`, and two fences carry that weight for non-generic code:
-//! R003 rejects an inner-ring `extern` call, and R004 rejects a direct
-//! inner→outer call (only `grant` crosses). E003 is NOT one of those fences: it
+//! R003 rejects an inner-ring `extern` call, and R004 rejects every call across
+//! the ring boundary, one made inside a `grant` body included (a `grant` closure
+//! runs in its caller's ring). E003 is NOT one of those fences: it
 //! only stops an inner-ring free fn from NAMING `FFI` / `Unsafe` in a declared
 //! row. It says nothing about a `handle Unsafe` block in a row-less inner-ring
 //! fn — which compiles clean — and its validator walks free `FnDef` items only,
@@ -136,17 +137,13 @@ pub fn check_effects(program: &TypedProgram) -> Result<(), Vec<Diagnostic>> {
 
     for filing in &program.modules {
         for function in &filing.functions {
-            // BUG-5b: a monomorphized instance is FILED under `modules[0]`, so
-            // keying the inner-ring exemption and the E002 trust authority on the
-            // filing module let an inner-ring first module exempt an outer-ring
-            // generic's instance. Round 3: keying them on the DEFINER alone was
-            // fail-open too — the re-checked body's callee names resolve in the
-            // caller's scope, so an inner-ring generic hid an outer caller's
-            // effects and a trusted generic's `handle Unsafe` discharged an
-            // untrusted caller's code. Fails CLOSED: the context is the meet
-            // over the definer and every resolving scope (exempt only if all
-            // are inner, trusted only if all are trusted). Non-instances resolve
-            // to `filing` itself.
+            // LG-4: a monomorphized instance is governed by its DEFINER — the one
+            // module its body resolved names in (LG-2/LG-3) — not by the module it
+            // is filed in (BUG-5b: keying the inner-ring exemption and the E002
+            // authority on the filing module once let an inner-ring first module
+            // exempt an outer-ring generic's instance), and no longer by the meet
+            // over every resolving scope that a caller-scoped body re-check made
+            // necessary (SR-019). Non-instances resolve to `filing` itself.
             let governing = program.governing_context(filing, function);
             if governing.effect_exempt {
                 // Inner ring exempt (by design: inner fns carry no rows, E003; see the

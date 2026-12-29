@@ -152,11 +152,47 @@ pub enum ToolOutcome {
     HostError(String),
 }
 
+enum Hosted {
+    Ordinary(CompiledTool),
+    #[cfg(all(
+        feature = "functional-pilot",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    Required(
+        sigil_runtime::ephemeral::pilot::companion::required::RequiredCall,
+        u64,
+    ),
+}
+
 pub struct ToolHost {
-    tools: BTreeMap<String, CompiledTool>,
+    tools: BTreeMap<String, Hosted>,
 }
 
 impl ToolHost {
+    #[cfg(all(
+        feature = "functional-pilot",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn required(
+        tool: sigil_runtime::ephemeral::pilot::companion::required::RequiredCall,
+        fuel: u64,
+    ) -> Self {
+        Self {
+            tools: BTreeMap::from([("pilot".to_owned(), Hosted::Required(tool, fuel))]),
+        }
+    }
+
+    pub(crate) fn requires_pilot(&self) -> bool {
+        #[cfg(all(
+            feature = "functional-pilot",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        if matches!(self.tools.get("pilot"), Some(Hosted::Required(..))) {
+            return true;
+        }
+        false
+    }
+
     /// Compile every tool in the config. Tool source paths resolve
     /// relative to `base_dir` (the config file's directory).
     pub fn from_config(config: &Config, base_dir: &Path) -> anyhow::Result<Self> {
@@ -223,11 +259,11 @@ impl ToolHost {
             }
             tools.insert(
                 name.clone(),
-                CompiledTool {
+                Hosted::Ordinary(CompiledTool {
                     wasm: compiled.wasm,
                     fuel: tool_config.fuel,
                     grants,
-                },
+                }),
             );
         }
         Ok(Self { tools })
@@ -243,7 +279,25 @@ impl ToolHost {
         let Some(tool) = self.tools.get(name) else {
             return ToolOutcome::HostError(format!("unknown tool `{name}`"));
         };
-        match execute_ephemeral(&tool.wasm, input, tool.fuel, &tool.grants) {
+        match tool {
+            Hosted::Ordinary(tool) => tool.execute(name, input),
+            #[cfg(all(
+                feature = "functional-pilot",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            Hosted::Required(installed, fuel) => {
+                match installed.execute(None, input, *fuel, &IoGrants::none()) {
+                    Ok(result) => ToolOutcome::Success(result.output),
+                    Err(reason) => ToolOutcome::HostError(reason.code().to_owned()),
+                }
+            }
+        }
+    }
+}
+
+impl CompiledTool {
+    fn execute(&self, name: &str, input: &[u8]) -> ToolOutcome {
+        match execute_ephemeral(&self.wasm, input, self.fuel, &self.grants) {
             Ok(result) => ToolOutcome::Success(result.output),
             Err(ToolError::Trapped { message }) => match decode_sentinel(&message) {
                 Some(code) => ToolOutcome::ToolError(code),

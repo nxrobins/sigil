@@ -435,13 +435,32 @@ fn diagnostic_security_surface_is_censused() {
         .iter()
         .map(|entry| entry.code.as_str().to_string())
         .collect();
-    assert_eq!(registered.len(), 326, "registered diagnostic pin moved");
+    // The merged registry includes both main's I014 and the forge capability-grant gate R822.
+    // Re-measured together: R822 adds one wired security code and one direct test reference;
+    // the exact direct-test gap set and compatibility aliases remain unchanged. Y001 (IR-01 d,
+    // a lowering refusal) and Y002 (IR-01 e, an operation the backend cannot encode) are codegen
+    // codes, outside the security families below.
+    // Car F3 (2026-11-12) adds R823 and R824, the refusals of sigil-mcp's request workers:
+    // two wired security codes and two direct test references, measured; the gap set holds.
+    // 336 -> 337 for IR-03's compile-work budget, S009, and 337 -> 338 for its compilation budget,
+    // S010 (source-limit codes, outside the security families, so no security pin below moves).
+    // Car C7 (round 2) adds T285, the refusal of two instances, or an instance and a declared
+    // function, that would share one name (IK-1's backstop): 338 -> 339 registered, one more
+    // security code, wired and directly tested (259 -> 260, 257 -> 258, 207 -> 208).
+    // Car C8 adds Y003, the lowering's refusal of two instances of one record that would share a
+    // name with different layouts (IK-1, its fifth part): 339 -> 340 registered, a codegen code
+    // outside the security families, so no security pin below moves.
+    // The grant ceiling (2026-11-29) adds R825, sigil-mcp's refusal of a request whose grants its
+    // operator's policy does not allow: 340 -> 341 registered, one more security code, wired
+    // (`sigil-mcp/src/ceiling.rs`) and directly tested (`sigil-mcp/tests/protocol.rs`), measured:
+    // 260 -> 261, 258 -> 259, 209 -> 210. The gap set holds.
+    assert_eq!(registered.len(), 341, "registered diagnostic pin moved");
     let security: BTreeSet<String> = registered
         .iter()
         .filter(|code| matches!(code.as_bytes()[0], b'C' | b'E' | b'O' | b'R' | b'T'))
         .cloned()
         .collect();
-    assert_eq!(security.len(), 252, "security diagnostic pin moved");
+    assert_eq!(security.len(), 261, "security diagnostic pin moved");
 
     let exceptions: BTreeSet<String> = DIAGNOSTIC_EXCEPTIONS
         .lines()
@@ -500,7 +519,7 @@ fn diagnostic_security_surface_is_censused() {
         unwired, exceptions,
         "every unwired security code must be an explicit compatibility alias"
     );
-    assert_eq!(wired.len(), 250, "production-wired security-code pin moved");
+    assert_eq!(wired.len(), 259, "production-wired security-code pin moved");
 
     let mut test_refs = BTreeSet::new();
     for file in source_files_under(&root.join("crates"), &["rs", "sigil"]) {
@@ -519,7 +538,15 @@ fn diagnostic_security_surface_is_censused() {
                 .filter(|code| security.contains(code)),
         );
     }
-    assert_eq!(test_refs.len(), 193, "direct test-reference pin moved");
+    // +1 at the 2026-11-10 audit (HB-03): the forge's refusal of a grant root that does not
+    // resolve is the first direct test reference to the generic runtime-error code.
+    // T081 gained its first direct reference in L1 review 2 (pipeline_differential.rs pins the
+    // oracle's exact `REJECT:tc:T081;` for a literal a 4-byte scrutinee cannot hold), so it left
+    // the gap manifest: 203 -> 204 referenced, 54 -> 53 gaps. T131 followed in C2 (IR-01 i,
+    // assoc_fn_concrete_record.rs): 206 -> 207 referenced, 53 -> 52 gaps. T122 followed in car C8's
+    // last commit (LA-1's cost pin in construct_slot_width.rs: `r.a` on a `T` that stands for
+    // `i32`, p10): 208 -> 209 referenced (after T285's 207 -> 208, above), 52 -> 51 gaps.
+    assert_eq!(test_refs.len(), 210, "direct test-reference pin moved");
     let gaps: BTreeSet<String> =
         manifest_identifiers(DIAGNOSTIC_TEST_GAPS, "diagnostic direct-test gap manifest")
             .into_iter()
@@ -528,7 +555,7 @@ fn diagnostic_security_surface_is_censused() {
     // `NAME: usize = …` constants, and a bare literal here is invisible to it. Claim 29 stated
     // this count as prose and drifted (it read 65 against an asserted 64) precisely because no
     // named constant existed to check it.
-    const PIN_DIAGNOSTIC_TEST_GAPS: usize = 59;
+    const PIN_DIAGNOSTIC_TEST_GAPS: usize = 51;
     assert_eq!(
         gaps.len(),
         PIN_DIAGNOSTIC_TEST_GAPS,
@@ -554,7 +581,7 @@ fn diagnostic_security_surface_is_censused() {
         })
         .filter(|stem| registered.contains(stem))
         .count();
-    assert_eq!(fixtures, 54, "dedicated diagnostic-fixture pin moved");
+    assert_eq!(fixtures, 56, "dedicated diagnostic-fixture pin moved");
 
     let mut selfhost = BTreeSet::new();
     for file in source_files_under(&root.join("selfhost"), &["sigil"]) {
@@ -566,19 +593,19 @@ fn diagnostic_security_surface_is_censused() {
                 .filter(|code| security.contains(code)),
         );
     }
-    assert_eq!(selfhost.len(), 28, "self-host diagnostic-shadow pin moved");
+    assert_eq!(selfhost.len(), 47, "self-host diagnostic-shadow pin moved");
 
     // NB: these doc pins now MATCH the assert_eq realities above (Phase 4
     // reconciled a pre-existing drift where the doc lagged the asserts by the
     // P031 registration and the T069 test-reference/gap movement).
     for pin in [
-        "PIN_REGISTERED_CODES = 326",
-        "PIN_SECURITY_CODES = 252",
-        "PIN_PRODUCTION_WIRED_SECURITY_CODES = 250",
-        "PIN_DIRECT_TEST_REFERENCED_SECURITY_CODES = 193",
-        "PIN_DEDICATED_SOURCE_FIXTURES = 54",
-        "PIN_SELFHOST_SHADOW_CODES = 28",
-        "PIN_DIRECT_TEST_GAPS = 59",
+        "PIN_REGISTERED_CODES = 341",
+        "PIN_SECURITY_CODES = 261",
+        "PIN_PRODUCTION_WIRED_SECURITY_CODES = 259",
+        "PIN_DIRECT_TEST_REFERENCED_SECURITY_CODES = 210",
+        "PIN_DEDICATED_SOURCE_FIXTURES = 56",
+        "PIN_SELFHOST_SHADOW_CODES = 47",
+        "PIN_DIRECT_TEST_GAPS = 51",
         "PIN_NONEMITTING_COMPATIBILITY_ALIASES = 2",
     ] {
         assert!(DIAGNOSTIC_CENSUS.contains(pin), "census lost pin {pin}");
@@ -633,12 +660,15 @@ fn compiler_security_pipeline_is_complete_and_ordered() {
     );
     let stages = [
         "name_resolution::resolve(&ast)",
+        "if stages.is_some()",
+        "type_check::check_with_refinements(&resolved, &options, RefinementMode::Fresh)",
         "type_check::check_with_warnings(&resolved, &options)",
         "run_typed_security_passes(&typed)",
         "effect_desugar::desugar_effect_handlers(&mut typed)",
         "effect_check::check_effect_handlers_gated(&typed)",
         "collect_program_effects(&typed, &ast)",
-        "air::lower(&typed)",
+        "air::lower_checked(&typed)",
+        "wasm::check_encodable(&air)",
         "formal::verify_with_context(&typed_for_formal, &air, &authority_registry, context)",
         "capability::verify(&air, &authority_registry)",
         "ownership::verify(&air)",

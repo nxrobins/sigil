@@ -1,4 +1,4 @@
-// expect-error: T223
+// expect-error: P001, T223
 // Z3 corpus #48: axis-1 — Wall 4 Step 6 T223 positional-with-refinement.
 //
 // WHAT THIS FIXTURE PROVES

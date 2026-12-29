@@ -156,3 +156,46 @@ pub fn cycle(event: &CycleDetected<'_>) {
 
 #[cfg(not(feature = "trace"))]
 pub fn cycle(_event: &CycleDetected<'_>) {}
+
+// ── A pass on a thread it starts ──────────────────────────────────────────
+//
+// `tracing`'s default subscriber is per thread. A pass that runs on a thread
+// it starts (the type checker, on the stack it provisions: SO-1, car C7)
+// emits there, where a subscriber its caller set for the caller's thread
+// does not reach: without these, every event the checker emits would reach
+// no subscriber (`trace_smoke.rs` pins the checker's dispatch event). The pass
+// captures the caller's subscriber before it starts the thread and installs it
+// there. Without the `trace` feature both are no-ops and the `tracing` crate
+// isn't linked.
+
+/// The subscriber the caller's thread emits to, captured before a pass
+/// starts a thread of its own.
+#[cfg(feature = "trace")]
+pub struct CallerDispatch(tracing::Dispatch);
+
+/// The subscriber the caller's thread emits to; nothing without the feature.
+#[cfg(not(feature = "trace"))]
+pub struct CallerDispatch;
+
+/// Capture the subscriber the calling thread emits to.
+#[cfg(feature = "trace")]
+pub fn caller_dispatch() -> CallerDispatch {
+    CallerDispatch(tracing::dispatcher::get_default(|current| current.clone()))
+}
+
+#[cfg(not(feature = "trace"))]
+pub fn caller_dispatch() -> CallerDispatch {
+    CallerDispatch
+}
+
+/// Run `work` with `caller`'s subscriber as this thread's, so the events it
+/// emits reach the subscriber they would reach on the caller's thread.
+#[cfg(feature = "trace")]
+pub fn with_caller_dispatch<T>(caller: &CallerDispatch, work: impl FnOnce() -> T) -> T {
+    tracing::dispatcher::with_default(&caller.0, work)
+}
+
+#[cfg(not(feature = "trace"))]
+pub fn with_caller_dispatch<T>(_caller: &CallerDispatch, work: impl FnOnce() -> T) -> T {
+    work()
+}

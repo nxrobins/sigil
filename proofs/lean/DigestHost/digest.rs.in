@@ -1,0 +1,83 @@
+const MAX_FFI_BUFFER_BYTES: usize = 5 * 1024 * 1024;
+fn pack_error(code: u32) -> i64 {
+    // Use the sign bit to indicate error: -(code as i64)
+    -(i64::from(code))
+}
+fn pack_ptr_len(ptr: u32, len: u32) -> i64 {
+    ((ptr as i64) << 32) | (len as i64)
+}
+fn guest_bytes(
+    memory: &wasmtime::Memory,
+    store: &impl wasmtime::AsContext,
+    (ptr, len): GuestSlice,
+    limit: usize,
+) -> Result<Vec<u8>, u32> {
+    if len < 0 || ptr < 0 {
+        return Err(400);
+    }
+    let len = len as usize;
+    if len > limit {
+        return Err(413);
+    }
+    let ptr = ptr as usize;
+    let end = ptr.checked_add(len).ok_or(400u32)?;
+    // Validate the entire slice before copying or allocating any bytes.
+    memory
+        .data(store)
+        .get(ptr..end)
+        .map(<[u8]>::to_vec)
+        .ok_or(400)
+}
+type GuestSlice = (i32, i32);
+type ShimResult = Result<i64, u32>;
+struct Guest<'a> {
+    caller: Caller<'a, EphemeralData>,
+    memory: wasmtime::Memory,
+    bump: wasmtime::Global,
+}
+impl<'a> Guest<'a> {
+    fn run(mut caller: Caller<'a, EphemeralData>, op: impl FnOnce(&mut Self) -> ShimResult) -> i64 {
+        let Ok((memory, bump)) = get_guest_memory_and_bump(&mut caller) else {
+            return pack_error(500);
+        };
+        op(&mut Self {
+            caller,
+            memory,
+            bump,
+        })
+        .unwrap_or_else(pack_error)
+    }
+
+    fn bytes(&self, slice: GuestSlice, limit: usize) -> Result<Vec<u8>, u32> {
+        guest_bytes(&self.memory, &self.caller, slice, limit)
+    }
+    fn output(&mut self, data: &[u8], shim: Option<&str>) -> ShimResult {
+        let ptr =
+            write_to_guest(&self.memory, &self.bump, &mut self.caller, data).map_err(|_| 500u32)?;
+        let len = data.len() as u32;
+        let result = pack_ptr_len(ptr, len);
+        if let Some(name) = shim {
+            trace::shim_exit(name, result, len);
+        }
+        Ok(result)
+    }
+    fn hash<H: sha2::Digest>(
+        caller: Caller<'a, EphemeralData>,
+        name: &str,
+        input: GuestSlice,
+    ) -> i64 {
+        trace::shim_entry(name, trace::GrantDecision::NotRequired);
+        Self::run(caller, |guest| {
+            let input = guest.bytes(input, MAX_FFI_BUFFER_BYTES)?;
+            guest.output(&H::digest(input), Some(name))
+        })
+    }
+}
+pub(super) fn callback(caller: Caller<'_, EphemeralData>, k:u8,p:i32,n:i32) -> i64 {match k {
+0 => (|caller: Caller<'_, EphemeralData>, p: i32, n: i32| {
+                Guest::hash::<sha2::Sha256>(caller, "crypto_sha256", (p, n))
+            })(caller,p,n),
+1 => (|caller: Caller<'_, EphemeralData>, p: i32, n: i32| {
+                Guest::hash::<sha2::Sha512>(caller, "crypto_sha512", (p, n))
+            })(caller,p,n),
+_=>unreachable!()}}

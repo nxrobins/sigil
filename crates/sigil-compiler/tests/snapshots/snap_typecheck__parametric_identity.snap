@@ -168,6 +168,7 @@ TypedProgram {
                     },
                 },
             ],
+            externs: [],
         },
     ],
     records: {},
@@ -181,11 +182,6 @@ TypedProgram {
     },
     effect_ops: {},
     instance_homes: {
-        "m::identity__i64": InstanceHome {
-            definer: "m",
-            scopes: {
-                "m",
-            },
-        },
+        "m::identity__i64": "m",
     },
 }

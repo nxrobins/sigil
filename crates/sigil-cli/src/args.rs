@@ -125,6 +125,9 @@ pub(crate) struct CompileCommand {
     pub(crate) project_root: Option<String>,
     /// Explicit local package root. Never inferred from the current directory.
     pub(crate) package_root: Option<PathBuf>,
+    /// Bounded public, host-free tool input; accepted only by package run.
+    pub(crate) package_input: Option<String>,
+    pub(crate) package_fuel: Option<u64>,
     /// ACTOR-LIVE AL-4: run as a resident service, feeding stdin lines to the entry actor.
     pub(crate) serve: bool,
     /// The entry-actor handler each stdin line routes to (`--on`); when `None`, the sole
@@ -157,6 +160,10 @@ pub(crate) struct ForgeCommand {
     pub(crate) kv_grants: Vec<(String, PathBuf)>,
     /// KV write grants (--kv-write NS=DIR flags).
     pub(crate) kv_write_grants: Vec<(String, PathBuf)>,
+    /// Capability grants to the tool's entry (--grant-cap TYPE flags): the
+    /// capability types `tool_main` may take after its two inputs. Gated
+    /// bidirectionally against the compiled entry (R822).
+    pub(crate) cap_grants: Vec<String>,
     pub(crate) template_id: Option<u64>,
     pub(crate) patches: Vec<(String, String)>,
     pub(crate) cert_path: Option<PathBuf>,
@@ -215,6 +222,7 @@ pub(crate) struct ExplainCommand {
 pub(crate) enum Command {
     PackageLock {
         root: PathBuf,
+        dependencies: Vec<sigil_compiler::package::LocalPackageDependency>,
         json: bool,
     },
     PackageEvidence {
@@ -428,6 +436,7 @@ fn parse_package_artifacts(args: &[String]) -> anyhow::Result<Command> {
     let mut root = None;
     let mut output_dir = None;
     let mut host_profile = None;
+    let mut dependencies = Vec::new();
     let mut json = false;
     let mut index = 1;
     while index < args.len() {
@@ -440,7 +449,10 @@ fn parse_package_artifacts(args: &[String]) -> anyhow::Result<Command> {
             index += 1;
             continue;
         }
-        if !matches!(flag, "--root" | "--output-dir" | "--host-profile") {
+        if !matches!(
+            flag,
+            "--root" | "--output-dir" | "--host-profile" | "--dependency"
+        ) {
             bail!("{}: unexpected argument `{flag}`", args[0]);
         }
         let value = args
@@ -448,6 +460,23 @@ fn parse_package_artifacts(args: &[String]) -> anyhow::Result<Command> {
             .filter(|v| !v.is_empty() && !v.starts_with("--"))
             .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))?;
         match flag {
+            "--dependency" if !evidence => {
+                let (package, path) = value
+                    .split_once('=')
+                    .filter(|(id, path)| !id.is_empty() && !path.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("--dependency requires PACKAGE=PATH"))?;
+                if dependencies.iter().any(
+                    |dependency: &sigil_compiler::package::LocalPackageDependency| {
+                        dependency.package == package
+                    },
+                ) {
+                    bail!("duplicate --dependency package `{package}`");
+                }
+                dependencies.push(sigil_compiler::package::LocalPackageDependency {
+                    package: package.to_owned(),
+                    path: PathBuf::from(path),
+                });
+            }
             "--root" => {
                 if root.replace(PathBuf::from(value)).is_some() {
                     bail!("duplicate --root");
@@ -479,7 +508,11 @@ fn parse_package_artifacts(args: &[String]) -> anyhow::Result<Command> {
             host_profile,
         })
     } else {
-        Ok(Command::PackageLock { root, json })
+        Ok(Command::PackageLock {
+            root,
+            dependencies,
+            json,
+        })
     }
 }
 
@@ -538,6 +571,7 @@ fn parse_forge_args(args: &[String]) -> anyhow::Result<Command> {
     let mut net_hosts: Vec<String> = vec![];
     let mut kv_grants: Vec<(String, PathBuf)> = vec![];
     let mut kv_write_grants: Vec<(String, PathBuf)> = vec![];
+    let mut cap_grants: Vec<String> = vec![];
     let mut template_id: Option<u64> = None;
     let mut patches: Vec<(String, String)> = vec![];
     let mut path: Option<String> = None;
@@ -599,6 +633,15 @@ fn parse_forge_args(args: &[String]) -> anyhow::Result<Command> {
                     cursor.require("--kv-write requires a value in NAMESPACE=DIR format")?,
                     "--kv-write",
                 )?);
+            }
+            "--grant-cap" => {
+                let name = cursor.require(
+                    "--grant-cap requires a capability type name, as `tool_main` declares it",
+                )?;
+                if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    bail!("--grant-cap: `{name}` is not a capability type name");
+                }
+                cap_grants.push(name.to_owned());
             }
             "--template" => {
                 let value = cursor.require("--template requires a template id")?;
@@ -674,16 +717,12 @@ fn parse_forge_args(args: &[String]) -> anyhow::Result<Command> {
                 // Canonical form: lowercase ASCII hex, even length, no
                 // separators / 0x prefix / whitespace. Empty allowed
                 // (treated as absent during cross-check).
-                if !is_canonical_hex(hex) {
-                    bail!(
+                let bytes = decode_hex(hex).with_context(|| {
+                    format!(
                         "--input-hex value `{hex}` is not canonical hex: \
                          lowercase, even length, no whitespace / prefix / separators"
-                    );
-                }
-                let bytes: Vec<u8> = (0..hex.len())
-                    .step_by(2)
-                    .map(|j| u8::from_str_radix(&hex[j..j + 2], 16).expect("regex pre-validated"))
-                    .collect();
+                    )
+                })?;
                 input_bytes_override = Some(bytes);
             }
             other => {
@@ -714,6 +753,7 @@ fn parse_forge_args(args: &[String]) -> anyhow::Result<Command> {
             net_hosts,
             kv_grants,
             kv_write_grants,
+            cap_grants: cap_grants.clone(),
             template_id,
             patches,
             cert_path,
@@ -745,6 +785,7 @@ fn parse_forge_args(args: &[String]) -> anyhow::Result<Command> {
         net_hosts,
         kv_grants,
         kv_write_grants,
+        cap_grants,
         template_id: None,
         patches: vec![],
         cert_path,
@@ -782,6 +823,16 @@ fn is_canonical_hex(s: &str) -> bool {
     }
     s.bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if !is_canonical_hex(s) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 fn parse_registry_args(args: &[String]) -> anyhow::Result<Command> {
@@ -882,6 +933,8 @@ fn parse_path_command(
     // The CLI reads Solidity project files; frontend import resolution stays in-memory.
     let mut project_root: Option<String> = None;
     let mut package_root: Option<PathBuf> = None;
+    let mut package_input = None;
+    let mut package_fuel = None;
     let mut serve = false;
     let mut serve_handler: Option<String> = None;
     let mut persistent_cap: Option<u32> = None;
@@ -889,6 +942,25 @@ fn parse_path_command(
     let mut cursor = ArgCursor::new(args, 1);
     while let Some(arg) = cursor.next() {
         match arg {
+            "--input" => {
+                let input = cursor.require("--input requires text")?.to_owned();
+                if input.len() > 1024 * 1024 {
+                    bail!("--input exceeds the 1 MiB package tool limit");
+                }
+                if package_input.replace(input).is_some() {
+                    bail!("duplicate --input");
+                }
+            }
+            "--fuel" => {
+                let value = cursor.require("--fuel requires a positive integer")?;
+                let fuel = value.parse::<u64>().context("invalid --fuel")?;
+                if !(1..=10_000_000).contains(&fuel) {
+                    bail!("--fuel must be between 1 and 10000000");
+                }
+                if package_fuel.replace(fuel).is_some() {
+                    bail!("duplicate --fuel");
+                }
+            }
             "--host-profile" => {
                 let name =
                     cursor.require("--host-profile requires a profile name (`ephemeral`)")?;
@@ -1021,9 +1093,16 @@ fn parse_path_command(
         &cert_provenance_policy,
     )?;
 
+    if (package_input.is_some() || package_fuel.is_some())
+        && (kind != CommandKind::Run || package_root.is_none())
+    {
+        bail!("--input and --fuel are supported only by `run --package`");
+    }
     if let Some(package_root) = package_root {
-        if kind != CommandKind::Check {
-            bail!("--package is supported only with `check`");
+        if kind == CommandKind::Run && (wasm_out_path.is_some() || dump_wat) {
+            bail!(
+                "package run does not accept --emit-wasm or --wat; use check --package to inspect or save the build"
+            );
         }
         if !paths.is_empty() {
             bail!("--package is mutually exclusive with source file paths");
@@ -1039,18 +1118,24 @@ fn parse_path_command(
                 "--package cannot be combined with --from, --project-root, --entry, --serve, --on, or --persistent-cap"
             );
         }
-        return Ok(Command::Check(CompileCommand {
-            source_name: format!("<package:{}>", package_root.display()),
-            package_root: Some(package_root),
-            dump_wat,
-            json,
-            wasm_out_path,
-            cert_path,
-            cert_signing,
-            build_deadline,
-            host_profile: host_profile.clone(),
-            ..CompileCommand::default()
-        }));
+        return Ok(compile_command(
+            kind,
+            CompileCommand {
+                source_name: format!("<package:{}>", package_root.display()),
+                package_root: Some(package_root),
+                dump_wat,
+                json,
+                wasm_out_path,
+                cert_path,
+                cert_signing,
+                cert_provenance_policy,
+                package_input,
+                package_fuel,
+                build_deadline,
+                host_profile: host_profile.clone(),
+                ..CompileCommand::default()
+            },
+        ));
     }
 
     // `--serve` (and its `--on`) only apply to `run` — `check` never starts the runtime.

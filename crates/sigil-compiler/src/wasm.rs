@@ -7,7 +7,9 @@
 //! prefix in pinned index order; local function index = import count plus
 //! position in the function vector; ffi imports, then the conditional
 //! `alloc_persistent`, appended AFTER the fixed prefix so a state-free
-//! module is byte-unchanged (AGG2b-2); string literals deduplicated by
+//! module is byte-unchanged (AGG2b-2); a `call_indirect` signature that no
+//! local function carries, appended once after the function types, so a
+//! module without one is byte-unchanged; string literals deduplicated by
 //! content and packed from offset 1024, with the bump pointer starting at
 //! the 8-aligned end of static data. The self-hosted emitter
 //! (`selfhost/air.sigil`) must reproduce these bytes exactly on its
@@ -19,7 +21,12 @@
 //!
 //! Emission is total and emits no diagnostics; a malformed input (an import
 //! missing from the active set, an unsupported op/type pairing) is an
-//! `ICE:`-prefixed panic, never plausible wrong bytes. Pinned by
+//! `ICE:`-prefixed panic, never plausible wrong bytes. The pipeline refuses
+//! an outer-ring statement whose import the reduced set lacks before it gets
+//! here (R009, read from `outer_ring_missing_import`), and an operation the
+//! op/type table lacks (Y002, `check_encodable`, which reads the emitter's own
+//! `binary_instruction`), so those ICEs are reachable only from hand-built
+//! AIR. Pinned by
 //! `sigil-runtime/tests/air_differential.rs` (byte-exact differential),
 //! `tests/determinism_lock.rs` (run-over-run byte equality), and
 //! `tests/taint_ct_audit.rs` (the constant-time opcode audit).
@@ -46,6 +53,7 @@ use crate::air::{
     AirTerminator, AirType, AirValue, BlockId, FuncId, HandlerId, VarId,
 };
 use crate::ast::{BinaryOp, Ring};
+use crate::diagnostics::{Diagnostic, codes};
 
 /// Lookup-only codegen state. Keeping these maps ordered makes accidental
 /// future iteration deterministic without obscuring their intended use.
@@ -164,7 +172,8 @@ enum ImportSet {
     /// type carries no status back to the guest and needs none — a trap
     /// unwinds it without its cooperation.
     Full,
-    /// Reduced set for outer ring: fuel_decrement, alloc only.
+    /// Reduced set for outer ring: fuel_decrement, alloc only. A statement that needs one of
+    /// the other fixed imports is refused before emission (R009, `outer_ring_missing_import`).
     Reduced,
 }
 
@@ -248,6 +257,78 @@ fn builtin_import_indices(import_set: ImportSet) -> BuiltinImportIndices {
     }
 }
 
+/// The host import an outer-ring statement would call that the outer module does not have: the
+/// source operation the statement lowers from and the import's name, or `None` when the outer
+/// module can emit the statement.
+///
+/// An outer-ring function is emitted against `ImportSet::Reduced`, which leaves out messaging,
+/// spawn and the capability imports on purpose (`attack_47_two_ring_import_segregation` pins the
+/// outer module's imports). For the statements below, `emit_stmt` has no import index to call, and
+/// its `.expect` is an ICE. `ring_check::check_air_outer_ring_imports` refuses them first, with
+/// R009. Whether an import is missing is read from `builtin_import_indices`, the table `emit_stmt`
+/// calls through, so the gate and the emitter cannot disagree about the outer module's imports.
+/// The match is total, so a new statement kind must say here whether it calls one of those
+/// imports.
+pub(crate) fn outer_ring_missing_import(stmt: &AirStmt) -> Option<(&'static str, &'static str)> {
+    let reduced = builtin_import_indices(ImportSet::Reduced);
+    let (operation, import, index) = match stmt {
+        AirStmt::MessageSend { .. } => ("send", RUNTIME_IMPORT_SEND, reduced.send),
+        AirStmt::MessageAsk { .. } => ("ask", RUNTIME_IMPORT_ASK, reduced.ask),
+        AirStmt::SpawnActor { .. } => ("spawn", RUNTIME_IMPORT_SPAWN, reduced.spawn),
+        AirStmt::CapRestrict { .. } => (
+            ".restrict()",
+            RUNTIME_IMPORT_CAP_RESTRICT,
+            reduced.cap_restrict,
+        ),
+        AirStmt::CapSplit { .. } => (".split()", RUNTIME_IMPORT_CAP_SPLIT, reduced.cap_split),
+        // `CapDraw` calls the same import as `CapSplit` (see its `emit_stmt` arm).
+        AirStmt::CapDraw { .. } => (".draw()", RUNTIME_IMPORT_CAP_SPLIT, reduced.cap_split),
+        AirStmt::CapMint { .. } => ("mint", RUNTIME_IMPORT_CAP_MINT, reduced.cap_mint),
+        // These call no host import, or one that both sets have (`fuel_decrement`, `alloc`), or
+        // one appended to whichever module needs it (`alloc_persistent`, an `ffi.*` import).
+        AirStmt::Assign { .. }
+        | AirStmt::StoreField { .. }
+        | AirStmt::LoadField { .. }
+        | AirStmt::StateRead { .. }
+        | AirStmt::StateWrite { .. }
+        | AirStmt::SecurityRelease { .. }
+        | AirStmt::Call { .. }
+        | AirStmt::FuelDecrement { .. }
+        | AirStmt::ResultTry { .. }
+        | AirStmt::OptionTry { .. }
+        | AirStmt::ArrayOrSliceContains { .. }
+        | AirStmt::StrBytesEq { .. }
+        | AirStmt::SliceOptionElem { .. }
+        | AirStmt::SlotNew { .. }
+        | AirStmt::SlotPut { .. }
+        | AirStmt::SlotTake { .. }
+        | AirStmt::SerializeMessage { .. }
+        | AirStmt::DeserializeMessage { .. }
+        | AirStmt::PromoteBytes { .. }
+        | AirStmt::BumpAlloc { .. }
+        | AirStmt::IntrinsicAlloc { .. }
+        | AirStmt::IntrinsicLoad8 { .. }
+        | AirStmt::IntrinsicStore8 { .. }
+        | AirStmt::IntrinsicCtEq { .. }
+        | AirStmt::IntrinsicCtSelect { .. }
+        | AirStmt::IntrinsicCtLt { .. }
+        | AirStmt::LoadDynamic { .. }
+        | AirStmt::StoreDynamic { .. }
+        | AirStmt::TrapIf { .. }
+        | AirStmt::WrapI64 { .. }
+        | AirStmt::ExtendU32 { .. }
+        | AirStmt::SignExtendI32 { .. }
+        | AirStmt::CallIndirect { .. }
+        | AirStmt::GrantBegin { .. }
+        | AirStmt::GrantEnd { .. }
+        | AirStmt::Borrow { .. }
+        | AirStmt::ExternCall { .. }
+        | AirStmt::RegionBegin { .. }
+        | AirStmt::RegionEnd { .. } => return None,
+    };
+    index.is_none().then_some((operation, import))
+}
+
 fn ffi_signature(
     function: &AirFunction,
     dst: &Option<VarId>,
@@ -260,6 +341,18 @@ fn ffi_signature(
     let results = dst
         .map(|var| vec![wasm_type(function.var_type(var))])
         .unwrap_or_default();
+    (params, results)
+}
+
+/// The wasm signature of a `call_indirect` site: each AIR param lowered in order, and the return
+/// type as the single result, or none for `Unit`. The type-section scan and the `CallIndirect`
+/// arm both derive their key here, so the arm looks up exactly the key the scan registered.
+fn indirect_signature(signature: &(Vec<AirType>, AirType)) -> (Vec<ValType>, Vec<ValType>) {
+    let params = signature.0.iter().map(|ty| wasm_type(*ty)).collect();
+    let results = match signature.1 {
+        AirType::Unit => Vec::new(),
+        ty => vec![wasm_type(ty)],
+    };
     (params, results)
 }
 
@@ -543,6 +636,33 @@ fn emit_module_refs(
         };
         type_map.insert((params.clone(), results.clone()), import_count + i as u32);
         types.ty().function(params, results);
+    }
+    // Every `call_indirect` signature gets a type entry before any code is emitted. The
+    // function types above hold a signature only when a function of THIS module has it, which
+    // is usually the lambda-lifted closure itself. A module that calls a closure-typed
+    // parameter without building a closure of that signature has none: the closure is in the
+    // other ring's module, inside a generic nobody instantiates, or absent altogether, as in
+    //     module m; pub fn h(f: Fn(i64) -> i64) -> i64 { return f(42); }
+    // The `CallIndirect` arm panicked on exactly those modules. Each missing signature is now
+    // APPENDED after the function types, once, in AIR order (function, block, statement; the
+    // walk `collect_ffi_imports` makes), so a module whose every indirect signature already
+    // belongs to a function gains no entry and keeps its bytes.
+    let mut next_type_index = import_count + functions.len() as u32;
+    for function in functions {
+        for block in &function.blocks {
+            for stmt in &block.stmts {
+                let AirStmt::CallIndirect { signature, .. } = stmt else {
+                    continue;
+                };
+                let key = indirect_signature(signature);
+                if type_map.contains_key(&key) {
+                    continue;
+                }
+                types.ty().function(key.0.clone(), key.1.clone());
+                type_map.insert(key, next_type_index);
+                next_type_index += 1;
+            }
+        }
     }
     module.section(&types);
 
@@ -1351,17 +1471,17 @@ fn emit_stmt(
         AirStmt::OptionTry { dst, src } => {
             // PR OptTry / commit #3: real `?`-semantics for Option<T>.
             //
-            // Mirrors the ResultTry emission below with INVERTED tag
-            // semantics: Option's tag=1 means None (short-circuit),
-            // tag=0 means Some (extract payload). PR B's stdlib
+            // Mirrors the ResultTry emission below with Option's tag
+            // constants: tag=1 means None (short-circuit), tag=0 means
+            // Some (extract payload). PR B's stdlib
             // option.sigil declares variants in EXACT positional order
             // `Some(T), None` per N28-PRB → Some=variant 0, None=
             // variant 1. The `option_variant_indices_locked` unit test
             // (commit #4) re-asserts this against the stdlib file.
             //
             // Per N9-OptTry: this is a DISTINCT AirStmt variant from
-            // ResultTry (not a type alias), so the two carriers'
-            // inverted tag semantics can't be conflated.
+            // ResultTry (not a type alias), so each carrier reads its
+            // own tag constants and neither can be retargeted by the other.
             //
             //   ; if (*(src + 0) == OPTION_NONE_TAG) {   // None branch
             //   ;     return src;                        // propagate
@@ -1643,28 +1763,33 @@ fn emit_stmt(
             // circuited at runtime. This emission implements the proper
             // unwrap-or-early-return shape:
             //
-            //   if (*(src + IS_OK_OFFSET) == 0) {        // Err
+            //   if (*(src + 0) != RESULT_OK_TAG) {       // not Ok
             //       return src;                          // propagate up
             //   }
-            //   dst = *(src + VALUE_OFFSET);             // Ok: extract T
+            //   dst = *(src + 4);                        // Ok: extract T
             //
-            // Result layout (post-memory.rs flattening, AG-PRB-B locked):
-            //   offset 0 (i32): is_ok tag — 1 = Ok, 0 = Err
-            //   offset 4 (T):   value payload — the Ok type's bytes
+            // Result layout (the stdlib enum's, which the `Ok(..)` /
+            // `Err(..)` shortcut also builds; LT-01):
+            //   offset 0 (i32): tag, the variant index — RESULT_OK_TAG (0)
+            //                   = Ok, RESULT_ERR_TAG (1) = Err
+            //   offset 4 (T):   payload — the Ok type's bytes
             //
-            // Both offsets are sequential per `flatten_record`: is_ok
-            // (i32, width 4) at 0, value at 4. No alignment padding (the
-            // BumpAlloc is 8-byte aligned at the start, so the value at
-            // offset 4 is 4-byte aligned, which is fine for i32; for i64
-            // the load uses align=2^2=4 to match actual placement).
+            // No alignment padding: the value at offset 4 is 4-byte
+            // aligned, which is fine for i32; for i64 the load uses
+            // align=2^2=4 to match actual placement.
             //
-            // Load is_ok from src+0.
+            // Fails closed: only a value tagged exactly `Ok` is unwrapped;
+            // any other tag returns `src` as the error it may be, never
+            // reads its payload as the `Ok` value.
+            //
+            // Load the tag from src+0.
             body.instruction(&Instruction::LocalGet(wasm_local_index(function, *src)));
             body.instruction(&Instruction::I32Load(mem_arg(0, 2)));
-            // Test is_ok == 0 (Err); if so, return src as-is. The
+            // Test tag != RESULT_OK_TAG; if so, return src as-is. The
             // enclosing function's wasm return type is i32 (Ptr) for
             // any `Result<T, E>` (lower_type maps Type::Named → Ptr).
-            body.instruction(&Instruction::I32Eqz);
+            body.instruction(&Instruction::I32Const(crate::air::RESULT_OK_TAG));
+            body.instruction(&Instruction::I32Ne);
             body.instruction(&Instruction::If(BlockType::Empty));
             body.instruction(&Instruction::LocalGet(wasm_local_index(function, *src)));
             body.instruction(&Instruction::Return);
@@ -1853,8 +1978,8 @@ fn emit_stmt(
         }
         AirStmt::IntrinsicCtEq { dst, lhs, rhs } => {
             // ct_eq(a, b) = (a ^ b) == 0. One I64Xor + I64Eqz; no branches.
-            body.instruction(&Instruction::LocalGet(wasm_local_index(function, *lhs)));
-            body.instruction(&Instruction::LocalGet(wasm_local_index(function, *rhs)));
+            emit_ct_operand(*lhs, function, body);
+            emit_ct_operand(*rhs, function, body);
             body.instruction(&Instruction::I64Xor);
             body.instruction(&Instruction::I64Eqz);
             body.instruction(&Instruction::LocalSet(wasm_local_index(function, *dst)));
@@ -1869,15 +1994,9 @@ fn emit_stmt(
             //   mask = 0 - (c as i64) — all-ones if c==1, all-zeros if c==0.
             // No conditional branches. Never lowered to Wasm `select`
             // (which some backends compile to a CPU branch).
-            body.instruction(&Instruction::LocalGet(wasm_local_index(
-                function, *else_val,
-            )));
-            body.instruction(&Instruction::LocalGet(wasm_local_index(
-                function, *then_val,
-            )));
-            body.instruction(&Instruction::LocalGet(wasm_local_index(
-                function, *else_val,
-            )));
+            emit_ct_operand(*else_val, function, body);
+            emit_ct_operand(*then_val, function, body);
+            emit_ct_operand(*else_val, function, body);
             body.instruction(&Instruction::I64Xor); // then XOR else
             body.instruction(&Instruction::I64Const(0));
             body.instruction(&Instruction::LocalGet(wasm_local_index(function, *cond)));
@@ -1887,17 +2006,59 @@ fn emit_stmt(
             body.instruction(&Instruction::I64Xor); // else XOR (...)
             body.instruction(&Instruction::LocalSet(wasm_local_index(function, *dst)));
         }
-        AirStmt::IntrinsicCtLt { dst, lhs, rhs } => {
-            // ct_lt(a, b) = ((a - b) >> 63) & 1. Sign-bit extraction;
-            // constant shift amount (63) so the shift is data-independent.
-            body.instruction(&Instruction::LocalGet(wasm_local_index(function, *lhs)));
-            body.instruction(&Instruction::LocalGet(wasm_local_index(function, *rhs)));
-            body.instruction(&Instruction::I64Sub);
+        AirStmt::IntrinsicCtLt {
+            dst,
+            lhs,
+            rhs,
+            unsigned,
+        } => {
+            // ct_lt(a, b) = the sign bit of an overflow-safe less-than word
+            // (Hacker's Delight §2-12), taken by `>> 63` as 0 or 1. The sign
+            // bit of the wrapping `a - b` alone misorders a pair whose true
+            // difference does not fit in 64 bits (i64::MIN < 1 read false) and
+            // reads a u64 as signed; the operands' own sign bits correct both:
+            //   signed (two i64):   (a - b) ^ ((a ^ b) & ((a - b) ^ a))
+            //   unsigned (two u64): (!a & b) | ((!a | b) & (a - b))
+            // Only ALU ops on locals and a constant shift amount, so no
+            // instruction depends on the operands' values. `a - b` and `!a`
+            // are recomputed, not held in a scratch local. The order is the
+            // statement's `unsigned` flag, never the operand locals' types: a
+            // literal binding keeps an i64 local where it checked as u64.
+            let (l, r) = (*lhs, *rhs);
+            if *unsigned {
+                emit_ct_operand(l, function, body);
+                body.instruction(&Instruction::I64Const(-1));
+                body.instruction(&Instruction::I64Xor); // !a
+                emit_ct_operand(r, function, body);
+                body.instruction(&Instruction::I64And); // !a & b
+                emit_ct_operand(l, function, body);
+                body.instruction(&Instruction::I64Const(-1));
+                body.instruction(&Instruction::I64Xor);
+                emit_ct_operand(r, function, body);
+                body.instruction(&Instruction::I64Or); // !a | b
+                emit_ct_operand(l, function, body);
+                emit_ct_operand(r, function, body);
+                body.instruction(&Instruction::I64Sub); // a - b
+                body.instruction(&Instruction::I64And);
+                body.instruction(&Instruction::I64Or);
+            } else {
+                emit_ct_operand(l, function, body);
+                emit_ct_operand(r, function, body);
+                body.instruction(&Instruction::I64Sub); // a - b
+                emit_ct_operand(l, function, body);
+                emit_ct_operand(r, function, body);
+                body.instruction(&Instruction::I64Xor); // a ^ b
+                emit_ct_operand(l, function, body);
+                emit_ct_operand(r, function, body);
+                body.instruction(&Instruction::I64Sub);
+                emit_ct_operand(l, function, body);
+                body.instruction(&Instruction::I64Xor); // (a - b) ^ a
+                body.instruction(&Instruction::I64And);
+                body.instruction(&Instruction::I64Xor);
+            }
             body.instruction(&Instruction::I64Const(63));
-            body.instruction(&Instruction::I64ShrS);
+            body.instruction(&Instruction::I64ShrU);
             body.instruction(&Instruction::I32WrapI64);
-            body.instruction(&Instruction::I32Const(1));
-            body.instruction(&Instruction::I32And);
             body.instruction(&Instruction::LocalSet(wasm_local_index(function, *dst)));
         }
         AirStmt::CapRestrict {
@@ -2048,6 +2209,9 @@ fn emit_stmt(
         AirStmt::LoadDynamic {
             dst,
             base_ptr,
+            // The emitted address is the same for both base kinds: the
+            // header skip is already in `offset`.
+            base_kind: _,
             index,
             elem_size,
             ty,
@@ -2094,6 +2258,7 @@ fn emit_stmt(
         }
         AirStmt::StoreDynamic {
             base_ptr,
+            base_kind: _,
             index,
             elem_size,
             val,
@@ -2233,24 +2398,17 @@ fn emit_stmt(
                 function,
                 *table_index,
             )));
-            // Look up the type index from the signature
-            let wasm_params: Vec<ValType> = signature.0.iter().map(|ty| wasm_type(*ty)).collect();
-            let wasm_results: Vec<ValType> = match signature.1 {
-                AirType::Unit => vec![],
-                ty => vec![wasm_type(ty)],
-            };
-            // Find the matching type index (must exist from the type section)
-            let type_idx = type_map
-                .get(&(wasm_params.clone(), wasm_results.clone()))
-                .copied()
-                .unwrap_or_else(|| {
-                    // Register a new type if not found
-                    // This shouldn't happen if types were pre-registered
-                    panic!(
-                        "ICE: call_indirect signature not found in type map: {:?} -> {:?}",
-                        wasm_params, wasm_results
-                    )
-                });
+            // The type index of the signature. `emit_module_refs` registered the signature of
+            // every `CallIndirect` in every function this module emits before emitting any
+            // code, so a miss means that scan broke: fail closed rather than name a wrong type.
+            let key = indirect_signature(signature);
+            let type_idx = type_map.get(&key).copied().unwrap_or_else(|| {
+                panic!(
+                    "ICE: call_indirect signature not found in type map: {:?} -> {:?} (the \
+                     CallIndirect scan in emit_module_refs registers every signature)",
+                    key.0, key.1
+                )
+            });
             body.instruction(&Instruction::CallIndirect {
                 type_index: type_idx,
                 table_index: 0,
@@ -2447,6 +2605,20 @@ fn emit_i32_operand(var: VarId, function: &AirFunction, body: &mut Function) {
     }
 }
 
+/// One operand of a `ct_eq` / `ct_lt` / `ct_select` sequence, pushed as given. The sequences are
+/// i64 only, and the type checker admits no narrower operand (`is_ct_operand_type`), so a 4-byte
+/// local here is a broken pass contract: an ICE, never a module that fails validation. The
+/// guard adds no instruction, so every valid module keeps its bytes.
+fn emit_ct_operand(var: VarId, function: &AirFunction, body: &mut Function) {
+    let ty = function.var_type(var);
+    assert!(
+        matches!(ty, AirType::I64 | AirType::U64),
+        "ICE: a ct_* operand reached emission as {ty:?}; the type checker admits only 8-byte \
+         operands (is_ct_operand_type)"
+    );
+    body.instruction(&Instruction::LocalGet(wasm_local_index(function, var)));
+}
+
 fn emit_i64_byte_operand(var: VarId, function: &AirFunction, body: &mut Function) {
     body.instruction(&Instruction::LocalGet(wasm_local_index(function, var)));
     match function.var_type(var) {
@@ -2550,115 +2722,190 @@ fn emit_value(
         AirValue::Binary { lhs, op, rhs } => {
             body.instruction(&Instruction::LocalGet(wasm_local_index(function, *lhs)));
             body.instruction(&Instruction::LocalGet(wasm_local_index(function, *rhs)));
-            match (op, function.var_type(*lhs)) {
-                (BinaryOp::Add, AirType::I64 | AirType::U64) => {
-                    body.instruction(&Instruction::I64Add)
-                }
-                (BinaryOp::Sub, AirType::I64 | AirType::U64) => {
-                    body.instruction(&Instruction::I64Sub)
-                }
-                (BinaryOp::Mul, AirType::I64 | AirType::U64) => {
-                    body.instruction(&Instruction::I64Mul)
-                }
-                // Signedness-correct division + comparison: i64 uses signed
-                // ops, u64 uses UNSIGNED (a u64 ≥ 2^63 must not be treated as
-                // negative). Add/Sub/Mul/Eq/NotEq are sign-agnostic (one arm).
-                (BinaryOp::Div, AirType::I64) => body.instruction(&Instruction::I64DivS),
-                (BinaryOp::Div, AirType::U64) => body.instruction(&Instruction::I64DivU),
-                (BinaryOp::Lt, AirType::I64) => body.instruction(&Instruction::I64LtS),
-                (BinaryOp::Lt, AirType::U64) => body.instruction(&Instruction::I64LtU),
-                (BinaryOp::LtEq, AirType::I64) => body.instruction(&Instruction::I64LeS),
-                (BinaryOp::LtEq, AirType::U64) => body.instruction(&Instruction::I64LeU),
-                (BinaryOp::Gt, AirType::I64) => body.instruction(&Instruction::I64GtS),
-                (BinaryOp::Gt, AirType::U64) => body.instruction(&Instruction::I64GtU),
-                (BinaryOp::GtEq, AirType::I64) => body.instruction(&Instruction::I64GeS),
-                (BinaryOp::GtEq, AirType::U64) => body.instruction(&Instruction::I64GeU),
-                (BinaryOp::Eq, AirType::I64 | AirType::U64) => {
-                    body.instruction(&Instruction::I64Eq)
-                }
-                (BinaryOp::NotEq, AirType::I64 | AirType::U64) => {
-                    body.instruction(&Instruction::I64Ne)
-                }
-                // PR AF: Ptr arithmetic via I32 lowering. Used by
-                // `lower_slice_expr` to compute `data_ptr =
-                // receiver_base + start * elem_size` for the slice
-                // operator's view-semantics. Ptr is u32 at the wasm
-                // memory-layer; same machine instruction.
-                (BinaryOp::Add, AirType::I32 | AirType::U32 | AirType::Ptr) => {
-                    body.instruction(&Instruction::I32Add)
-                }
-                (BinaryOp::Sub, AirType::I32 | AirType::U32 | AirType::Ptr) => {
-                    body.instruction(&Instruction::I32Sub)
-                }
-                (BinaryOp::Mul, AirType::I32 | AirType::U32) => {
-                    body.instruction(&Instruction::I32Mul)
-                }
-                (BinaryOp::Div, AirType::I32) => body.instruction(&Instruction::I32DivS),
-                (BinaryOp::Div, AirType::U32) => body.instruction(&Instruction::I32DivU),
-                (BinaryOp::Lt, AirType::I32) => body.instruction(&Instruction::I32LtS),
-                (BinaryOp::Lt, AirType::U32) => body.instruction(&Instruction::I32LtU),
-                (BinaryOp::LtEq, AirType::I32) => body.instruction(&Instruction::I32LeS),
-                (BinaryOp::LtEq, AirType::U32) => body.instruction(&Instruction::I32LeU),
-                (BinaryOp::Gt, AirType::I32) => body.instruction(&Instruction::I32GtS),
-                (BinaryOp::Gt, AirType::U32) => body.instruction(&Instruction::I32GtU),
-                (BinaryOp::GtEq, AirType::I32) => body.instruction(&Instruction::I32GeS),
-                (BinaryOp::GtEq, AirType::U32) => body.instruction(&Instruction::I32GeU),
-                (BinaryOp::Add, AirType::F64) => body.instruction(&Instruction::F64Add),
-                (BinaryOp::Sub, AirType::F64) => body.instruction(&Instruction::F64Sub),
-                (BinaryOp::Mul, AirType::F64) => body.instruction(&Instruction::F64Mul),
-                (BinaryOp::Div, AirType::F64) => body.instruction(&Instruction::F64Div),
-                (BinaryOp::Lt, AirType::F64) => body.instruction(&Instruction::F64Lt),
-                (BinaryOp::LtEq, AirType::F64) => body.instruction(&Instruction::F64Le),
-                (BinaryOp::Gt, AirType::F64) => body.instruction(&Instruction::F64Gt),
-                (BinaryOp::GtEq, AirType::F64) => body.instruction(&Instruction::F64Ge),
-                (BinaryOp::Eq, AirType::F64) => body.instruction(&Instruction::F64Eq),
-                (BinaryOp::NotEq, AirType::F64) => body.instruction(&Instruction::F64Ne),
-                (BinaryOp::Eq, _) => body.instruction(&Instruction::I32Eq),
-                (BinaryOp::NotEq, _) => body.instruction(&Instruction::I32Ne),
-                // Bit operators. Shifts pick arithmetic vs logical based on
-                // the operand type's signedness — `i64 >> 1` is arithmetic
-                // (sign-extending), `u64 >> 1` is logical (zero-filling).
-                // `<<`, `&`, `|` are bit-pattern operations independent of
-                // signedness, so one wasm instruction per width.
-                (BinaryOp::Shl, AirType::I64 | AirType::U64) => {
-                    body.instruction(&Instruction::I64Shl)
-                }
-                (BinaryOp::Shr, AirType::I64) => body.instruction(&Instruction::I64ShrS),
-                (BinaryOp::Shr, AirType::U64) => body.instruction(&Instruction::I64ShrU),
-                (BinaryOp::BitAnd, AirType::I64 | AirType::U64) => {
-                    body.instruction(&Instruction::I64And)
-                }
-                (BinaryOp::BitOr, AirType::I64 | AirType::U64) => {
-                    body.instruction(&Instruction::I64Or)
-                }
-                (BinaryOp::Shl, AirType::I32 | AirType::U32) => {
-                    body.instruction(&Instruction::I32Shl)
-                }
-                (BinaryOp::Shr, AirType::I32) => body.instruction(&Instruction::I32ShrS),
-                (BinaryOp::Shr, AirType::U32) => body.instruction(&Instruction::I32ShrU),
-                (BinaryOp::BitAnd, AirType::I32 | AirType::U32) => {
-                    body.instruction(&Instruction::I32And)
-                }
-                (BinaryOp::BitOr, AirType::I32 | AirType::U32) => {
-                    body.instruction(&Instruction::I32Or)
-                }
-                // `Bool` is i32-represented (comparison results are 0/1), so a
-                // logical AND/OR of two conditions lowers to the i32 bitwise op.
-                (BinaryOp::BitAnd, AirType::Bool) => body.instruction(&Instruction::I32And),
-                (BinaryOp::BitOr, AirType::Bool) => body.instruction(&Instruction::I32Or),
-                // Modulo: signed remainder for `i64`/`i32`, unsigned for
-                // `u64`/`u32`. Wasm has no f64.rem — type-check rejects
-                // float modulo via T054.
-                (BinaryOp::Mod, AirType::I64) => body.instruction(&Instruction::I64RemS),
-                (BinaryOp::Mod, AirType::U64) => body.instruction(&Instruction::I64RemU),
-                (BinaryOp::Mod, AirType::I32) => body.instruction(&Instruction::I32RemS),
-                (BinaryOp::Mod, AirType::U32) => body.instruction(&Instruction::I32RemU),
-                (op, ty) => panic!("ICE: unsupported binary op {op:?} for type {ty:?}"),
-            };
+            let (left, right) = (function.var_type(*lhs), function.var_type(*rhs));
+            // Unreachable through the pipeline: `check_encodable` refuses the operation (Y002).
+            let instruction = binary_instruction(*op, left, right).unwrap_or_else(|| {
+                panic!("ICE: unsupported binary op {op:?} for operand types {left:?} and {right:?}")
+            });
+            body.instruction(&instruction);
         }
         AirValue::RecordConstruct { .. } => {
             body.instruction(&Instruction::I32Const(0));
         }
+    }
+}
+
+/// IR-01 e: THE binary-operation rule: the instruction for `op` on operands of AIR types `left`
+/// and `right`, or `None` when there is none. Every binary instruction takes two operands of one
+/// value type, which the table picks from the left operand, so operands of two value types have
+/// no encoding, and neither has a unit operand, which carries no value (its local is an i32
+/// placeholder, `wasm_type`); nor an operator the table lacks for the type. The emitter
+/// (`emit_value`'s `AirValue::Binary` arm) and `check_encodable`, the pipeline gate that refuses
+/// (Y002) every operation this returns `None` for, both read it, so they cannot disagree about
+/// which operations exist.
+fn binary_instruction(op: BinaryOp, left: AirType, right: AirType) -> Option<Instruction<'static>> {
+    let value_type = operand_value_type(left)?;
+    if operand_value_type(right)? != value_type {
+        return None;
+    }
+    Some(match (op, left) {
+        (BinaryOp::Add, AirType::I64 | AirType::U64) => Instruction::I64Add,
+        (BinaryOp::Sub, AirType::I64 | AirType::U64) => Instruction::I64Sub,
+        (BinaryOp::Mul, AirType::I64 | AirType::U64) => Instruction::I64Mul,
+        // Signedness-correct division + comparison: i64 uses signed
+        // ops, u64 uses UNSIGNED (a u64 ≥ 2^63 must not be treated as
+        // negative). Add/Sub/Mul/Eq/NotEq are sign-agnostic (one arm).
+        (BinaryOp::Div, AirType::I64) => Instruction::I64DivS,
+        (BinaryOp::Div, AirType::U64) => Instruction::I64DivU,
+        (BinaryOp::Lt, AirType::I64) => Instruction::I64LtS,
+        (BinaryOp::Lt, AirType::U64) => Instruction::I64LtU,
+        (BinaryOp::LtEq, AirType::I64) => Instruction::I64LeS,
+        (BinaryOp::LtEq, AirType::U64) => Instruction::I64LeU,
+        (BinaryOp::Gt, AirType::I64) => Instruction::I64GtS,
+        (BinaryOp::Gt, AirType::U64) => Instruction::I64GtU,
+        (BinaryOp::GtEq, AirType::I64) => Instruction::I64GeS,
+        (BinaryOp::GtEq, AirType::U64) => Instruction::I64GeU,
+        (BinaryOp::Eq, AirType::I64 | AirType::U64) => Instruction::I64Eq,
+        (BinaryOp::NotEq, AirType::I64 | AirType::U64) => Instruction::I64Ne,
+        // PR AF: Ptr arithmetic via I32 lowering. Used by
+        // `lower_slice_expr` to compute `data_ptr =
+        // receiver_base + start * elem_size` for the slice
+        // operator's view-semantics. Ptr is u32 at the wasm
+        // memory-layer; same machine instruction.
+        (BinaryOp::Add, AirType::I32 | AirType::U32 | AirType::Ptr) => Instruction::I32Add,
+        (BinaryOp::Sub, AirType::I32 | AirType::U32 | AirType::Ptr) => Instruction::I32Sub,
+        (BinaryOp::Mul, AirType::I32 | AirType::U32) => Instruction::I32Mul,
+        (BinaryOp::Div, AirType::I32) => Instruction::I32DivS,
+        (BinaryOp::Div, AirType::U32) => Instruction::I32DivU,
+        (BinaryOp::Lt, AirType::I32) => Instruction::I32LtS,
+        (BinaryOp::Lt, AirType::U32) => Instruction::I32LtU,
+        (BinaryOp::LtEq, AirType::I32) => Instruction::I32LeS,
+        (BinaryOp::LtEq, AirType::U32) => Instruction::I32LeU,
+        (BinaryOp::Gt, AirType::I32) => Instruction::I32GtS,
+        (BinaryOp::Gt, AirType::U32) => Instruction::I32GtU,
+        (BinaryOp::GtEq, AirType::I32) => Instruction::I32GeS,
+        (BinaryOp::GtEq, AirType::U32) => Instruction::I32GeU,
+        (BinaryOp::Add, AirType::F64) => Instruction::F64Add,
+        (BinaryOp::Sub, AirType::F64) => Instruction::F64Sub,
+        (BinaryOp::Mul, AirType::F64) => Instruction::F64Mul,
+        (BinaryOp::Div, AirType::F64) => Instruction::F64Div,
+        (BinaryOp::Lt, AirType::F64) => Instruction::F64Lt,
+        (BinaryOp::LtEq, AirType::F64) => Instruction::F64Le,
+        (BinaryOp::Gt, AirType::F64) => Instruction::F64Gt,
+        (BinaryOp::GtEq, AirType::F64) => Instruction::F64Ge,
+        (BinaryOp::Eq, AirType::F64) => Instruction::F64Eq,
+        (BinaryOp::NotEq, AirType::F64) => Instruction::F64Ne,
+        (BinaryOp::Eq, _) => Instruction::I32Eq,
+        (BinaryOp::NotEq, _) => Instruction::I32Ne,
+        // Bit operators. Shifts pick arithmetic vs logical based on
+        // the operand type's signedness — `i64 >> 1` is arithmetic
+        // (sign-extending), `u64 >> 1` is logical (zero-filling).
+        // `<<`, `&`, `|` are bit-pattern operations independent of
+        // signedness, so one wasm instruction per width.
+        (BinaryOp::Shl, AirType::I64 | AirType::U64) => Instruction::I64Shl,
+        (BinaryOp::Shr, AirType::I64) => Instruction::I64ShrS,
+        (BinaryOp::Shr, AirType::U64) => Instruction::I64ShrU,
+        (BinaryOp::BitAnd, AirType::I64 | AirType::U64) => Instruction::I64And,
+        (BinaryOp::BitOr, AirType::I64 | AirType::U64) => Instruction::I64Or,
+        (BinaryOp::Shl, AirType::I32 | AirType::U32) => Instruction::I32Shl,
+        (BinaryOp::Shr, AirType::I32) => Instruction::I32ShrS,
+        (BinaryOp::Shr, AirType::U32) => Instruction::I32ShrU,
+        (BinaryOp::BitAnd, AirType::I32 | AirType::U32) => Instruction::I32And,
+        (BinaryOp::BitOr, AirType::I32 | AirType::U32) => Instruction::I32Or,
+        // `Bool` is i32-represented (comparison results are 0/1), so a
+        // logical AND/OR of two conditions lowers to the i32 bitwise op.
+        (BinaryOp::BitAnd, AirType::Bool) => Instruction::I32And,
+        (BinaryOp::BitOr, AirType::Bool) => Instruction::I32Or,
+        // Modulo: signed remainder for `i64`/`i32`, unsigned for
+        // `u64`/`u32`. Wasm has no f64.rem — type-check rejects
+        // float modulo via T054.
+        (BinaryOp::Mod, AirType::I64) => Instruction::I64RemS,
+        (BinaryOp::Mod, AirType::U64) => Instruction::I64RemU,
+        (BinaryOp::Mod, AirType::I32) => Instruction::I32RemS,
+        (BinaryOp::Mod, AirType::U32) => Instruction::I32RemU,
+        _ => return None,
+    })
+}
+
+/// IR-01 e: the pipeline gate for `binary_instruction`. Refuses (Y002), at the operation's source
+/// span, every binary operation it has no instruction for, so the emitter's panic on one is an
+/// unreachable backstop and no module the engine would reject is emitted for one. One exists only
+/// where the type checker leaves an operand's type unmatched to its partner's, and three such
+/// places are known: a negative literal beside a `u256` (`1000 * -1` or `1000 + -1` in a `u256`
+/// slot leaves the `-1` an `i64`); a value of a type parameter no payload binds (a `Unit`
+/// operand); and an integer literal or range pattern on a `u256` scrutinee, which the checker
+/// admits and whose arm test compares the scrutinee's pointer with the literal at `i64`
+/// (`int_pattern_type` narrows a literal only to a 4-byte scrutinee). Each is pinned at Y002:
+/// `operator_the_backend_cannot_encode_is_refused` and
+/// `literal_or_range_arm_on_a_u256_scrutinee_is_refused` (u256_primitive.rs),
+/// `operation_on_an_unbound_type_parameter_is_refused_by_the_backend` (construct_slot_width.rs).
+/// Fails closed: every such operation is reported and the program is refused. Runs on the AIR as
+/// lowered, before any pass reads it; the memory and fuel passes add no binary operation, so this
+/// is also every one `emit` sees.
+pub fn check_encodable(program: &AirProgram) -> Result<(), Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    for function in &program.functions {
+        for block in &function.blocks {
+            for stmt in &block.stmts {
+                let AirStmt::Assign {
+                    dst,
+                    val: AirValue::Binary { lhs, op, rhs },
+                } = stmt
+                else {
+                    continue;
+                };
+                let (left, right) = (function.var_type(*lhs), function.var_type(*rhs));
+                if binary_instruction(*op, left, right).is_some() {
+                    continue;
+                }
+                diagnostics.push(Diagnostic::error(
+                    codes::Y002,
+                    format!(
+                        "`{}` cannot be lowered: no instruction applies it to operands of types \
+                         `{left:?}` and `{right:?}`",
+                        operator_symbol(*op)
+                    ),
+                    Some(function.var_span(*dst).unwrap_or(function.def_span)),
+                ));
+            }
+        }
+    }
+    if diagnostics.is_empty() {
+        Ok(())
+    } else {
+        Err(diagnostics)
+    }
+}
+
+/// The value type an operand of AIR type `ty` gives a binary instruction, or `None` for a unit,
+/// which carries no value an operator could read.
+fn operand_value_type(ty: AirType) -> Option<ValType> {
+    match ty {
+        AirType::Unit => None,
+        other => Some(wasm_type(other)),
+    }
+}
+
+/// The source spelling of a binary operator, for `check_encodable`'s message.
+fn operator_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Mod => "%",
+        BinaryOp::Shl => "<<",
+        BinaryOp::Shr => ">>",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitOr => "|",
+        BinaryOp::LogicalAnd => "&&",
+        BinaryOp::LogicalOr => "||",
+        BinaryOp::Lt => "<",
+        BinaryOp::LtEq => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::GtEq => ">=",
+        BinaryOp::Eq => "==",
+        BinaryOp::NotEq => "!=",
     }
 }
 
@@ -2731,6 +2978,7 @@ mod tests {
     use sigil_abi::host_contract::{HOST_PROFILE_SECTION, HostProfileRequirement};
     use wasmparser::{Operator, Parser, Payload, TypeRef};
 
+    use crate::air::{AirStmt, AirType};
     use crate::compile_module;
 
     use super::{
@@ -2776,6 +3024,50 @@ mod tests {
                 Ok(requirement)
             );
         }
+    }
+
+    /// The `ct_*` emission guard (`emit_ct_operand`) turns a 4-byte operand into an ICE. The
+    /// type checker admits none (`is_ct_operand_type`), so the test plants one: it compiles an
+    /// 8-byte `ct_eq`, re-emits its final AIR unchanged (the same bytes, no panic), then narrows
+    /// the left operand's AIR type to `I32` and emits again.
+    #[test]
+    #[should_panic(expected = "ICE: a ct_* operand reached emission as I32")]
+    fn ct_operand_guard_refuses_a_4_byte_local() {
+        let mut compilation = compile_module(
+            "module m;\npub fn eq(a: i64, b: i64) -> bool { return ct_eq(a, b); }\n",
+        )
+        .expect("an 8-byte ct_eq compiles");
+        assert_eq!(
+            super::emit(&compilation.air).inner,
+            compilation.wasm_inner,
+            "control: the unchanged AIR must re-emit to the same bytes, with no panic"
+        );
+        let function = compilation
+            .air
+            .functions
+            .iter_mut()
+            .find(|f| {
+                f.blocks
+                    .iter()
+                    .flat_map(|b| &b.stmts)
+                    .any(|s| matches!(s, AirStmt::IntrinsicCtEq { .. }))
+            })
+            .expect("one function lowers the ct_eq");
+        let lhs = function
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .find_map(|s| match s {
+                AirStmt::IntrinsicCtEq { lhs, .. } => Some(*lhs),
+                _ => None,
+            })
+            .expect("the function found above holds the ct_eq");
+        for (var, ty) in function.params.iter_mut().chain(function.locals.iter_mut()) {
+            if *var == lhs {
+                *ty = AirType::I32;
+            }
+        }
+        super::emit(&compilation.air);
     }
 
     #[test]
@@ -2947,5 +3239,44 @@ pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! { Alloc } {
         );
         assert!(saw_load8, "expected load8 intrinsic to emit i32.load8_u");
         assert!(saw_store8, "expected store8 intrinsic to emit i64.store8");
+    }
+
+    /// LT-01: `RESULT_OK_TAG` / `RESULT_ERR_TAG` are the variant indices the type checker gives
+    /// the stdlib `Result`'s `Ok` and `Err`, the indices a `match` compares the tag against. The
+    /// `Ok(..)` / `Err(..)` shortcut and `?` take the tag from these constants, so a reordered
+    /// `result.sigil` fails here instead of turning every shortcut-built value into the other
+    /// variant.
+    #[test]
+    fn result_tags_are_the_variant_indices() {
+        let compilation = compile_module(
+            r#"
+module sigil;
+fn pick(flag: bool) -> Result<i64, i64> {
+    if flag {
+        return Ok(1);
+    }
+    return Err(2);
+}
+"#,
+        )
+        .expect("a Result-returning function should compile");
+        let (_, variants) = compilation
+            .typed
+            .enums
+            .get("Result")
+            .expect("the ambient stdlib registers `Result` for an `Ok(..)` shortcut");
+        let index_of = |name: &str| {
+            variants
+                .iter()
+                .position(|(variant, _)| variant == name)
+                .unwrap_or_else(|| panic!("stdlib `Result` lost its `{name}` variant"))
+        };
+        assert_eq!(index_of("Ok"), crate::air::RESULT_OK_TAG as usize);
+        assert_eq!(index_of("Err"), crate::air::RESULT_ERR_TAG as usize);
+        assert_eq!(
+            variants.len(),
+            2,
+            "stdlib `Result` has exactly `Ok` and `Err`"
+        );
     }
 }

@@ -20,6 +20,16 @@ fn forge_raw(source: &str, input: &[u8], grants: &IoGrants) -> sigil_runtime::To
     execute_ephemeral(&compiled.wasm, input, FUEL_BUDGET, grants).expect("execute")
 }
 
+/// A path that is absolute on every platform, for a grant root that needs no directory behind
+/// it. `/data` has no drive on Windows, so it is not absolute there, and a grant whose root is
+/// not absolute is refused by `IoGrants::validate` and allows nothing (HB-03): a test that
+/// spells its root that way fails on Windows alone, or passes there for another reason.
+fn absolute_path(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(name);
+    assert!(path.is_absolute(), "the temp dir is not absolute: {path:?}");
+    path
+}
+
 // ── Grant cap (R808 / I26) ────────────────────────────────────────────────
 
 #[test]
@@ -28,7 +38,7 @@ fn r808_grant_cap_per_category() {
     let grants = IoGrants {
         fs: (0..=MAX_GRANTS_PER_CATEGORY)
             .map(|i| FsGrant {
-                root: PathBuf::from(format!("/tmp/grant_{i}")),
+                root: absolute_path(&format!("sigil_grant_{i}")),
             })
             .collect(),
         ..Default::default()
@@ -61,7 +71,7 @@ fn r808_each_category_independently_capped() {
             "fs" => IoGrants {
                 fs: (0..=MAX_GRANTS_PER_CATEGORY)
                     .map(|i| FsGrant {
-                        root: PathBuf::from(format!("/p{i}")),
+                        root: absolute_path(&format!("sigil_p{i}")),
                     })
                     .collect(),
                 ..Default::default()
@@ -69,7 +79,7 @@ fn r808_each_category_independently_capped() {
             "fs_write" => IoGrants {
                 fs_write: (0..=MAX_GRANTS_PER_CATEGORY)
                     .map(|i| FsWriteGrant {
-                        root: PathBuf::from(format!("/p{i}")),
+                        root: absolute_path(&format!("sigil_p{i}")),
                     })
                     .collect(),
                 ..Default::default()
@@ -262,7 +272,7 @@ fn fs_list_denied_outside_grant_is_403() {
     // grant a DIFFERENT root; listing `dir` must be refused
     let grants = IoGrants {
         fs: vec![FsGrant {
-            root: PathBuf::from("/nonexistent-grant-root"),
+            root: absolute_path("sigil_fs_list_nonexistent_grant_root"),
         }],
         ..Default::default()
     };
@@ -319,31 +329,29 @@ fn fs_list_on_a_file_is_404() {
 #[test]
 fn fs_write_grant_check() {
     let no_grants = IoGrants::none();
-    let path = std::path::Path::new("/some/path");
-    assert!(!no_grants.fs_write_allowed(path));
+    let root = absolute_path("sigil_fs_write_some");
+    let path = root.join("path");
+    assert!(!no_grants.fs_write_allowed(&path));
 
     let grants = IoGrants {
-        fs_write: vec![FsWriteGrant {
-            root: PathBuf::from("/some"),
-        }],
+        fs_write: vec![FsWriteGrant { root }],
         ..Default::default()
     };
-    assert!(grants.fs_write_allowed(path));
+    assert!(grants.fs_write_allowed(&path));
 }
 
 #[test]
 fn fs_write_separate_from_fs_read() {
     // A read grant does NOT confer write access.
+    let root = absolute_path("sigil_fs_data");
+    let path = root.join("file.txt");
     let read_only = IoGrants {
-        fs: vec![FsGrant {
-            root: PathBuf::from("/data"),
-        }],
+        fs: vec![FsGrant { root }],
         ..Default::default()
     };
-    let path = std::path::Path::new("/data/file.txt");
-    assert!(read_only.fs_read_allowed(path));
+    assert!(read_only.fs_read_allowed(&path));
     assert!(
-        !read_only.fs_write_allowed(path),
+        !read_only.fs_write_allowed(&path),
         "read grant must not confer write access"
     );
 }

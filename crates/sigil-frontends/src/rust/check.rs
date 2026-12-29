@@ -5,8 +5,8 @@
 //! compiler `T`-code. A block-scoped binding stack handles locals, reassignment,
 //! and control flow (increment 2); RS1/RS2 add capability/effect hygiene; RS3a adds
 //! nominal struct types (`Ty::Struct`), the struct registry, construction
-//! field-completeness (FE640 — the compiler fails OPEN on missing record fields,
-//! so the frontend is the sole gate), and field access (FE642); RS3b adds nominal
+//! field-completeness (FE640 — the compiler's T284/T120 refuse the same literal
+//! since IR-04; this check names the Rust struct), and field access (FE642); RS3b adds nominal
 //! enum types (`Ty::Enum`), the enum registry, `Name::Variant` construction, and
 //! `match` — where exhaustiveness (FE651) is checked here so an accepted input never
 //! trips the compiler's own T087/T088 (the same discipline as RS0's return-path);
@@ -127,7 +127,8 @@ fn resolve<'a>(scopes: &'a Scopes, name: &str) -> Option<&'a Binding> {
 
 pub fn check(program: &RsProgram) -> Result<(), FrontendDiag> {
     // 0. Whole-file mode: caps (inner ring) and effects (outer ring) are mutually
-    //    exclusive — a mixed file would need a cross-ring `grant` bridge (deferred).
+    //    exclusive — a mixed file would need a way across the ring boundary, which the
+    //    language does not have: no call crosses it, a `grant` body included (deferred).
     let has_cap = program.functions.iter().any(|f| !f.caps.is_empty());
     let has_effect = program.functions.iter().any(|f| f.effects.is_some());
     if has_cap && has_effect {
@@ -1162,8 +1163,8 @@ fn check_expr(e: &RsExpr, scopes: &Scopes, ctx: &Ctx) -> Result<Ty, FrontendDiag
                     span.clone(),
                 )
             })?;
-            // Exactly the declared fields, once each (SIGIL fails OPEN on a missing
-            // record field — the frontend is the sole gate; FE640).
+            // Exactly the declared fields, once each (FE640). The compiler refuses the
+            // same literal (T284 / T120, IR-04); this reports it against the Rust struct.
             let mut seen: HashSet<&str> = HashSet::new();
             for (fname, value, fspan) in fields {
                 let want = def.field_ty(fname).ok_or_else(|| {

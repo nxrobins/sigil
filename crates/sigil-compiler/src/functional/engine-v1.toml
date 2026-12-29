@@ -1,0 +1,56 @@
+version = 1
+status = "observation-only"
+webassembly_spec = "281d7a72812a99624ab144b791c8349833ec2bb8"
+# Upper limit for wasmparser validation. The declaration and instruction
+# filters in artifact/wasm.rs further restrict this set.
+validator_features = ["WASM1", "BULK_MEMORY", "REFERENCE_TYPES"]
+opcodes = [
+  "local.get", "local.set", "i64.const", "i32.const", "i64.add", "i64.mul",
+  "i64.lt_s", "i64.eq", "i32.eqz", "i32.wrap_i64", "i64.extend_i32_u",
+  "i32.load8_u", "call", "br", "br_if", "else", "end", "return", "block", "loop", "if"
+]
+imports = ["sigil.fuel_decrement", "sigil.send", "sigil.ask", "sigil.spawn",
+           "sigil.alloc", "sigil.cap_restrict", "sigil.cap_split", "sigil.cap_mint"]
+call_indices = [0]
+entry = "tool__tool_main"
+function_index = 8
+ring = "inner"
+signature = "(i64,i64)->i64"
+profile = "sigil-ephemeral-solver"
+revision = 1
+profile_fingerprint = "9e91afc1add69d84af577110ccc02c50f661e81887df977c386c959761b7743b"
+initial_pages = 1
+bump_ptr = 1024
+max_public_input = 4096
+table_slots = 1
+start_function = false
+external_grants = false
+
+[versions]
+wasmparser = "0.246.2"
+wasm-encoder = "0.246.2"
+wasmtime = "48.0.12"
+wasmtime-environ = "48.0.12"
+wasmtime-internal-cranelift = "48.0.12"
+
+[engine]
+baseline_target = "aarch64-apple-darwin"
+comparison_target = "x86_64-unknown-linux-gnu"
+config = "Config::new() with consume_fuel(true)"
+strategy = "Wasmtime default for native target"
+store = "fresh per invocation"
+memories = 1
+instances = 1
+trap_on_grow_failure = true
+max_guest_bytes = 16777216
+max_output_bytes = 5242880
+max_wasm_stack = 524288
+
+[fuel]
+cooperative = "1 per loop header after condition evaluation and before the branch"
+engine_limit = 10000000000
+strategy = "OperatorCostStrategy::Default"
+cranelift_initial_charge = 1
+default_operator_charge = 1
+free_operators = ["nop", "drop", "block", "loop", "unreachable", "return", "else", "end"]
+checkpoints = ["function entry", "loop header"]

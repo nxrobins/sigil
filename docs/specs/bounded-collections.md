@@ -253,7 +253,11 @@ reject it).
   expression literal** `[0; N]` (#222) — `[elem; count]`, which desugars at parse time into
   an `N`-element array literal (mirroring the type-position `[T; N]` grammar: a strict
   integer-literal count in `0..=65535`, T239 on deviation; the element must be a literal so
-  cloning it `N` times equals evaluating it once). It is the readable form that makes a
+  cloning it `N` times equals evaluating it once). Because it expands, the array-repeat
+  literals of one source file are also held to an **expansion budget** of 4,096 units in
+  total (one per element, plus one per byte of a string element; T239 at the count of the
+  literal that would pass it), sized from this family's own largest count, 256
+  (IR-02, 2026-11-11). It is the readable form that makes a
   256-cell `new()` a one-liner instead of a hand-counted 256-zero list, and it is a pure
   parser addition — `[e; N]` was always a syntax error before, so every existing array
   literal is byte-identical.

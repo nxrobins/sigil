@@ -54,7 +54,7 @@ security model and soundness matrix linked above; they are not standalone whole-
 
 ## Verification & trust
 
-**Z3 refinement & capability prover.** Capability authority, refinement clauses, and fuel/split balance are discharged by Z3. `air_capability_v2` is the sole AIR capability prover: pure collection is separated from discharge, and exactly four production `solver.check()` sites are permitted. Refinement obligations are collected without Z3 and discharged only by `type_check_v2/mod.rs` through `z3_capability.rs`. Per-query `rlimit = 1,000,000` and per-program cumulative `rlimit = 50,000,000` make solver budgets deterministic rather than wall-clock dependent.
+**Z3 capability prover, native refinement decider.** Capability authority and fuel/split balance are discharged by Z3; refinement clauses are decided by a native decider over the mathematical integers in every build and cross-checked against Z3 in solver builds, where a disagreement refuses the program (I014). `air_capability_v2` is the sole AIR capability prover: pure collection is separated from discharge, and exactly four production `solver.check()` sites are permitted. Refinement obligations are collected without Z3 and discharged only by `type_check_v2/mod.rs`: natively, and in solver builds through `z3_capability.rs` as well. Per-query `rlimit = 1,000,000` and per-program cumulative `rlimit = 50,000,000` make solver budgets deterministic rather than wall-clock dependent.
 
 **Quantifier-free fragment guard.** Decidability is not assumed — it is mechanically enforced. `z3_fragment_guard.rs` walks every solver assertion and rejects quantifiers, uninterpreted functions, non-`Bool`/`Int`/`BV` sorts, BV widths ≠ 32, and mixed-theory assertions, keeping all queries inside `QF_BV<32>` / `QF_LIA` / propositional. A `clippy.toml` disallowed-methods fence blocks the Z3 quantifier constructors and the cache-unsafe model/proof getters by name; the runtime fragment guard is the catch-all for anything outside the fragment. `C004` (Unknown) is a hard error with a reason string; there is no silent degradation. The `z3` crate is not linked into the default `sigil-runtime` build (TCB isolation).
 
@@ -246,13 +246,32 @@ cargo test -p sigil-runtime parser_differential      # 9 tests
 cargo test -p sigil-runtime typecheck_differential   # 107 tests
 ```
 
-### Z3 environment (Windows)
+### Z3 environment
+
+The default `solver` feature needs Z3 4.13.3 or newer (CI pins 4.16.0). z3-sys
+generates its bindings from the header you name, so a solver build fails without
+`Z3_SYS_Z3_HEADER`; point the header, linker, and loader at the same Z3 install,
+and name its version: z3-sys otherwise detects it through pkg-config or a `z3` on
+PATH, and with neither falls back to its 4.13.3 floor, which hides the
+version-gated API that clippy.toml's fence list names. On macOS with Homebrew:
+
+```bash
+export Z3_SYS_Z3_HEADER=/opt/homebrew/include/z3.h
+export Z3_SYS_Z3_VERSION=4.16.0   # what `z3 --version` prints
+export LIBRARY_PATH=/opt/homebrew/lib
+export DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib
+```
+
+On Windows (`Z3_LIBRARY_PATH_OVERRIDE` is z3-sys's own link-search hook; a
+`RUSTFLAGS="-L native=..."` works too, but re-fingerprints every crate in the
+target directory):
 
 ```bash
 export Z3_SYS_Z3_HEADER="/path/to/z3/include/z3.h"
+export Z3_SYS_Z3_VERSION=4.16.0   # what `z3 --version` prints
+export Z3_LIBRARY_PATH_OVERRIDE="/path/to/z3/bin"
 export LIBCLANG_PATH="C:/Program Files/LLVM/bin"
 export BINDGEN_EXTRA_CLANG_ARGS="-I/path/to/z3/include"
-export RUSTFLAGS="-L native=/path/to/z3/bin"
 ```
 
 ## Project status & maturity

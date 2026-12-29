@@ -1,0 +1,24 @@
+// A `match` on an `i32` and on a `u32` scrutinee with literal and range arms, `u32` values above `i32::MAX` included: each pattern literal lowers at its scrutinee's width, so every arm test compares two values of one type.
+module tool;
+
+fn classify(b: i32) -> i64 {
+    match b {
+        -50 => { return 1; },
+        48..=57 => { return 2; },
+        _ => { return 3; },
+    }
+}
+
+fn bucket(b: u32) -> i64 {
+    match b {
+        2 => { return 4; },
+        3000000000..=4100000000 => { return 5; },
+        _ => { return 6; },
+    }
+}
+
+pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {
+    let a: i64 = classify(0 - 50) * 100 + classify(50) * 10 + classify(7);
+    let b: i64 = bucket(2) * 100 + bucket(3500000000) * 10 + bucket(4200000000);
+    return 0 - (a * 1000 + b);
+}

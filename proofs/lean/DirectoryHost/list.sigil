@@ -1,0 +1,6 @@
+#[ring(outer)] #[trusted] module tool;
+extern "C" fn fs_list(path: i32, path_len: i32) -> i64 ! { FFI, Unsafe };
+pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { FsIO, Alloc, FFI, Unsafe } {
+    let result: i64 @Internal = fs_list(input_ptr, input_len);
+    return result;
+}

@@ -21,6 +21,7 @@ fn main() {
         "CARGO_FEATURE_SOLVER",
         "CARGO_FEATURE_JSON",
         "CARGO_FEATURE_TRACE",
+        "CARGO_FEATURE_FUNCTIONAL_CAPTURE",
         "SIGIL_Z3_IDENTITY",
     ] {
         println!("cargo:rerun-if-env-changed={variable}");
@@ -48,10 +49,11 @@ fn main() {
     .join(";");
     println!("cargo:rustc-env=SIGIL_BUILD_IDENTITY={build_identity}");
 
-    let features = ["solver", "json", "trace"]
+    let features = ["solver", "json", "trace", "functional-capture"]
         .into_iter()
         .filter(|feature| {
-            env::var_os(format!("CARGO_FEATURE_{}", feature.to_uppercase())).is_some()
+            let suffix = feature.to_uppercase().replace('-', "_");
+            env::var_os(format!("CARGO_FEATURE_{suffix}")).is_some()
         })
         .collect::<Vec<_>>()
         .join(",");

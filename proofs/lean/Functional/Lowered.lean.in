@@ -1,0 +1,160 @@
+import Functional.Pilot.Reject
+import Functional.Wasm.Catalogue
+open Functional Functional.Pilot
+set_option maxRecDepth 4096
+@@echo_air@@
+theorem exact_echo_air : encode (echo) = raw_echo_air := by rfl
+#print axioms exact_echo_air
+@@echo_a1@@
+theorem exact_echo_a1 : encode (echo) = raw_echo_a1 := by rfl
+#print axioms exact_echo_a1
+@@echo_a2@@
+theorem exact_echo_a2 : Lowering.imageBytes (Lowering.lower (echo)) = raw_echo_a2 := by rfl
+#print axioms exact_echo_a2
+@@echo_entry@@
+theorem exact_echo_entry : Wasm.entry = raw_echo_entry := by rfl
+#print axioms exact_echo_entry
+@@echo_wasm@@
+theorem exact_echo_wasm : Wasm.binary (Wasm.body (.echo)) = raw_echo_wasm := by rfl
+#print axioms exact_echo_wasm
+@@echo_outer@@
+theorem exact_echo_outer : ([] : List UInt8) = raw_echo_outer := by rfl
+#print axioms exact_echo_outer
+theorem linked_echo : Lowering.validate raw_echo_air.toByteArray
+    raw_echo_a1.toByteArray raw_echo_a2.toByteArray = some (echo) := by
+  rw [← exact_echo_air, ← exact_echo_a1, ← exact_echo_a2]
+  exact Lowering.validates_reference echo_decodes
+#print axioms linked_echo
+theorem checked_echo : Wasm.check (.echo) raw_echo_air.toByteArray
+    raw_echo_a1.toByteArray raw_echo_a2.toByteArray raw_echo_entry.toByteArray
+    raw_echo_wasm.toByteArray raw_echo_outer.toByteArray = true := by
+  rw [← exact_echo_entry, ← exact_echo_wasm, ← exact_echo_outer]
+  exact Wasm.accepts (.echo) linked_echo
+#print axioms checked_echo
+theorem catalogue_echo : Wasm.Catalogue.matchesContract .echo
+    ⟨raw_echo_air.toByteArray,raw_echo_a1.toByteArray,raw_echo_a2.toByteArray,
+      raw_echo_entry.toByteArray,raw_echo_wasm.toByteArray,raw_echo_outer.toByteArray⟩ = true :=
+  Wasm.Catalogue.of_checked .echo checked_echo rfl
+#print axioms catalogue_echo
+theorem semantics_echo (xs : Array UInt8) (hx : xs.size ≤ 4096)
+    (b : Nat) (hb : b < 2^64) :
+    Wasm.Spec.Corresponds (.echo) raw_echo_air.toByteArray
+      raw_echo_a1.toByteArray raw_echo_a2.toByteArray raw_echo_entry.toByteArray
+      raw_echo_wasm.toByteArray raw_echo_outer.toByteArray xs b :=
+  Wasm.Spec.checked_semantics checked_echo xs hx b hb
+#print axioms semantics_echo
+@@line_air@@
+theorem exact_line_air : encode (lineCode .normal) = raw_line_air := by rfl
+#print axioms exact_line_air
+@@line_a1@@
+theorem exact_line_a1 : encode (lineCode .normal) = raw_line_a1 := by rfl
+#print axioms exact_line_a1
+@@line_a2@@
+theorem exact_line_a2 : Lowering.imageBytes (Lowering.lower (lineCode .normal)) = raw_line_a2 := by rfl
+#print axioms exact_line_a2
+@@line_entry@@
+theorem exact_line_entry : Wasm.entry = raw_line_entry := by rfl
+#print axioms exact_line_entry
+@@line_wasm@@
+theorem exact_line_wasm : Wasm.binary (Wasm.body (.line .normal)) = raw_line_wasm := by rfl
+#print axioms exact_line_wasm
+@@line_outer@@
+theorem exact_line_outer : ([] : List UInt8) = raw_line_outer := by rfl
+#print axioms exact_line_outer
+theorem linked_line : Lowering.validate raw_line_air.toByteArray
+    raw_line_a1.toByteArray raw_line_a2.toByteArray = some (lineCode .normal) := by
+  rw [← exact_line_air, ← exact_line_a1, ← exact_line_a2]
+  exact Lowering.validates_reference (line_decodes .normal)
+#print axioms linked_line
+theorem checked_line : Wasm.check (.line .normal) raw_line_air.toByteArray
+    raw_line_a1.toByteArray raw_line_a2.toByteArray raw_line_entry.toByteArray
+    raw_line_wasm.toByteArray raw_line_outer.toByteArray = true := by
+  rw [← exact_line_entry, ← exact_line_wasm, ← exact_line_outer]
+  exact Wasm.accepts (.line .normal) linked_line
+#print axioms checked_line
+theorem catalogue_line : Wasm.Catalogue.matchesContract .firstLine
+    ⟨raw_line_air.toByteArray,raw_line_a1.toByteArray,raw_line_a2.toByteArray,
+      raw_line_entry.toByteArray,raw_line_wasm.toByteArray,raw_line_outer.toByteArray⟩ = true :=
+  Wasm.Catalogue.of_checked .firstLine checked_line rfl
+#print axioms catalogue_line
+theorem semantics_line (xs : Array UInt8) (hx : xs.size ≤ 4096)
+    (b : Nat) (hb : b < 2^64) :
+    Wasm.Spec.Corresponds (.line .normal) raw_line_air.toByteArray
+      raw_line_a1.toByteArray raw_line_a2.toByteArray raw_line_entry.toByteArray
+      raw_line_wasm.toByteArray raw_line_outer.toByteArray xs b :=
+  Wasm.Spec.checked_semantics checked_line xs hx b hb
+#print axioms semantics_line
+@@advance_air@@
+theorem exact_advance_air : encode (lineCode .early) = raw_advance_air := by rfl
+#print axioms exact_advance_air
+@@advance_a1@@
+theorem exact_advance_a1 : encode (lineCode .early) = raw_advance_a1 := by rfl
+#print axioms exact_advance_a1
+@@advance_a2@@
+theorem exact_advance_a2 : Lowering.imageBytes (Lowering.lower (lineCode .early)) = raw_advance_a2 := by rfl
+#print axioms exact_advance_a2
+@@advance_entry@@
+theorem exact_advance_entry : Wasm.entry = raw_advance_entry := by rfl
+#print axioms exact_advance_entry
+@@advance_wasm@@
+theorem exact_advance_wasm : Wasm.binary (Wasm.body (.line .early)) = raw_advance_wasm := by rfl
+#print axioms exact_advance_wasm
+@@advance_outer@@
+theorem exact_advance_outer : ([] : List UInt8) = raw_advance_outer := by rfl
+#print axioms exact_advance_outer
+theorem linked_advance : Lowering.validate raw_advance_air.toByteArray
+    raw_advance_a1.toByteArray raw_advance_a2.toByteArray = some (lineCode .early) := by
+  rw [← exact_advance_air, ← exact_advance_a1, ← exact_advance_a2]
+  exact Lowering.validates_reference (line_decodes .early)
+#print axioms linked_advance
+theorem checked_advance : Wasm.check (.line .early) raw_advance_air.toByteArray
+    raw_advance_a1.toByteArray raw_advance_a2.toByteArray raw_advance_entry.toByteArray
+    raw_advance_wasm.toByteArray raw_advance_outer.toByteArray = true := by
+  rw [← exact_advance_entry, ← exact_advance_wasm, ← exact_advance_outer]
+  exact Wasm.accepts (.line .early) linked_advance
+#print axioms checked_advance
+theorem catalogue_advance : Wasm.Catalogue.matchesContract .firstLine
+    ⟨raw_advance_air.toByteArray,raw_advance_a1.toByteArray,raw_advance_a2.toByteArray,
+      raw_advance_entry.toByteArray,raw_advance_wasm.toByteArray,raw_advance_outer.toByteArray⟩ = true :=
+  Wasm.Catalogue.of_checked .firstLine checked_advance rfl
+#print axioms catalogue_advance
+theorem semantics_advance (xs : Array UInt8) (hx : xs.size ≤ 4096)
+    (b : Nat) (hb : b < 2^64) :
+    Wasm.Spec.Corresponds (.line .early) raw_advance_air.toByteArray
+      raw_advance_a1.toByteArray raw_advance_a2.toByteArray raw_advance_entry.toByteArray
+      raw_advance_wasm.toByteArray raw_advance_outer.toByteArray xs b :=
+  Wasm.Spec.checked_semantics checked_advance xs hx b hb
+#print axioms semantics_advance
+@@omit_air@@
+theorem exact_omit_air : encode (wrongCode .omit) = raw_omit_air := by rfl
+#print axioms exact_omit_air
+@@omit_a1@@
+theorem exact_omit_a1 : encode (wrongCode .omit) = raw_omit_a1 := by rfl
+#print axioms exact_omit_a1
+@@omit_a2@@
+theorem exact_omit_a2 : Lowering.imageBytes (Lowering.lower (wrongCode .omit)) = raw_omit_a2 := by rfl
+#print axioms exact_omit_a2
+@@empty_air@@
+theorem exact_empty_air : encode (wrongCode .empty) = raw_empty_air := by rfl
+#print axioms exact_empty_air
+@@empty_a1@@
+theorem exact_empty_a1 : encode (wrongCode .empty) = raw_empty_a1 := by rfl
+#print axioms exact_empty_a1
+@@empty_a2@@
+theorem exact_empty_a2 : Lowering.imageBytes (Lowering.lower (wrongCode .empty)) = raw_empty_a2 := by rfl
+#print axioms exact_empty_a2
+@@stuck_air@@
+theorem exact_stuck_air : encode (wrongCode .stuck) = raw_stuck_air := by rfl
+#print axioms exact_stuck_air
+@@stuck_a1@@
+theorem exact_stuck_a1 : encode (wrongCode .stuck) = raw_stuck_a1 := by rfl
+#print axioms exact_stuck_a1
+@@stuck_a2@@
+theorem exact_stuck_a2 : Lowering.imageBytes (Lowering.lower (wrongCode .stuck)) = raw_stuck_a2 := by rfl
+#print axioms exact_stuck_a2
+@@error_rejected@@
+theorem exact_error_rejected : encode (wrongCode .error) = raw_error_rejected := by rfl
+#print axioms exact_error_rejected
+@@trap_rejected@@
+theorem exact_trap_rejected : encode (wrongCode .trap) = raw_trap_rejected := by rfl
+#print axioms exact_trap_rejected

@@ -40,6 +40,25 @@ use translate::run_translate;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    // The supervisor owns the prefix. Never feed a required launch into the
+    // ordinary argument parser (which can read files and resolve templates).
+    if args.first().is_some_and(|s| {
+        s.starts_with("--require-functional") || s.starts_with("--provision-functional")
+    }) {
+        #[cfg(all(
+            feature = "functional-pilot",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        return forge::required(&args);
+        #[cfg(not(all(
+            feature = "functional-pilot",
+            any(target_os = "linux", target_os = "macos")
+        )))]
+        {
+            eprintln!("unsupported functional pilot");
+            return ExitCode::FAILURE;
+        }
+    }
     let command = match parse_args(&args) {
         Ok(c) => c,
         Err(e) => {
@@ -83,7 +102,9 @@ fn dispatch_with_context(
     let cmd_name = command.kind().json_name();
 
     let result: anyhow::Result<()> = match command {
-        Command::PackageLock { root, .. } => package_artifacts::lock(root, fmt),
+        Command::PackageLock {
+            root, dependencies, ..
+        } => package_artifacts::lock(root, dependencies, fmt),
         Command::PackageEvidence {
             root, output_dir, ..
         } => package_artifacts::evidence(root, output_dir, fmt, context),
