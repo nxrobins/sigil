@@ -26,7 +26,7 @@ from functional_evidence import audit, record, service, supervise  # noqa: E402
 from functional_evidence.audit import sha  # noqa: E402
 
 MANIFEST = Path("proofs/lean/m7-actors.json")
-MANIFEST_PIN = "c19901391c3ace83dbd395c9335d7254ee941c63c4c58e1dd5fca296ab24d5d2"
+MANIFEST_PIN = "081b353d4df6d09a86cb48c8d3292878dd856b74d44c791d69ad971ed8e8ad36"
 CLI = ROOT / "target/release/sigil"
 SUITES = ("counter", "transfer", "batches")
 

@@ -25,7 +25,7 @@ from functional_evidence.audit import sha
 VERSION = "sigil-functional-service-evidence-v1"
 MAX_MANIFEST = 512 << 10
 MAX_WORKER = 512 << 20
-PILOT_INPUTS = "50f2b782ffd94b2af3edcb68f505be31ba10a899a7d6d9c5c2965f254ce8452f"
+PILOT_INPUTS = "0f3d202a5c3dee1d9cfa928eea9eba13b3942a789f05782cebc3c8fe074ee0fa"
 ARTIFACTS = "afbe588b257f5892dcde594068996061952f679d336a5b4eafeb01e79b4a45b2"
 STABLE = "0f4b82e9872b7bd2a27b68e847fa76fae2ba71b13c2815cd6f798f521891f4a0"
 RUNTIME = {

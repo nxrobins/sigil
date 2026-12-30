@@ -1215,42 +1215,38 @@ jobs:
         run: cargo test -p sigil-frontends --features solver
 
       - name: Test (sigil CLI, solver) — package execution and certificate gates
-        # The CLI's `package_tools` and `package_cli` suites gate their
-        # execution and certificate tests on `feature = "solver"`: the
-        # split-count consumer's exact `3` against the frozen oracle
-        # `tools/task018_split_count.sigil`, the fuel-exhaustion refusal, the
-        # non-Public-entry refusal, the certificate-mismatch refusal, and the
-        # package check / verify-cert round trip. Neither the `test` lane's
-        # `--no-default-features` workspace pass nor the per-crate steps above
-        # reach them: `-p sigil` is the one selection that turns `sigil/solver`
-        # on. Until 2026-10-14 no hosted lane ran them, while library/GOAL.md
-        # said this lane did.
-        #
-        # Fail closed on a feature mismatch. `cargo test` exits 0 when a
-        # `#[cfg]`-gated test compiles out, and the ungated tests in these
-        # files still report `ok`, so neither the exit status nor a non-zero
-        # `passed` count proves the gated tests ran (the interp-ddc lane's
-        # `1 passed` grep works there because that suite has one test). Each
-        # solver-gated test is named here and must report `ok` in the log;
-        # bench/tests/test_ci_hygiene.py pins this list against the
-        # `#[cfg(feature = "solver")]` tests in the two files, so a gated test
-        # added later must be named here before it counts as covered.
+        # Both distributions run package_cli. Cargo can pass when a feature
+        # compiles a test out, so require each solver-gated result in its own
+        # suite's log. bench/tests/test_ci_hygiene.py checks both lists.
+        # Only an explicit public event omits the private fixtures. Missing
+        # metadata or a missing private target must never waive coverage.
+        env:
+          SIGIL_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
         run: |
           set -euo pipefail
-          cargo test -p sigil --features solver --test package_tools --test package_cli 2>&1 | tee cli-solver.log
+          cargo test -p sigil --features solver --test package_cli 2>&1 | tee cli-solver.log
           for gated in \
-            bytes_fixed_vectors_preserve_memory_allocation_and_resource_bounds \
-            bytes_mutations_are_detected_and_consumer_errors_are_not_distances \
-            bytes_public_api_rejects_confidential_arguments_without_a_labeled_variant \
-            edit_distance_migration_matches_fixed_byte_cases_and_kills_offset_results \
-            edit_distance_cli_runs_two_line_inputs_and_enforces_fuel \
-            bracket_migration_matches_fixed_byte_cases_and_kills_inverted_results \
-            bracket_cli_runs_both_results_and_enforces_fuel \
-            migrated_tool_preserves_outputs_on_the_production_runtime \
-            package_check_run_and_supplied_certificate_round_trip_without_overwrite \
-            non_public_entry_and_missing_root_entry_cannot_run \
             explicit_package_check_and_verification_round_trip \
-            solver_only_refinement_violation_is_rejected_by_package_check
+            solver_only_refinement_violation_is_rejected_by_package_check \
+            package_run_refuses_a_root_entry_declared_above_public
           do
             grep -qE "^test ${gated} \.\.\. ok$" cli-solver.log
           done
+
+          if [[ "$SIGIL_REPOSITORY_PRIVATE" != false ]]; then
+            cargo test -p sigil --features solver --test package_tools 2>&1 | tee tools-solver.log
+            for gated in \
+              bytes_fixed_vectors_preserve_memory_allocation_and_resource_bounds \
+              bytes_mutations_are_detected_and_consumer_errors_are_not_distances \
+              bytes_public_api_rejects_confidential_arguments_without_a_labeled_variant \
+              edit_distance_migration_matches_fixed_byte_cases_and_kills_offset_results \
+              edit_distance_cli_runs_two_line_inputs_and_enforces_fuel \
+              bracket_migration_matches_fixed_byte_cases_and_kills_inverted_results \
+              bracket_cli_runs_both_results_and_enforces_fuel \
+              migrated_tool_preserves_outputs_on_the_production_runtime \
+              package_check_run_and_supplied_certificate_round_trip_without_overwrite \
+              non_public_entry_and_missing_root_entry_cannot_run
+            do
+              grep -qE "^test ${gated} \.\.\. ok$" tools-solver.log
+            done
+          fi

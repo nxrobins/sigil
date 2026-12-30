@@ -46,7 +46,7 @@
     "crates/sigil-registry/src/lib.rs": "6f5a592726f99e31268169680cb5753ed2a54e41d8154cf4082e5a1dfd0b98f2",
     "rust-toolchain.toml": "e5b0e9869e8ce437ba3ddaec34ffee3e86278dbf42e5515e61bf840cf3e41907",
     "tools/functional_evidence/audit.py": "af9728dea3a5f57b4cebd310b962dc9f6d5a483960f8804917c50ab12a6df3d4",
-    "tools/functional_evidence/record.py": "9d4fb027df6bd644f03e8227ff367621c28bc92e3aa078e9a7456c8dbd437611",
+    "tools/functional_evidence/record.py": "c7a258bd89628f6d0a25982edf196f21aeb71a18e0f889da9e5d70e68f38a7ed",
     "tools/functional_evidence/service.py": "b8105f3dea48418d1adb412a88596ac1c4df14259ff414f2e9557dc9333cb55a",
     "tools/functional_evidence/supervise.py": "681833ae5c934cee8fef6eeaaf8c92726c8a4cb957c10f1338df05eaedaed122",
     "tools/functional_evidence/transport.py": "0c6c74bb107c4a9045c293b0762d52af2332dd54953c326263cc15c872deb018"

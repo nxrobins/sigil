@@ -406,6 +406,10 @@ def collect_steps(workflows: dict[str, dict], overrides: dict[tuple[str, str], O
                 name = normalize(str(raw.get("name") or f"step {index}"))
                 env = dict(job_env)
                 env.update({k: str(v) for k, v in (raw.get("env") or {}).items()})
+                # Rehearse the distribution selected by the workflow inventory.
+                # A missing test file must still fail a full checkout.
+                if env.get("SIGIL_REPOSITORY_PRIVATE") == "${{ github.event.repository.private }}":
+                    env["SIGIL_REPOSITORY_PRIVATE"] = "true" if "export-dry-run.yml" in workflows else "false"
                 override = override_for(overrides, wf_name, name)
                 tier = (override.tier if override and override.tier else None) or job_tiers.get(job_id, "lane")
                 steps.append(Step(
@@ -733,6 +737,13 @@ jobs:
 
 def self_test() -> int:
     checks: list[tuple[str, bool]] = []
+    key = "SIGIL_REPOSITORY_PRIVATE"
+    step = {"name": "packages", "env": {key: "${{ github.event.repository.private }}"}}
+    solver = {"ci.yml": {"jobs": {"solver": {"steps": [step]}}}}
+    public_steps, _ = collect_steps(solver, {}, {})
+    private_steps, _ = collect_steps({**solver, "export-dry-run.yml": {}}, {}, {})
+    checks.append(("public solver keeps shared coverage", public_steps[0].env[key] == "false"))
+    checks.append(("private solver requires both suites", private_steps[0].env[key] == "true"))
     here = platform()
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)

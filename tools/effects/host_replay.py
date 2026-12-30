@@ -29,7 +29,7 @@ from functional_evidence import audit, record, service, supervise  # noqa: E402
 from functional_evidence.audit import sha  # noqa: E402
 
 MANIFEST = Path("proofs/lean/m6-hosts.json")
-MANIFEST_PIN = "6cb56c0070476ef7fcf98717be98195bcf969118768854dbb91500d2239337d6"
+MANIFEST_PIN = "419aeee36abf9ea08bed79b96084f7897986748c7a0b8380bc7b7e40d2053e45"
 CLI = ROOT / "target/release/sigil"
 EXPORTER = CLI.parent / "examples/functional_export"
 SUPPLEMENT = b"[10416, 10101, 8029, 2997, 313, 612, 36]\n"
