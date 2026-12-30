@@ -507,6 +507,10 @@ fn f(opt: Opt @Secret, c: bool) -> i64 {
     );
 }
 
+/// The range loop var `x` shadows an outer `let mut x` over the body, where it is read into a
+/// secret binding; the outer x is never written by the loop and is still @Public (and still
+/// assignable) after it. The loop variable itself is immutable, so the body cannot write the
+/// secret into it: that shape is exactly T042 (`assigning_the_shadowing_loop_var_is_t042`).
 #[test]
 fn for_range_loop_var_collision_compiles() {
     assert_compiles(
@@ -515,20 +519,59 @@ fn for_range_loop_var_collision_compiles() {
 fn f(s: i64 @Secret, n: i64) -> i64 {
     let mut x: i64 = 0;
     for x in 0..n {
-        x = s;
+        let y: i64 @Secret = s + x;
     }
+    x = x + n;
     return x;
 }
 "#,
-        "the range loop var `x` shadows the outer x over the body; the outer x is never written",
+        "the range loop var `x` shadows the outer x over the body; the outer x is never written by the loop",
     );
 }
 
+/// The for-in element var `x` is @Secret (the array is) and body-scoped; the outer `let mut x`
+/// stays @Public and assignable after the loop.
 #[test]
 fn for_in_loop_var_collision_compiles() {
     assert_compiles(
         "ee_loopvar_forin.sigil",
         r#"module sigil;
+fn f(arr: [i64; 4] @Secret, n: i64) -> i64 {
+    let mut x: i64 = 0;
+    for x in arr {
+        let y: i64 @Secret = x;
+    }
+    x = x + n;
+    return x;
+}
+"#,
+        "the for-in element var `x` is body-scoped; the outer x stays @Public",
+    );
+}
+
+/// Writing a secret INTO the shadowing loop variable (`for x in .. { x = s; }`) is not a taint
+/// question: a loop variable is immutable (range-for spec §2, "Mutation-proof"), so the shape is
+/// exactly {T042} in both loop forms. These two programs were the accept fixtures above until
+/// SR-035's third review: they compiled only because the body's mutable set was inherited by name
+/// and never pruned of the loop variable, which also let `a[x]` keep an elided bounds check.
+#[test]
+fn assigning_the_shadowing_loop_var_is_t042() {
+    for (name, source) in [
+        (
+            "ee_loopvar_range_assign.sigil",
+            r#"module sigil;
+fn f(s: i64 @Secret, n: i64) -> i64 {
+    let mut x: i64 = 0;
+    for x in 0..n {
+        x = s;
+    }
+    return x;
+}
+"#,
+        ),
+        (
+            "ee_loopvar_forin_assign.sigil",
+            r#"module sigil;
 fn f(s: i64 @Secret, arr: [i64; 4]) -> i64 {
     let mut x: i64 = 0;
     for x in arr {
@@ -537,8 +580,20 @@ fn f(s: i64 @Secret, arr: [i64; 4]) -> i64 {
     return x;
 }
 "#,
-        "the for-in element var `x` is body-scoped; the outer x stays @Public",
-    );
+        ),
+    ] {
+        let err = compile_named_module(name, source)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: an assignment to the loop variable compiled"));
+        let mut codes: Vec<String> = err
+            .diagnostics()
+            .iter()
+            .map(|d| d.code().as_str().to_string())
+            .collect();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes, ["T042"], "{name}: exact code set");
+    }
 }
 
 // ── Implicit flow through secret-guarded control ────────────────────────────────────────────────
@@ -590,4 +645,590 @@ fn leak(s: i64 @Secret, ch: Choice) -> i64 {
 "#,
         "a secret match guard selects the arm and must raise the arm-selection pc",
     );
+}
+
+// ── `?` is an early RETURN (FG-1, the 2026-11-10 audit) ─────────────────────────────────────────
+//
+// `x?` on a `None`/`Err` returns `x` itself from the enclosing function (`wasm.rs` emits `return
+// src`), and the code after it runs only when it did not: it is the `match` with a `return` arm
+// that it abbreviates. Until FG-1 the taint gate computed the operand's label and nothing else —
+// no return sink, no control dependence — so a function declared @Public handed its caller a
+// @Secret value, and `sigil forge` printed a tool's @Secret input byte. Every sugared program
+// below is pinned beside that explicit spelling, and the two must get the SAME exact code set
+// (the twin oracle the audit named); the last test is the over-taint fence.
+
+/// The sorted, deduplicated diagnostic code set of a compile; empty when it compiles.
+fn code_set(name: &str, source: &str) -> Vec<String> {
+    let mut codes: Vec<String> = match compile_named_module(name, source) {
+        Ok(_) => Vec::new(),
+        Err(e) => e
+            .diagnostics()
+            .iter()
+            .map(|d| d.code().as_str().to_string())
+            .collect(),
+    };
+    codes.sort();
+    codes.dedup();
+    codes
+}
+
+/// The explicit spelling (the control, checked first) and the sugared program both get exactly
+/// `expected`.
+fn assert_twins(name: &str, sugared: &str, explicit: &str, expected: &[&str]) {
+    assert_eq!(
+        code_set(name, explicit),
+        expected,
+        "{name}: the explicit spelling, exact code set\n--- source ---\n{explicit}"
+    );
+    assert_eq!(
+        code_set(name, sugared),
+        expected,
+        "{name}: the `?` form, exact code set\n--- source ---\n{sugared}"
+    );
+}
+
+#[test]
+fn try_on_a_secret_option_returns_it_from_a_public_function_like_its_match() {
+    assert_twins(
+        "fg1_option.sigil",
+        r#"module sigil;
+pub fn leak(s: Option<i64> @Secret) -> Option<i64> {
+    let v: i64 @Secret = s?;
+    return Some(1);
+}
+"#,
+        r#"module sigil;
+pub fn leak(s: Option<i64> @Secret) -> Option<i64> {
+    let mut v: i64 @Secret = 0;
+    match s {
+        Some(t) => { v = t; },
+        None => { return None; },
+    }
+    return Some(1);
+}
+"#,
+        &["T001"],
+    );
+}
+
+#[test]
+fn try_on_a_secret_result_returns_its_error_payload_like_its_match() {
+    assert_twins(
+        "fg1_result.sigil",
+        r#"module sigil;
+pub fn leak(s: Result<i64, i64> @Secret) -> Result<i64, i64> {
+    let v: i64 @Secret = s?;
+    return Ok(0);
+}
+"#,
+        r#"module sigil;
+pub fn leak(s: Result<i64, i64> @Secret) -> Result<i64, i64> {
+    let mut v: i64 @Secret = 0;
+    match s {
+        Ok(t) => { v = t; },
+        Err(e) => { return Err(e); },
+    }
+    return Ok(0);
+}
+"#,
+        &["T001"],
+    );
+}
+
+/// The audit's end-to-end shape (q10 against q11): a tool helper declared @Public unwraps a
+/// @Secret `Err` carrying an input byte, and `tool_main` writes whatever comes back to the host.
+#[test]
+fn try_in_a_tool_helper_returns_the_secret_input_byte_like_its_explicit_return() {
+    let program = |probe_body: &str| {
+        format!(
+            "module tool;\n\
+             fn wrap(s: i64 @Secret) -> Result<i64, i64> @Secret {{\n    return Err(s);\n}}\n\
+             fn probe(p: i64) -> Result<i64, i64> {{\n    let s: i64 @Secret = load8(p);\n{probe_body}}}\n\
+             pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! {{ Alloc }} {{\n\
+             \x20   let r: Result<i64, i64> = probe(input_ptr);\n\
+             \x20   let out: i64 = alloc(1);\n\
+             \x20   match r {{\n\
+             \x20       Ok(v) => {{ store8(out, v); }},\n\
+             \x20       Err(e) => {{ store8(out, e); }}\n\
+             \x20   }}\n\
+             \x20   return out * 4294967296 + 1;\n}}\n"
+        )
+    };
+    assert_twins(
+        "fg1_tool.sigil",
+        &program("    let v: i64 @Secret = wrap(s)?;\n    return Ok(0);\n"),
+        &program("    return wrap(s);\n"),
+        &["T001"],
+    );
+}
+
+/// The continuation half: the `?`'s own return is allowed (the function returns @Secret), but
+/// the code after it runs only when the operand was `Some`, so a @Public sink there learns that.
+#[test]
+fn try_leaves_its_operand_on_the_continuation_like_its_match() {
+    assert_twins(
+        "fg1_continuation.sigil",
+        r#"module sigil;
+fn pub_sink(x: i64 @Public) -> i64 @Public {
+    return x;
+}
+pub fn reach(s: Option<i64> @Secret) -> Option<i64> @Secret {
+    let v: i64 @Secret = s?;
+    let k: i64 @Secret = pub_sink(7);
+    return Some(v + k);
+}
+"#,
+        r#"module sigil;
+fn pub_sink(x: i64 @Public) -> i64 @Public {
+    return x;
+}
+pub fn reach(s: Option<i64> @Secret) -> Option<i64> @Secret {
+    let mut v: i64 @Secret = 0;
+    match s {
+        Some(t) => { v = t; },
+        None => { return None; },
+    }
+    let k: i64 @Secret = pub_sink(7);
+    return Some(v + k);
+}
+"#,
+        &["T001"],
+    );
+}
+
+/// Testing a @SecretCT operand's tag is secret-dependent dispatch, refused before the pc can
+/// hold @SecretCT, as the `match` it abbreviates is (until FG-1 only the formal gate refused it,
+/// as an internal error).
+#[test]
+fn try_on_a_secret_ct_operand_is_t023_like_its_match() {
+    assert_twins(
+        "fg1_ct.sigil",
+        r#"module sigil;
+pub fn ct(s: Option<i64> @SecretCT) -> Option<i64> @SecretCT {
+    let v: i64 @SecretCT = s?;
+    return Some(v);
+}
+"#,
+        r#"module sigil;
+pub fn ct(s: Option<i64> @SecretCT) -> Option<i64> @SecretCT {
+    let mut v: i64 @SecretCT = 0;
+    match s {
+        Some(t) => { v = t; },
+        None => { return None; },
+    }
+    return Some(v);
+}
+"#,
+        &["T023"],
+    );
+}
+
+/// The fence: a `?` whose operand the function may return compiles — a @Secret operand in a
+/// function declared @Secret, and the everyday @Public `Option` and `Result` unwrap.
+#[test]
+fn try_on_a_label_its_function_may_return_compiles() {
+    for (name, source) in [
+        (
+            "fg1_secret_fn.sigil",
+            r#"module sigil;
+pub fn keep(s: Option<i64> @Secret) -> Option<i64> @Secret {
+    let v: i64 @Secret = s?;
+    return Some(v + 1);
+}
+"#,
+        ),
+        (
+            "fg1_public_option.sigil",
+            r#"module sigil;
+pub fn keep(o: Option<i64>) -> Option<i64> {
+    let v: i64 = o?;
+    return Some(v + 1);
+}
+"#,
+        ),
+        (
+            "fg1_public_result.sigil",
+            r#"module sigil;
+pub fn keep(r: Result<i64, i64>) -> Result<i64, i64> {
+    let v: i64 = r?;
+    return Ok(v + 1);
+}
+"#,
+        ),
+    ] {
+        assert_eq!(
+            code_set(name, source),
+            Vec::<String>::new(),
+            "{name}: a `?` its function may return must compile\n--- source ---\n{source}"
+        );
+    }
+}
+
+// ── FG-1 review, round 1: the `?` exit wherever its expression is walked ────────────────────────
+//
+// The return sink on `?` reports into whatever sink the walk around it was given, and two walks
+// threw theirs away: an assignment target's index expressions (walked for the address label only)
+// and a `while` condition re-derived at the loop's fixed point. Each pair below spells the `?` in
+// one of those places beside the `match` it abbreviates; the third pair is a `?` in a loop body
+// with the `return` after the loop, where the loop exit puts the pre-loop continuation back, so
+// only the `?`'s own return sink can refuse it.
+
+#[test]
+fn try_in_an_assignment_target_index_meets_the_return_sink_like_its_match() {
+    let program = |body: &str| {
+        format!(
+            "module sigil;\n\
+             fn classify(s: i64 @Secret) -> Option<i64> @Secret {{\n\
+             \x20   if s == 65 {{ return None; }} else {{ return Some(0); }}\n}}\n\
+             pub fn leak(s: i64 @Secret) -> Option<i64> {{\n\
+             \x20   let mut a: [i64; 2] = [0, 0];\n\
+             \x20   let mut i: i64 = 0;\n\
+             \x20   while i < 1 {{\n{body}\
+             \x20       i = i + 1;\n\
+             \x20   }}\n\
+             \x20   return Some(1);\n}}\n"
+        )
+    };
+    assert_twins(
+        "fg1_place_index.sigil",
+        &program("        a[classify(s)?] = 1;\n"),
+        &program(
+            "        let mut k: i64 @Secret = 0;\n\
+             \x20       match classify(s) {\n\
+             \x20           Some(t) => { k = t; },\n\
+             \x20           None => { return None; },\n\
+             \x20       }\n\
+             \x20       a[k] = 1;\n",
+        ),
+        &["T001"],
+    );
+}
+
+#[test]
+fn try_in_a_while_condition_meets_the_return_sink_at_the_fixed_point_like_its_match() {
+    assert_twins(
+        "fg1_while_guard.sigil",
+        r#"module sigil;
+pub fn leak(s: i64 @Secret) -> Option<i64> {
+    let mut o: Option<i64> = Some(1);
+    let mut i: i64 = 0;
+    while i < o? {
+        o = Some(s);
+        i = i + 1;
+    }
+    return Some(0);
+}
+"#,
+        r#"module sigil;
+pub fn leak(s: i64 @Secret) -> Option<i64> {
+    let mut o: Option<i64> = Some(1);
+    let mut i: i64 = 0;
+    let mut go: bool = true;
+    while go {
+        let mut t: i64 = 0;
+        match o {
+            Some(v) => { t = v; },
+            None => { return None; },
+        }
+        if i < t { o = Some(s); i = i + 1; } else { go = false; }
+    }
+    return Some(0);
+}
+"#,
+        &["T001"],
+    );
+}
+
+#[test]
+fn try_in_a_loop_body_is_refused_by_its_own_return_sink_like_its_match() {
+    assert_twins(
+        "fg1_loop_sink.sigil",
+        r#"module sigil;
+pub fn leak(s: Option<i64> @Secret, n: i64) -> Option<i64> {
+    let mut i: i64 = 0;
+    while i < n {
+        let v: i64 @Secret = s?;
+        i = i + 1;
+    }
+    return Some(0);
+}
+"#,
+        r#"module sigil;
+pub fn leak(s: Option<i64> @Secret, n: i64) -> Option<i64> {
+    let mut i: i64 = 0;
+    while i < n {
+        let mut v: i64 @Secret = 0;
+        match s {
+            Some(t) => { v = t; },
+            None => { return None; },
+        }
+        i = i + 1;
+    }
+    return Some(0);
+}
+"#,
+        &["T001"],
+    );
+}
+
+/// The boundary of the head-guard rule above: a guard WITHOUT a `?` keeps its entry evaluation's
+/// diagnostics, so a sink in it that only loop-carried taint reaches (here `x` turns @Secret in
+/// the body, and the guard hands it to a @Public parameter) is not a taint diagnostic; the
+/// kernel's taint graph, which sees the guard at the loop head, refuses it, fail-closed, as I013
+/// during the dual-gate rollout (as `production_v9_rejects_actor_send_in_secret_loop_header`
+/// pins for a send). Pinned so the refusal stays enforced until the taint pass reports it.
+#[test]
+fn a_guard_sink_only_loop_carried_taint_reaches_stays_the_kernels_i013() {
+    let source = r#"module sigil;
+fn pub_sink(x: i64 @Public) -> i64 @Public {
+    return x;
+}
+pub fn f(s: i64 @Secret) -> i64 {
+    let mut x: i64 = 0;
+    while pub_sink(x) < 10 {
+        x = s;
+    }
+    return 0;
+}
+"#;
+    assert_eq!(
+        code_set("fg1_guard_without_try.sigil", source),
+        ["I013"],
+        "exact code set\n--- source ---\n{source}"
+    );
+}
+
+/// Production's side of the shadow rows in `sh_taint_try_reports_a_discarded_walk_like_production`
+/// (sigil-runtime's taint differential, whose bare oracle cannot type-check `Option`, an ambient
+/// stdlib type): the same five programs, each with its exact code set through the whole pipeline.
+/// A walk whose diagnostics this pass otherwise discards reports them once it checked a `?`, since
+/// that exit's return sink is seen nowhere else: a @SecretCT `?` operand in an assignment target's
+/// index is T023, a @Public one beside a @Secret argument to a @Public parameter is that
+/// argument's T001, and so is a `while` guard holding a @Public `?` whose sink only loop-carried
+/// taint reaches. Without the `?` both walks stay discarded and the kernel refuses the programs,
+/// as I013, the boundary the test above pins on its own program.
+#[test]
+fn try_makes_a_discarded_walk_report_its_diagnostics() {
+    const SINK: &str = "fn pub_sink(x: i64 @Public) -> i64 @Public {\n    return x;\n}\n";
+    for (label, body, expected) in [
+        (
+            "a @SecretCT `?` operand in an assignment target's index",
+            "fn f(s: Option<i64> @SecretCT) -> Option<i64> {\n    let mut a: [i64; 2] = [0, 0];\n    a[s?] = 1;\n    return Some(0);\n}\n",
+            &["T023"][..],
+        ),
+        (
+            "a @Public `?` beside a @Secret sink argument in an assignment target's index",
+            "fn f(s: i64 @Secret, o: Option<i64>) -> Option<i64> {\n    let mut a: [i64; 4] = [0, 0, 0, 0];\n    a[pub_sink(s) + o?] = 1;\n    return Some(0);\n}\n",
+            &["T001"][..],
+        ),
+        (
+            "the same index without the `?` (the fence)",
+            "fn f(s: i64 @Secret, o: Option<i64>) -> Option<i64> {\n    let mut a: [i64; 4] = [0, 0, 0, 0];\n    a[pub_sink(s)] = 1;\n    return Some(0);\n}\n",
+            &["I013"][..],
+        ),
+        (
+            "a `while` guard holding a @Public `?`, its sink reached only through the loop",
+            "fn f(s: i64 @Secret, o: Option<i64>) -> Option<i64> {\n    let mut x: i64 = 0;\n    while pub_sink(x) < o? {\n        x = s;\n    }\n    return Some(0);\n}\n",
+            &["T001"][..],
+        ),
+        (
+            "the same guard without the `?` (the fence)",
+            "fn f(s: i64 @Secret, o: Option<i64>) -> Option<i64> {\n    let mut x: i64 = 0;\n    while pub_sink(x) < 10 {\n        x = s;\n    }\n    return Some(0);\n}\n",
+            &["I013"][..],
+        ),
+    ] {
+        let source = format!("module ext;\n{SINK}{body}");
+        assert_eq!(
+            code_set("fg1_discarded_walk.sigil", &source),
+            expected,
+            "{label}: exact code set\n--- source ---\n{source}"
+        );
+    }
+}
+
+// ── A function exit inside a LOOP (W8, found widening FG-1) ─────────────────────────────────────
+//
+// A `return` or a `?` inside a loop body leaves the function, so the code after the loop — and the
+// next iteration — runs only when no earlier iteration left. Until W8 the loop arms put the
+// pre-loop continuation back at the loop exit and started every fixpoint pass from it, so a
+// @Public sink after (or at the top of) the loop did not see the label that controlled the exit:
+// the `?` form compiled, and its spelled-out twin was refused only by the formal gate, as an
+// internal error (I013). A `break` is not a function exit: the code after the loop runs either
+// way, which is the fence below; but the loop's next iteration runs only when no earlier one broke
+// (F2, T2 review 1), which is `a_break_reaches_the_next_iteration`.
+
+const PUB_SINK: &str = "fn pub_sink(x: i64 @Public) -> i64 @Public {\n    return x;\n}\n";
+
+/// The `?` form, its explicit `match` twin, and a plain `return` under an `if`, each inside a
+/// `while`: a @Public sink after the loop learns whether an iteration returned.
+#[test]
+fn a_function_exit_inside_a_loop_reaches_the_code_after_the_loop() {
+    for (name, body) in [
+        (
+            "w8_try.sigil",
+            "pub fn reach(s: Option<i64> @Secret, n: i64) -> Option<i64> @Secret {\n\
+             \x20   let mut i: i64 = 0;\n\
+             \x20   while i < n {\n\
+             \x20       let v: i64 @Secret = s?;\n\
+             \x20       i = i + 1;\n\
+             \x20   }\n\
+             \x20   let k: i64 = pub_sink(7);\n\
+             \x20   return Some(k);\n}\n",
+        ),
+        (
+            "w8_match.sigil",
+            "pub fn reach(s: Option<i64> @Secret, n: i64) -> Option<i64> @Secret {\n\
+             \x20   let mut i: i64 = 0;\n\
+             \x20   while i < n {\n\
+             \x20       match s {\n\
+             \x20           Some(t) => { i = i + 1; },\n\
+             \x20           None => { return None; },\n\
+             \x20       }\n\
+             \x20   }\n\
+             \x20   let k: i64 = pub_sink(7);\n\
+             \x20   return Some(k);\n}\n",
+        ),
+        (
+            "w8_return.sigil",
+            "pub fn reach(s: bool @Secret, n: i64) -> i64 @Secret {\n\
+             \x20   let mut i: i64 = 0;\n\
+             \x20   while i < n {\n\
+             \x20       if s { return 0; } else { }\n\
+             \x20       i = i + 1;\n\
+             \x20   }\n\
+             \x20   let k: i64 = pub_sink(7);\n\
+             \x20   return k;\n}\n",
+        ),
+    ] {
+        let source = format!("module sigil;\n{PUB_SINK}{body}");
+        assert_eq!(
+            code_set(name, &source),
+            ["T001"],
+            "{name}: exact code set\n--- source ---\n{source}"
+        );
+    }
+}
+
+/// The back-edge: the next iteration runs only when this one did not return, so a @Public sink at
+/// the top of the body learns it too (a `for` loop's trip count is fixed at entry, so no binding
+/// carries the exit's label around the loop).
+#[test]
+fn a_function_exit_inside_a_loop_reaches_the_next_iteration() {
+    let source = format!(
+        "module sigil;\n{PUB_SINK}\
+         pub fn scan(s: bool @Secret) -> i64 @Secret {{\n\
+         \x20   for i in 0..2 {{\n\
+         \x20       let k: i64 @Secret = pub_sink(7);\n\
+         \x20       if s {{ return 0; }} else {{ }}\n\
+         \x20   }}\n\
+         \x20   return 1;\n}}\n"
+    );
+    assert_eq!(
+        code_set("w8_back_edge.sigil", &source),
+        ["T001"],
+        "exact code set\n--- source ---\n{source}"
+    );
+}
+
+/// The same exit in a `for` over an array (T2 review 1, F3): the `for x in <iterable>` arm raises
+/// the code after the loop by the label that controlled a `return` inside it, as the `while` and
+/// range arms do; under a @Public condition it raises nothing.
+#[test]
+fn a_function_exit_inside_a_for_over_an_array_reaches_the_code_after_it() {
+    for (name, guard, expected) in [
+        ("w8_for_in.sigil", "s > 0", &["T001"][..]),
+        ("w8_for_in_public.sigil", "p > 0", &[][..]),
+    ] {
+        let source = format!(
+            "module sigil;\n{PUB_SINK}\
+             pub fn reach(s: i64 @Secret, p: i64, arr: [i64; 3]) -> i64 @Secret {{\n\
+             \x20   for x in arr {{\n\
+             \x20       if {guard} {{ return 0; }} else {{ }}\n\
+             \x20   }}\n\
+             \x20   let k: i64 = pub_sink(7);\n\
+             \x20   return k;\n}}\n"
+        );
+        assert_eq!(
+            code_set(name, &source),
+            expected,
+            "{name}: exact code set\n--- source ---\n{source}"
+        );
+    }
+}
+
+/// A `break` under a @Secret condition (T2 review 1, F2, W8's sibling) leaves the loop, so the
+/// loop's NEXT iteration runs only when no earlier one broke. A @Public sink at the top of the
+/// body, and a counter the body raises that a @Public function returns, learn whether an
+/// iteration broke: each is T001, where the taint pass accepted both and only the kernel refused
+/// them, as I013. Under a @Public condition the `break` raises nothing; the code after the loop
+/// runs either way (the fence below).
+#[test]
+fn a_break_reaches_the_next_iteration() {
+    for (name, guard, expected) in [("brk", "s", &["T001"][..]), ("brk_public", "p", &[][..])] {
+        for (shape, program) in [
+            (
+                "next",
+                format!(
+                    "pub fn scan(s: bool @Secret, p: bool) -> i64 @Secret {{\n\
+                     \x20   for i in 0..2 {{\n\
+                     \x20       let k: i64 @Secret = pub_sink(7);\n\
+                     \x20       if {guard} {{ break; }} else {{ }}\n\
+                     \x20   }}\n\
+                     \x20   return 1;\n}}\n"
+                ),
+            ),
+            (
+                "count",
+                format!(
+                    "pub fn count(s: bool @Secret, p: bool) -> i64 {{\n\
+                     \x20   let mut n: i64 = 0;\n\
+                     \x20   for i in 0..10 {{\n\
+                     \x20       n = n + 1;\n\
+                     \x20       if {guard} {{ break; }} else {{ }}\n\
+                     \x20   }}\n\
+                     \x20   return n;\n}}\n"
+                ),
+            ),
+        ] {
+            let source = format!("module sigil;\n{PUB_SINK}{program}");
+            assert_eq!(
+                code_set(&format!("{name}_{shape}.sigil"), &source),
+                expected,
+                "{name}_{shape}: exact code set\n--- source ---\n{source}"
+            );
+        }
+    }
+}
+
+/// The fences: a `break` under a @Secret condition leaves the loop, not the function, so the code
+/// after the loop runs either way; and a `?` whose operand is @Public raises nothing.
+#[test]
+fn a_break_or_a_public_exit_inside_a_loop_compiles() {
+    for (name, body) in [
+        (
+            "w8_break.sigil",
+            "pub fn ok(s: bool @Secret) -> i64 {\n\
+             \x20   for i in 0..3 {\n\
+             \x20       if s { break; } else { }\n\
+             \x20   }\n\
+             \x20   let k: i64 = pub_sink(7);\n\
+             \x20   return k;\n}\n",
+        ),
+        (
+            "w8_public_try.sigil",
+            "pub fn ok(o: Option<i64>) -> Option<i64> {\n\
+             \x20   for i in 0..3 {\n\
+             \x20       let v: i64 = o?;\n\
+             \x20   }\n\
+             \x20   let k: i64 = pub_sink(7);\n\
+             \x20   return Some(k);\n}\n",
+        ),
+    ] {
+        let source = format!("module sigil;\n{PUB_SINK}{body}");
+        assert_eq!(
+            code_set(name, &source),
+            Vec::<String>::new(),
+            "{name}: must compile\n--- source ---\n{source}"
+        );
+    }
 }

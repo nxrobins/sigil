@@ -1,0 +1,564 @@
+import Guests
+import ResultCarrier.Audit
+open Fallible ResultCarrier
+set_option maxRecDepth 16384
+set_option maxHeartbeats 5000000
+def recorded := "sha256:2a70ecf5dd6c5bce60b0a93e7036a9d9c657d9a8586bc3d09e196cb91018d7c0"
+def libraryFirst_0 : Mask := ⟨false,false,false,false⟩
+def libraryFirst_0Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 0]
+theorem libraryFirst_0_accepted :
+    accepts .libraryFirst libraryFirst_0 recorded [0, 0, 1, 1438, 1486, 0] libraryFirst_0Typed libraryFirst_0Typed
+      [205, 205, 205, 205] [205, 205, 205, 205] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_0_linked :
+    translate .libraryFirst libraryFirst_0 libraryFirst_0Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_0 libraryFirst_0Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_0_accepted).1, (translated libraryFirst_0_accepted).2.1⟩
+theorem libraryFirst_0_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_0 libraryFirstNew xs b n :=
+  contract libraryFirst_0_accepted xs h b n
+#print axioms libraryFirst_0_accepted
+#print axioms libraryFirst_0_linked
+#print axioms libraryFirst_0_result
+def toolFirst_0 : Mask := ⟨false,false,false,false⟩
+def toolFirst_0Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 0]
+theorem toolFirst_0_accepted :
+    accepts .toolFirst toolFirst_0 recorded [1, 5, 6, 1438, 1486, 0] toolFirst_0Typed toolFirst_0Typed
+      [205, 205, 205, 205] [205, 205, 205, 205] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_0_linked :
+    translate .toolFirst toolFirst_0 toolFirst_0Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_0 toolFirst_0Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_0_accepted).1, (translated toolFirst_0_accepted).2.1⟩
+theorem toolFirst_0_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_0 toolFirstNew xs b n :=
+  contract toolFirst_0_accepted xs h b n
+#print axioms toolFirst_0_accepted
+#print axioms toolFirst_0_linked
+#print axioms toolFirst_0_result
+def libraryFirst_1 : Mask := ⟨true,false,false,false⟩
+def libraryFirst_1Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 1, 1, 0, 2]
+theorem libraryFirst_1_accepted :
+    accepts .libraryFirst libraryFirst_1 recorded [0, 0, 1, 1438, 1486, 1, 1, 0, 1] libraryFirst_1Typed libraryFirst_1Typed
+      [206, 205, 205, 205] [206, 205, 205, 205] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_1_linked :
+    translate .libraryFirst libraryFirst_1 libraryFirst_1Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_1 libraryFirst_1Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_1_accepted).1, (translated libraryFirst_1_accepted).2.1⟩
+theorem libraryFirst_1_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_1 libraryFirstNew xs b n :=
+  contract libraryFirst_1_accepted xs h b n
+#print axioms libraryFirst_1_accepted
+#print axioms libraryFirst_1_linked
+#print axioms libraryFirst_1_result
+def toolFirst_1 : Mask := ⟨true,false,false,false⟩
+def toolFirst_1Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 1, 1, 0, 2]
+theorem toolFirst_1_accepted :
+    accepts .toolFirst toolFirst_1 recorded [1, 5, 6, 1438, 1486, 1, 1, 0, 1] toolFirst_1Typed toolFirst_1Typed
+      [206, 205, 205, 205] [206, 205, 205, 205] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_1_linked :
+    translate .toolFirst toolFirst_1 toolFirst_1Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_1 toolFirst_1Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_1_accepted).1, (translated toolFirst_1_accepted).2.1⟩
+theorem toolFirst_1_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_1 toolFirstNew xs b n :=
+  contract toolFirst_1_accepted xs h b n
+#print axioms toolFirst_1_accepted
+#print axioms toolFirst_1_linked
+#print axioms toolFirst_1_result
+def libraryFirst_2 : Mask := ⟨false,true,false,false⟩
+def libraryFirst_2Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 1, 1, 0, 3]
+theorem libraryFirst_2_accepted :
+    accepts .libraryFirst libraryFirst_2 recorded [0, 0, 1, 1438, 1486, 1, 1, 0, 1] libraryFirst_2Typed libraryFirst_2Typed
+      [205, 206, 205, 205] [205, 206, 205, 205] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_2_linked :
+    translate .libraryFirst libraryFirst_2 libraryFirst_2Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_2 libraryFirst_2Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_2_accepted).1, (translated libraryFirst_2_accepted).2.1⟩
+theorem libraryFirst_2_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_2 libraryFirstNew xs b n :=
+  contract libraryFirst_2_accepted xs h b n
+#print axioms libraryFirst_2_accepted
+#print axioms libraryFirst_2_linked
+#print axioms libraryFirst_2_result
+def toolFirst_2 : Mask := ⟨false,true,false,false⟩
+def toolFirst_2Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 1, 1, 0, 3]
+theorem toolFirst_2_accepted :
+    accepts .toolFirst toolFirst_2 recorded [1, 5, 6, 1438, 1486, 1, 1, 0, 1] toolFirst_2Typed toolFirst_2Typed
+      [205, 206, 205, 205] [205, 206, 205, 205] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_2_linked :
+    translate .toolFirst toolFirst_2 toolFirst_2Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_2 toolFirst_2Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_2_accepted).1, (translated toolFirst_2_accepted).2.1⟩
+theorem toolFirst_2_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_2 toolFirstNew xs b n :=
+  contract toolFirst_2_accepted xs h b n
+#print axioms toolFirst_2_accepted
+#print axioms toolFirst_2_linked
+#print axioms toolFirst_2_result
+def libraryFirst_3 : Mask := ⟨true,true,false,false⟩
+def libraryFirst_3Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 1, 1, 0, 2]
+theorem libraryFirst_3_accepted :
+    accepts .libraryFirst libraryFirst_3 recorded [0, 0, 1, 1438, 1486, 1, 1, 0, 1] libraryFirst_3Typed libraryFirst_3Typed
+      [206, 206, 205, 205] [206, 206, 205, 205] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_3_linked :
+    translate .libraryFirst libraryFirst_3 libraryFirst_3Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_3 libraryFirst_3Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_3_accepted).1, (translated libraryFirst_3_accepted).2.1⟩
+theorem libraryFirst_3_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_3 libraryFirstNew xs b n :=
+  contract libraryFirst_3_accepted xs h b n
+#print axioms libraryFirst_3_accepted
+#print axioms libraryFirst_3_linked
+#print axioms libraryFirst_3_result
+def toolFirst_3 : Mask := ⟨true,true,false,false⟩
+def toolFirst_3Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 1, 1, 0, 2]
+theorem toolFirst_3_accepted :
+    accepts .toolFirst toolFirst_3 recorded [1, 5, 6, 1438, 1486, 1, 1, 0, 1] toolFirst_3Typed toolFirst_3Typed
+      [206, 206, 205, 205] [206, 206, 205, 205] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_3_linked :
+    translate .toolFirst toolFirst_3 toolFirst_3Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_3 toolFirst_3Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_3_accepted).1, (translated toolFirst_3_accepted).2.1⟩
+theorem toolFirst_3_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_3 toolFirstNew xs b n :=
+  contract toolFirst_3_accepted xs h b n
+#print axioms toolFirst_3_accepted
+#print axioms toolFirst_3_linked
+#print axioms toolFirst_3_result
+def libraryFirst_4 : Mask := ⟨false,false,true,false⟩
+def libraryFirst_4Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 1, 0, 1, 0]
+theorem libraryFirst_4_accepted :
+    accepts .libraryFirst libraryFirst_4 recorded [0, 0, 1, 1438, 1486, 1, 0, 1, 0] libraryFirst_4Typed libraryFirst_4Typed
+      [205, 205, 206, 205] [205, 205, 206, 205] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_4_linked :
+    translate .libraryFirst libraryFirst_4 libraryFirst_4Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_4 libraryFirst_4Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_4_accepted).1, (translated libraryFirst_4_accepted).2.1⟩
+theorem libraryFirst_4_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_4 libraryFirstNew xs b n :=
+  contract libraryFirst_4_accepted xs h b n
+#print axioms libraryFirst_4_accepted
+#print axioms libraryFirst_4_linked
+#print axioms libraryFirst_4_result
+def toolFirst_4 : Mask := ⟨false,false,true,false⟩
+def toolFirst_4Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 1, 0, 1, 0]
+theorem toolFirst_4_accepted :
+    accepts .toolFirst toolFirst_4 recorded [1, 5, 6, 1438, 1486, 1, 0, 1, 0] toolFirst_4Typed toolFirst_4Typed
+      [205, 205, 206, 205] [205, 205, 206, 205] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_4_linked :
+    translate .toolFirst toolFirst_4 toolFirst_4Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_4 toolFirst_4Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_4_accepted).1, (translated toolFirst_4_accepted).2.1⟩
+theorem toolFirst_4_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_4 toolFirstNew xs b n :=
+  contract toolFirst_4_accepted xs h b n
+#print axioms toolFirst_4_accepted
+#print axioms toolFirst_4_linked
+#print axioms toolFirst_4_result
+def libraryFirst_5 : Mask := ⟨true,false,true,false⟩
+def libraryFirst_5Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem libraryFirst_5_accepted :
+    accepts .libraryFirst libraryFirst_5 recorded [0, 0, 1, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] libraryFirst_5Typed libraryFirst_5Typed
+      [206, 205, 206, 205] [206, 205, 206, 205] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_5_linked :
+    translate .libraryFirst libraryFirst_5 libraryFirst_5Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_5 libraryFirst_5Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_5_accepted).1, (translated libraryFirst_5_accepted).2.1⟩
+theorem libraryFirst_5_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_5 libraryFirstNew xs b n :=
+  contract libraryFirst_5_accepted xs h b n
+#print axioms libraryFirst_5_accepted
+#print axioms libraryFirst_5_linked
+#print axioms libraryFirst_5_result
+def toolFirst_5 : Mask := ⟨true,false,true,false⟩
+def toolFirst_5Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem toolFirst_5_accepted :
+    accepts .toolFirst toolFirst_5 recorded [1, 5, 6, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] toolFirst_5Typed toolFirst_5Typed
+      [206, 205, 206, 205] [206, 205, 206, 205] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_5_linked :
+    translate .toolFirst toolFirst_5 toolFirst_5Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_5 toolFirst_5Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_5_accepted).1, (translated toolFirst_5_accepted).2.1⟩
+theorem toolFirst_5_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_5 toolFirstNew xs b n :=
+  contract toolFirst_5_accepted xs h b n
+#print axioms toolFirst_5_accepted
+#print axioms toolFirst_5_linked
+#print axioms toolFirst_5_result
+def libraryFirst_6 : Mask := ⟨false,true,true,false⟩
+def libraryFirst_6Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 2, 1, 0, 3, 0, 1, 0]
+theorem libraryFirst_6_accepted :
+    accepts .libraryFirst libraryFirst_6 recorded [0, 0, 1, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] libraryFirst_6Typed libraryFirst_6Typed
+      [205, 206, 206, 205] [205, 206, 206, 205] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_6_linked :
+    translate .libraryFirst libraryFirst_6 libraryFirst_6Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_6 libraryFirst_6Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_6_accepted).1, (translated libraryFirst_6_accepted).2.1⟩
+theorem libraryFirst_6_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_6 libraryFirstNew xs b n :=
+  contract libraryFirst_6_accepted xs h b n
+#print axioms libraryFirst_6_accepted
+#print axioms libraryFirst_6_linked
+#print axioms libraryFirst_6_result
+def toolFirst_6 : Mask := ⟨false,true,true,false⟩
+def toolFirst_6Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 2, 1, 0, 3, 0, 1, 0]
+theorem toolFirst_6_accepted :
+    accepts .toolFirst toolFirst_6 recorded [1, 5, 6, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] toolFirst_6Typed toolFirst_6Typed
+      [205, 206, 206, 205] [205, 206, 206, 205] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_6_linked :
+    translate .toolFirst toolFirst_6 toolFirst_6Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_6 toolFirst_6Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_6_accepted).1, (translated toolFirst_6_accepted).2.1⟩
+theorem toolFirst_6_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_6 toolFirstNew xs b n :=
+  contract toolFirst_6_accepted xs h b n
+#print axioms toolFirst_6_accepted
+#print axioms toolFirst_6_linked
+#print axioms toolFirst_6_result
+def libraryFirst_7 : Mask := ⟨true,true,true,false⟩
+def libraryFirst_7Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem libraryFirst_7_accepted :
+    accepts .libraryFirst libraryFirst_7 recorded [0, 0, 1, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] libraryFirst_7Typed libraryFirst_7Typed
+      [206, 206, 206, 205] [206, 206, 206, 205] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_7_linked :
+    translate .libraryFirst libraryFirst_7 libraryFirst_7Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_7 libraryFirst_7Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_7_accepted).1, (translated libraryFirst_7_accepted).2.1⟩
+theorem libraryFirst_7_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_7 libraryFirstNew xs b n :=
+  contract libraryFirst_7_accepted xs h b n
+#print axioms libraryFirst_7_accepted
+#print axioms libraryFirst_7_linked
+#print axioms libraryFirst_7_result
+def toolFirst_7 : Mask := ⟨true,true,true,false⟩
+def toolFirst_7Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 9, 1, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem toolFirst_7_accepted :
+    accepts .toolFirst toolFirst_7 recorded [1, 5, 6, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] toolFirst_7Typed toolFirst_7Typed
+      [206, 206, 206, 205] [206, 206, 206, 205] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_7_linked :
+    translate .toolFirst toolFirst_7 toolFirst_7Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_7 toolFirst_7Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_7_accepted).1, (translated toolFirst_7_accepted).2.1⟩
+theorem toolFirst_7_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_7 toolFirstNew xs b n :=
+  contract toolFirst_7_accepted xs h b n
+#print axioms toolFirst_7_accepted
+#print axioms toolFirst_7_linked
+#print axioms toolFirst_7_result
+def libraryFirst_8 : Mask := ⟨false,false,false,true⟩
+def libraryFirst_8Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 1, 0, 1, 0]
+theorem libraryFirst_8_accepted :
+    accepts .libraryFirst libraryFirst_8 recorded [0, 0, 1, 1438, 1486, 1, 0, 1, 0] libraryFirst_8Typed libraryFirst_8Typed
+      [205, 205, 205, 206] [205, 205, 205, 206] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_8_linked :
+    translate .libraryFirst libraryFirst_8 libraryFirst_8Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_8 libraryFirst_8Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_8_accepted).1, (translated libraryFirst_8_accepted).2.1⟩
+theorem libraryFirst_8_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_8 libraryFirstNew xs b n :=
+  contract libraryFirst_8_accepted xs h b n
+#print axioms libraryFirst_8_accepted
+#print axioms libraryFirst_8_linked
+#print axioms libraryFirst_8_result
+def libraryFirst_8Prior : List Nat := [200, 0, 0, 4, 0, 1, 0, 0, 20, 1, 1, 0, 1, 0, 1, 0, 0, 21, 0, 2, 1, 2, 15, 0, 1, 0, 2, 0, 1, 1, 0, 2, 0, 1, 2, 0, 0, 1, 5, 0, 2, 0, 2, 48, 5, 1, 0, 2, 24, 1, 1, 2, 0, 1, 6, 0, 4, 1, 1, 5, 0, 14, 1, 15, 3, 12, 8, 16, 3, 0, 5, 1, 16, 3, 4, 4, 0, 21, 3, 2, 2, 0, 7, 57, 6, 6, 0, 7, 24, 6, 3, 4, 0, 3, 6, 0, 9, 2, 1, 10, 0, 14, 1, 15, 8, 12, 8, 16, 8, 0, 10, 1, 16, 8, 4, 9, 0, 21, 8, 4, 7, 0, 13, 48, 4, 12, 0, 13, 1, 14, 1, 14, 1, 15, 11, 12, 8, 16, 11, 0, 14, 1, 16, 11, 4, 12, 0, 21, 11, 3, 2, 2, 12, 0, 0, 0, 2, 0, 2, 2, 3, 0, 0, 0, 0, 1, 0, 16, 14, 1, 9, 3, 2, 1, 0, 10, 2, 3, 14, 1, 9, 5, 2, 1, 1, 10, 4, 5, 14, 1, 15, 6, 12, 4, 0, 7, 1, 16, 6, 0, 7, 3, 14, 1, 9, 10, 1, 1, 2, 0, 11, 10, 3, 9, 10, 11, 2, 8, 9, 4, 16, 6, 4, 8, 0, 21, 6, 4, 2, 0, 28, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 3, 3, 1, 0, 0, 4, 0, 0, 0, 0, 0, 3, 3, 1, 0, 0, 11, 0, 2, 0, 3, 2, 5, 2, 1, 3, 24, 2, 1, 2, 0, 1, 2, 0, 5, 4294967296, 3, 4, 0, 5, 21, 4, 2, 6, 11, 7, 0, 0, 10, 1, 2, 9, 0, 10, 11, 8, 9, 14, 1, 9, 6, 3, 2, 7, 8, 23, 4, 3, 4, 3, 17, 12, 6, 0, 3, 0, 13, 1, 7, 14, 12, 13, 24, 14, 5, 6, 7, 5, 1, 17, 11, 6, 4, 0, 22, 7, 7, 7, 0, 16, 1, 12, 15, 16, 13, 15, 11, 0, 20, 4294967296, 3, 19, 15, 20, 0, 21, 1, 2, 18, 19, 21, 21, 18, 6, 3, 17, 23, 6, 0, 3, 0, 24, 0, 7, 25, 23, 24, 24, 25, 8, 9, 10, 8, 1, 17, 22, 6, 4, 0, 22, 10, 10, 2, 0, 27, 4294967296, 3, 26, 0, 27, 21, 26, 9, 0, 22, 3, 3, 0, 20]
+theorem libraryFirst_8_early : segment .libraryFirst libraryFirst_8Prior = eager .libraryFirst := by decide +kernel
+theorem libraryFirst_8_contrast :
+    residual .libraryFirst libraryFirst_8Prior 12 = some (some (.unpaid .identity),[1,0,0,0]) :=
+  (boundary libraryFirst_8_early).2.2.2.2.1
+#print axioms libraryFirst_8_early
+#print axioms libraryFirst_8_contrast
+def toolFirst_8 : Mask := ⟨false,false,false,true⟩
+def toolFirst_8Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 1, 0, 1, 0]
+theorem toolFirst_8_accepted :
+    accepts .toolFirst toolFirst_8 recorded [1, 5, 6, 1438, 1486, 1, 0, 1, 0] toolFirst_8Typed toolFirst_8Typed
+      [205, 205, 205, 206] [205, 205, 205, 206] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_8_linked :
+    translate .toolFirst toolFirst_8 toolFirst_8Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_8 toolFirst_8Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_8_accepted).1, (translated toolFirst_8_accepted).2.1⟩
+theorem toolFirst_8_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_8 toolFirstNew xs b n :=
+  contract toolFirst_8_accepted xs h b n
+#print axioms toolFirst_8_accepted
+#print axioms toolFirst_8_linked
+#print axioms toolFirst_8_result
+def toolFirst_8Prior : List Nat := [200, 2, 1, 2, 15, 0, 1, 0, 2, 0, 1, 1, 0, 2, 0, 1, 2, 0, 0, 1, 5, 0, 2, 0, 2, 48, 5, 1, 0, 2, 24, 1, 1, 2, 0, 1, 6, 0, 4, 1, 1, 5, 0, 14, 1, 15, 3, 12, 8, 16, 3, 0, 5, 1, 16, 3, 4, 4, 0, 21, 3, 2, 2, 0, 7, 57, 6, 6, 0, 7, 24, 6, 3, 4, 0, 3, 6, 0, 9, 2, 1, 10, 0, 14, 1, 15, 8, 12, 8, 16, 8, 0, 10, 1, 16, 8, 4, 9, 0, 21, 8, 4, 7, 0, 13, 48, 4, 12, 0, 13, 1, 14, 1, 14, 1, 15, 11, 12, 8, 16, 11, 0, 14, 1, 16, 11, 4, 12, 0, 21, 11, 3, 2, 2, 12, 0, 0, 0, 2, 0, 2, 2, 3, 0, 0, 0, 0, 1, 0, 16, 14, 1, 9, 3, 0, 1, 0, 10, 2, 3, 14, 1, 9, 5, 0, 1, 1, 10, 4, 5, 14, 1, 15, 6, 12, 4, 0, 7, 1, 16, 6, 0, 7, 3, 14, 1, 9, 10, 3, 1, 2, 0, 11, 10, 3, 9, 10, 11, 2, 8, 9, 4, 16, 6, 4, 8, 0, 21, 6, 4, 2, 0, 28, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 3, 3, 1, 0, 0, 4, 0, 0, 0, 0, 0, 3, 3, 1, 0, 0, 11, 0, 2, 0, 3, 2, 5, 2, 1, 3, 24, 2, 1, 2, 0, 1, 2, 0, 5, 4294967296, 3, 4, 0, 5, 21, 4, 2, 6, 11, 7, 0, 0, 10, 1, 2, 9, 0, 10, 11, 8, 9, 14, 1, 9, 6, 1, 2, 7, 8, 23, 4, 3, 4, 3, 17, 12, 6, 0, 3, 0, 13, 1, 7, 14, 12, 13, 24, 14, 5, 6, 7, 5, 1, 17, 11, 6, 4, 0, 22, 7, 7, 7, 0, 16, 1, 12, 15, 16, 13, 15, 11, 0, 20, 4294967296, 3, 19, 15, 20, 0, 21, 1, 2, 18, 19, 21, 21, 18, 6, 3, 17, 23, 6, 0, 3, 0, 24, 0, 7, 25, 23, 24, 24, 25, 8, 9, 10, 8, 1, 17, 22, 6, 4, 0, 22, 10, 10, 2, 0, 27, 4294967296, 3, 26, 0, 27, 21, 26, 9, 0, 22, 3, 3, 0, 20, 1, 1, 0, 1, 0, 1, 0, 0, 21, 0, 0, 0, 4, 0, 1, 0, 0, 20]
+theorem toolFirst_8_early : segment .toolFirst toolFirst_8Prior = eager .toolFirst := by decide +kernel
+theorem toolFirst_8_contrast :
+    residual .toolFirst toolFirst_8Prior 12 = some (some (.unpaid .identity),[1,0,0,0]) :=
+  (boundary toolFirst_8_early).2.2.2.2.1
+#print axioms toolFirst_8_early
+#print axioms toolFirst_8_contrast
+def libraryFirst_9 : Mask := ⟨true,false,false,true⟩
+def libraryFirst_9Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem libraryFirst_9_accepted :
+    accepts .libraryFirst libraryFirst_9 recorded [0, 0, 1, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] libraryFirst_9Typed libraryFirst_9Typed
+      [206, 205, 205, 206] [206, 205, 205, 206] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_9_linked :
+    translate .libraryFirst libraryFirst_9 libraryFirst_9Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_9 libraryFirst_9Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_9_accepted).1, (translated libraryFirst_9_accepted).2.1⟩
+theorem libraryFirst_9_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_9 libraryFirstNew xs b n :=
+  contract libraryFirst_9_accepted xs h b n
+#print axioms libraryFirst_9_accepted
+#print axioms libraryFirst_9_linked
+#print axioms libraryFirst_9_result
+def toolFirst_9 : Mask := ⟨true,false,false,true⟩
+def toolFirst_9Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem toolFirst_9_accepted :
+    accepts .toolFirst toolFirst_9 recorded [1, 5, 6, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] toolFirst_9Typed toolFirst_9Typed
+      [206, 205, 205, 206] [206, 205, 205, 206] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_9_linked :
+    translate .toolFirst toolFirst_9 toolFirst_9Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_9 toolFirst_9Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_9_accepted).1, (translated toolFirst_9_accepted).2.1⟩
+theorem toolFirst_9_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_9 toolFirstNew xs b n :=
+  contract toolFirst_9_accepted xs h b n
+#print axioms toolFirst_9_accepted
+#print axioms toolFirst_9_linked
+#print axioms toolFirst_9_result
+def libraryFirst_10 : Mask := ⟨false,true,false,true⟩
+def libraryFirst_10Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 2, 1, 0, 3, 0, 1, 0]
+theorem libraryFirst_10_accepted :
+    accepts .libraryFirst libraryFirst_10 recorded [0, 0, 1, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] libraryFirst_10Typed libraryFirst_10Typed
+      [205, 206, 205, 206] [205, 206, 205, 206] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_10_linked :
+    translate .libraryFirst libraryFirst_10 libraryFirst_10Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_10 libraryFirst_10Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_10_accepted).1, (translated libraryFirst_10_accepted).2.1⟩
+theorem libraryFirst_10_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_10 libraryFirstNew xs b n :=
+  contract libraryFirst_10_accepted xs h b n
+#print axioms libraryFirst_10_accepted
+#print axioms libraryFirst_10_linked
+#print axioms libraryFirst_10_result
+def toolFirst_10 : Mask := ⟨false,true,false,true⟩
+def toolFirst_10Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 2, 1, 0, 3, 0, 1, 0]
+theorem toolFirst_10_accepted :
+    accepts .toolFirst toolFirst_10 recorded [1, 5, 6, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] toolFirst_10Typed toolFirst_10Typed
+      [205, 206, 205, 206] [205, 206, 205, 206] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_10_linked :
+    translate .toolFirst toolFirst_10 toolFirst_10Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_10 toolFirst_10Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_10_accepted).1, (translated toolFirst_10_accepted).2.1⟩
+theorem toolFirst_10_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_10 toolFirstNew xs b n :=
+  contract toolFirst_10_accepted xs h b n
+#print axioms toolFirst_10_accepted
+#print axioms toolFirst_10_linked
+#print axioms toolFirst_10_result
+def libraryFirst_11 : Mask := ⟨true,true,false,true⟩
+def libraryFirst_11Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem libraryFirst_11_accepted :
+    accepts .libraryFirst libraryFirst_11 recorded [0, 0, 1, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] libraryFirst_11Typed libraryFirst_11Typed
+      [206, 206, 205, 206] [206, 206, 205, 206] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_11_linked :
+    translate .libraryFirst libraryFirst_11 libraryFirst_11Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_11 libraryFirst_11Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_11_accepted).1, (translated libraryFirst_11_accepted).2.1⟩
+theorem libraryFirst_11_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_11 libraryFirstNew xs b n :=
+  contract libraryFirst_11_accepted xs h b n
+#print axioms libraryFirst_11_accepted
+#print axioms libraryFirst_11_linked
+#print axioms libraryFirst_11_result
+def toolFirst_11 : Mask := ⟨true,true,false,true⟩
+def toolFirst_11Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 9, 1, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem toolFirst_11_accepted :
+    accepts .toolFirst toolFirst_11 recorded [1, 5, 6, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] toolFirst_11Typed toolFirst_11Typed
+      [206, 206, 205, 206] [206, 206, 205, 206] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_11_linked :
+    translate .toolFirst toolFirst_11 toolFirst_11Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_11 toolFirst_11Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_11_accepted).1, (translated toolFirst_11_accepted).2.1⟩
+theorem toolFirst_11_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_11 toolFirstNew xs b n :=
+  contract toolFirst_11_accepted xs h b n
+#print axioms toolFirst_11_accepted
+#print axioms toolFirst_11_linked
+#print axioms toolFirst_11_result
+def libraryFirst_12 : Mask := ⟨false,false,true,true⟩
+def libraryFirst_12Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 1, 0, 1, 0]
+theorem libraryFirst_12_accepted :
+    accepts .libraryFirst libraryFirst_12 recorded [0, 0, 1, 1438, 1486, 1, 0, 1, 0] libraryFirst_12Typed libraryFirst_12Typed
+      [205, 205, 206, 206] [205, 205, 206, 206] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_12_linked :
+    translate .libraryFirst libraryFirst_12 libraryFirst_12Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_12 libraryFirst_12Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_12_accepted).1, (translated libraryFirst_12_accepted).2.1⟩
+theorem libraryFirst_12_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_12 libraryFirstNew xs b n :=
+  contract libraryFirst_12_accepted xs h b n
+#print axioms libraryFirst_12_accepted
+#print axioms libraryFirst_12_linked
+#print axioms libraryFirst_12_result
+def toolFirst_12 : Mask := ⟨false,false,true,true⟩
+def toolFirst_12Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 1, 0, 1, 0]
+theorem toolFirst_12_accepted :
+    accepts .toolFirst toolFirst_12 recorded [1, 5, 6, 1438, 1486, 1, 0, 1, 0] toolFirst_12Typed toolFirst_12Typed
+      [205, 205, 206, 206] [205, 205, 206, 206] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_12_linked :
+    translate .toolFirst toolFirst_12 toolFirst_12Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_12 toolFirst_12Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_12_accepted).1, (translated toolFirst_12_accepted).2.1⟩
+theorem toolFirst_12_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_12 toolFirstNew xs b n :=
+  contract toolFirst_12_accepted xs h b n
+#print axioms toolFirst_12_accepted
+#print axioms toolFirst_12_linked
+#print axioms toolFirst_12_result
+def libraryFirst_13 : Mask := ⟨true,false,true,true⟩
+def libraryFirst_13Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem libraryFirst_13_accepted :
+    accepts .libraryFirst libraryFirst_13 recorded [0, 0, 1, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] libraryFirst_13Typed libraryFirst_13Typed
+      [206, 205, 206, 206] [206, 205, 206, 206] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_13_linked :
+    translate .libraryFirst libraryFirst_13 libraryFirst_13Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_13 libraryFirst_13Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_13_accepted).1, (translated libraryFirst_13_accepted).2.1⟩
+theorem libraryFirst_13_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_13 libraryFirstNew xs b n :=
+  contract libraryFirst_13_accepted xs h b n
+#print axioms libraryFirst_13_accepted
+#print axioms libraryFirst_13_linked
+#print axioms libraryFirst_13_result
+def toolFirst_13 : Mask := ⟨true,false,true,true⟩
+def toolFirst_13Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 9, 0, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem toolFirst_13_accepted :
+    accepts .toolFirst toolFirst_13 recorded [1, 5, 6, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] toolFirst_13Typed toolFirst_13Typed
+      [206, 205, 206, 206] [206, 205, 206, 206] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_13_linked :
+    translate .toolFirst toolFirst_13 toolFirst_13Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_13 toolFirst_13Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_13_accepted).1, (translated toolFirst_13_accepted).2.1⟩
+theorem toolFirst_13_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_13 toolFirstNew xs b n :=
+  contract toolFirst_13_accepted xs h b n
+#print axioms toolFirst_13_accepted
+#print axioms toolFirst_13_linked
+#print axioms toolFirst_13_result
+def libraryFirst_14 : Mask := ⟨false,true,true,true⟩
+def libraryFirst_14Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 2, 1, 0, 3, 0, 1, 0]
+theorem libraryFirst_14_accepted :
+    accepts .libraryFirst libraryFirst_14 recorded [0, 0, 1, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] libraryFirst_14Typed libraryFirst_14Typed
+      [205, 206, 206, 206] [205, 206, 206, 206] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_14_linked :
+    translate .libraryFirst libraryFirst_14 libraryFirst_14Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_14 libraryFirst_14Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_14_accepted).1, (translated libraryFirst_14_accepted).2.1⟩
+theorem libraryFirst_14_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_14 libraryFirstNew xs b n :=
+  contract libraryFirst_14_accepted xs h b n
+#print axioms libraryFirst_14_accepted
+#print axioms libraryFirst_14_linked
+#print axioms libraryFirst_14_result
+def toolFirst_14 : Mask := ⟨false,true,true,true⟩
+def toolFirst_14Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 9, 0, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 2, 1, 0, 3, 0, 1, 0]
+theorem toolFirst_14_accepted :
+    accepts .toolFirst toolFirst_14 recorded [1, 5, 6, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] toolFirst_14Typed toolFirst_14Typed
+      [205, 206, 206, 206] [205, 206, 206, 206] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_14_linked :
+    translate .toolFirst toolFirst_14 toolFirst_14Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_14 toolFirst_14Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_14_accepted).1, (translated toolFirst_14_accepted).2.1⟩
+theorem toolFirst_14_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_14 toolFirstNew xs b n :=
+  contract toolFirst_14_accepted xs h b n
+#print axioms toolFirst_14_accepted
+#print axioms toolFirst_14_linked
+#print axioms toolFirst_14_result
+def libraryFirst_15 : Mask := ⟨true,true,true,true⟩
+def libraryFirst_15Typed : List Nat := [100, 0, 1, 0, 0, 2, 0, 1, 0, 1, 20, 1, 0, 0, 1, 2, 3, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem libraryFirst_15_accepted :
+    accepts .libraryFirst libraryFirst_15 recorded [0, 0, 1, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] libraryFirst_15Typed libraryFirst_15Typed
+      [206, 206, 206, 206] [206, 206, 206, 206] libraryFirstNew libraryFirstNewGuest (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_15_linked :
+    translate .libraryFirst libraryFirst_15 libraryFirst_15Typed = libraryFirstNew[0]? ∧
+    translate .libraryFirst libraryFirst_15 libraryFirst_15Typed = libraryFirstNew[1]? :=
+  ⟨(translated libraryFirst_15_accepted).1, (translated libraryFirst_15_accepted).2.1⟩
+theorem libraryFirst_15_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .libraryFirst libraryFirst_15 libraryFirstNew xs b n :=
+  contract libraryFirst_15_accepted xs h b n
+#print axioms libraryFirst_15_accepted
+#print axioms libraryFirst_15_linked
+#print axioms libraryFirst_15_result
+def toolFirst_15 : Mask := ⟨true,true,true,true⟩
+def toolFirst_15Typed : List Nat := [100, 0, 1, 1, 0, 4, 2, 0, 1, 22, 5, 1, 0, 0, 0, 48, 1, 20, 30, 1, 1, 0, 1, 0, 1, 1, 22, 6, 1, 0, 1, 0, 57, 1, 20, 30, 1, 1, 0, 1, 0, 2, 1, 20, 30, 0, 0, 1, 0, 4, 1, 0, 2, 0, 48, 3, 1, 2, 3, 21, 3, 10, 8, 2, 1, 1, 0, 21, 4, 10, 8, 2, 1, 2, 0, 20, 30, 0, 0, 1, 0, 2, 3, 8, 1, 1, 3, 0, 0, 10, 1, 4, 0, 4, 5, 6, 1, 22, 5, 1, 6, 0, 0, 2, 1, 20, 3, 1, 5, 0, 0, 4294967296, 2, 21, 7, 8, 3, 11, 1, 5, 0, 11, 2, 1, 5, 0, 0, 1, 23, 1, 7, 0, 0, 8, 3, 21, 10, 12, 0, 1, 24, 13, 1, 10, 0, 1, 8, 0, 20, 2, 3, 1, 10, 0, 0, 4294967296, 0, 1, 1, 9, 1, 20, 3, 1, 5, 0, 0, 4294967296, 1, 0, 1, 20, 1, 0, 0, 0, 5, 1, 0, 40, 2, 1, 0, 2, 0, 1, 0]
+theorem toolFirst_15_accepted :
+    accepts .toolFirst toolFirst_15 recorded [1, 5, 6, 1438, 1486, 2, 1, 0, 1, 0, 1, 0] toolFirst_15Typed toolFirst_15Typed
+      [206, 206, 206, 206] [206, 206, 206, 206] toolFirstNew toolFirstNewGuest (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_15_linked :
+    translate .toolFirst toolFirst_15 toolFirst_15Typed = toolFirstNew[0]? ∧
+    translate .toolFirst toolFirst_15 toolFirst_15Typed = toolFirstNew[1]? :=
+  ⟨(translated toolFirst_15_accepted).1, (translated toolFirst_15_accepted).2.1⟩
+theorem toolFirst_15_result (xs : Input) (h : xs.length ≤ 4096) (b n : Nat) :
+    Result .toolFirst toolFirst_15 toolFirstNew xs b n :=
+  contract toolFirst_15_accepted xs h b n
+#print axioms toolFirst_15_accepted
+#print axioms toolFirst_15_linked
+#print axioms toolFirst_15_result

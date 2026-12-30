@@ -170,24 +170,44 @@ const CENSUS: &[(&str, &str, Expect)] = &[
         "module m;\n#[ring(outer)] #[trusted]\nextern \"C\" fn ext(a: i64, a: i64) -> i64 ! { FFI, Unsafe }\nfn boot() -> i64 { return 0; }\n",
         Rejects("P002"),
     ),
-    // ── Known gaps (tracked; each will flip to Rejects when a slice lands) ─
-    // Closed by the formal gate rather than by a dedicated name-resolution
-    // pass: both duplicate methods lower to functions with the same root
-    // export name, and the CSIR v9 declaration envelope refuses a root table
-    // with duplicate names ("invalid occurrence declaration envelope:
-    // RootContract", surfaced as I013 at the module span). The duplicate can
-    // no longer compile fail-open; a source-level diagnostic with a precise
-    // span would still be an improvement (dispatch/coherence-aware dedup).
+    // A method is filed by its mangled name, `Type__method`, with the module's
+    // item names (remediation car C8, IK-1's sixth part), so two methods of
+    // one name on one type, in one impl block or two, and a method beside a
+    // function spelled like its mangled name, are refused at both definitions
+    // (N002). Until then the first two were refused only by the formal gate:
+    // both lowered to functions with one root export name, and the CSIR v9
+    // declaration envelope refused the root table (I013, at the module span);
+    // the third compiled and ran one body for both. Two blocks of one (trait,
+    // type) pair repeat each other's methods too; that repeat stays the
+    // coherence check's (T250), and the rows below hold both sides of the line:
+    // the pair is T250, not N002, and two traits' methods of one name on one
+    // type are N002.
     (
         "duplicate methods in one impl block",
         "module m;\nrecord R { a: i64 }\nimpl R {\n  fn m(self: R) -> i64 { return 1; }\n  fn m(self: R) -> i64 { return 2; }\n}\nfn boot() -> i64 { return 0; }\n",
-        Rejects("I013"),
+        Rejects("N002"),
     ),
     (
         "duplicate methods across impl blocks",
         "module m;\nrecord R { a: i64 }\nimpl R {\n  fn m(self: R) -> i64 { return 1; }\n}\nimpl R {\n  fn m(self: R) -> i64 { return 2; }\n}\nfn boot() -> i64 { return 0; }\n",
-        Rejects("I013"),
+        Rejects("N002"),
     ),
+    (
+        "a method beside a function spelled like its mangled name",
+        "module m;\nrecord R { a: i64 }\nimpl R {\n  fn m(self: R) -> i64 { return 1; }\n}\nfn R__m(r: R) -> i64 { return 2; }\nfn boot() -> i64 { return 0; }\n",
+        Rejects("N002"),
+    ),
+    (
+        "two impl blocks of one trait for one type",
+        "module m;\ntrait T { fn m(self: Self) -> i64; }\nrecord R { a: i64 }\nimpl T for R {\n  fn m(self: R) -> i64 { return 1; }\n}\nimpl T for R {\n  fn m(self: R) -> i64 { return 2; }\n}\nfn boot() -> i64 { return 0; }\n",
+        Rejects("T250"),
+    ),
+    (
+        "two traits' methods of one name on one type",
+        "module m;\ntrait A { fn m(self: Self) -> i64; }\ntrait B { fn m(self: Self) -> i64; }\nrecord R { a: i64 }\nimpl A for R {\n  fn m(self: R) -> i64 { return 1; }\n}\nimpl B for R {\n  fn m(self: R) -> i64 { return 2; }\n}\nfn boot() -> i64 { return 0; }\n",
+        Rejects("N002"),
+    ),
+    // ── Known gaps (tracked; each will flip to Rejects when a slice lands) ─
     (
         "duplicate effect operations",
         "module m;\neffect R {\n  fn get() -> i64;\n  fn get() -> i64;\n}\nfn boot() -> i64 { return 0; }\n",

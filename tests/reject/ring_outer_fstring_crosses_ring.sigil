@@ -1,0 +1,9 @@
+// R007: an f-string with a hole in an outer-ring module lowers to calls into the inner-ring stdlib string helpers, which no source call could make (issue #772); the emission gate refuses the lowered cross-ring call
+// expect-error: R007
+#[ring(outer)] #[trusted]
+module tool;
+pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 {
+    let n: i64 = 3;
+    let s: str = f"n={n}"; // MUTATION_SITE
+    return 0;
+}

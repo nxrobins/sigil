@@ -400,7 +400,17 @@ fn pin6_unproven_claim_count_is_pinned() {
     // raise it; closing a row with executable proof should lower it.
     // 4 -> 5 at the BUG-2 heap-floor landing: a fresh disclosure, not a regression — the
     // floors (claim 53) have no Lean counterpart, and the ledger now says so.
-    const PIN6_UNPROVEN_CLAIMS: usize = 5;
+    // 5 -> 6 at the lexical-generics landing (LG, 2026-11-03): a fresh disclosure — the
+    // self-hosted compiler has no module-scope model and files every instance into the first
+    // module, so two shapes production now compiles are outside what the seed can mirror until
+    // the next seed succession, and the ledger says so (§D).
+    // 6 -> 7 -> 6 at the 2026-11-10 audit (HB-01): claim 56 re-opened with its red tests (the
+    // compiler and the runtime chose a tool's entry by different rules) and closed by the fix,
+    // one rule for both and grants matched by type name.
+    // 6 -> 7 at the FG-1 landing (the 2026-11-10 audit): a fresh disclosure — the taint pass and
+    // the kernel's typed-AST graph now see `?`'s early return, but the CSIR's semantic AIR model
+    // still projects the statement as one `Project` with no return edge, and §D says so.
+    const PIN6_UNPROVEN_CLAIMS: usize = 7;
     let n = LEDGER.matches("@unproven").count();
     assert_eq!(
         n, PIN6_UNPROVEN_CLAIMS,
@@ -435,6 +445,8 @@ fn pin6_ledger_numbers_match_the_code() {
         include_str!("preserve_pins.rs"),
         include_str!("monomorph_differential.rs"),
         include_str!("soundness_contract.rs"),
+        // The SHP-0 gate owns the `SHP_*` pins (claim 54).
+        include_str!("selfhost_backend_parity.rs"),
     ];
 
     let mut unresolved = Vec::new();

@@ -386,3 +386,66 @@ fn boot() -> i64 {
         "I6: byte-identical wasm under two compiles of the reassignment path"
     );
 }
+
+// ── Self-referential nominal types (IR-01 class f) ────────────────────
+//
+// `type_is_reassignable` (and the T043 message's `classify_reassign_rejection`)
+// recursed through a record's fields and an enum's payloads with no visited
+// set, so a self- or mutually-referential type overflowed the compiler's stack
+// (SIGABRT; through `sigil-mcp`, the end of the server). A cycle adds no type
+// the first visit has not already walked, so it now ends there, after the
+// revisited type's own arguments are checked.
+
+fn exact_codes(source: &str, label: &str) -> Vec<String> {
+    let mut codes: Vec<String> = compile_named_module(format!("wall1_{label}.sigil"), source)
+        .err()
+        .map(|err| {
+            err.diagnostics()
+                .iter()
+                .map(|d| d.code().as_str().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    codes.sort();
+    codes
+}
+
+// The audit's class-f input, verbatim.
+#[test]
+fn self_referential_enum_reassignment_compiles() {
+    let source = "module m;\nenum L { Nil, Cons(i64, L) }\nfn f(x: L) -> i64 {\n    let mut y: L = x;\n    y = x;\n    return 0;\n}\n";
+    assert_eq!(exact_codes(source, "self_enum"), Vec::<String>::new());
+}
+
+// A record and an enum that refer to each other. (`Option<N>` would not do: an
+// `Option` the program never constructs is unregistered, and the walk is
+// conservative on an unknown name — non-reassignable on main too.)
+#[test]
+fn self_referential_record_reassignment_compiles() {
+    let source = "module m;\nrecord N { v: i64, next: Link }\nenum Link { End, More(N) }\nfn f(a: N, b: N) -> i64 {\n    let mut n: N = a;\n    n = b;\n    return n.v;\n}\n";
+    assert_eq!(exact_codes(source, "self_record"), Vec::<String>::new());
+}
+
+#[test]
+fn mutually_referential_enums_reassignment_compiles() {
+    let source = "module m;\nenum A { X, Y(B) }\nenum B { P, Q(A) }\nfn f(a: A, b: A) -> i64 {\n    let mut x: A = a;\n    x = b;\n    return 0;\n}\n";
+    assert_eq!(exact_codes(source, "mutual_enum"), Vec::<String>::new());
+}
+
+// A self-referential type as a `mut` actor-state field: the universe-time
+// reassignability gate (C011) now finishes and passes it, and the state-promotion
+// gate refuses the shape for its own reason (C012, a pointer-bearing element).
+#[test]
+fn self_referential_enum_as_mut_state_field_reaches_the_promotion_gate() {
+    let source = "module m;\nenum L { Nil, Cons(i64, L) }\nactor Keeper {\n    state { mut l: L }\n    init() { l = L::Nil; }\n    on Get() -> i64 { return 0; }\n}\n";
+    assert_eq!(exact_codes(source, "self_enum_state"), ["C012"]);
+}
+
+// The cycle is cut AFTER the revisited type's own fields keep being walked, so a
+// borrow reached only past the self-reference still makes the type
+// non-reassignable (and the T043 message still finds it).
+#[test]
+fn self_referential_record_holding_a_borrow_still_fires_t043() {
+    let source = "module m;\nrecord N { next: Option<N>, r: &i64 }\nfn f(a: N, b: N) -> i64 {\n    let mut n: N = a;\n    n = b;\n    return 0;\n}\n";
+    assert_eq!(exact_codes(source, "self_record_ref"), ["T043"]);
+}

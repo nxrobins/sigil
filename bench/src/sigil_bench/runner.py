@@ -185,7 +185,9 @@ def resolve_grants(
                     p = p.resolve()
                 resolved_kv.append(f"{ns}={p}")
             out[kv_key] = resolved_kv
-    for passthrough_key in ("net", "time", "random", "secret"):
+    # `caps` names capability types, not paths: dropping it would forge a capability-taking entry
+    # ungranted (R822), so it passes through with the other non-path kinds.
+    for passthrough_key in ("net", "time", "random", "secret", "caps"):
         if passthrough_key in grants:
             out[passthrough_key] = list(grants[passthrough_key])
     return out

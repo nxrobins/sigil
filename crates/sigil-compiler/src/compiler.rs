@@ -35,8 +35,8 @@ use sigil_abi::{
 };
 
 use crate::{
-    air::{self, AirFunctionKind, AirProgram},
-    ast::{ActorDef, Item, Program, Ring, TypeExpr, Visibility},
+    air::{self, AirFunctionKind, AirProgram, AirType, AirValueKind},
+    ast::{ActorDef, Item, Program, Ring, TaintLabel, TypeExpr, Visibility},
     capability::{self, CapabilityReport},
     compiler_context::CompilerContext,
     diagnostics::{CompileError, Diagnostic, codes},
@@ -50,7 +50,7 @@ use crate::{
     source::{SourceFile, SourceMap},
     span::{SourceId, Span},
     taint_check,
-    type_check::{self, Type, TypedFunctionKind, TypedProgram},
+    type_check::{self, Type, TypedFunction, TypedFunctionKind, TypedProgram},
     wasm,
 };
 
@@ -141,6 +141,12 @@ pub struct CompileResult {
     /// Fresh version-6 joint-obligation and verifier-derived taint/capability/quantity evidence
     /// from the mandatory linked Lean verifier.
     pub formal_security_report: FormalSecurityReport,
+    /// The capability type of every `tool_main` parameter after the two inputs, in parameter
+    /// order (`tool_entry_capabilities`). Empty for the canonical ABI. The host must grant
+    /// each one before the tool runs: `sigil forge --grant-cap <Type>`, bidirectionally gated
+    /// (R822); the library executors grant none, so a tool whose entry takes any is refused
+    /// there.
+    pub entry_caps: Vec<String>,
 }
 
 /// Limits applied during tool compilation to prevent resource exhaustion.
@@ -189,9 +195,215 @@ pub fn compile_tool_with_limits_and_context(
     compile_tool_with_context(source, context)
 }
 
+/// The capability types a tool's entry takes after its two inputs, in parameter order:
+/// `Ok(None)` when the compilation exports no `tool_main`, `Ok(Some(vec![]))` for the
+/// canonical ABI, and `Err` (S002) when the export is a `tool_main` the forge cannot call —
+/// fewer than two parameters, an input that is not an `i64` or `i32`, a return that is not an
+/// `i64`, or a parameter after the inputs that is not a capability — or will not run, its result
+/// declared above `@Public` ([`tool_entry_label_violation`]). The forge calls the entry
+/// with the input pointer, the input length, and one inert handle per granted capability, so
+/// this is the whole set of signatures it can call. Until 2026-10-29 only the NAME was
+/// checked (`compile_tool` took any export containing `tool_main`) and the runtime filled every
+/// parameter past the first with the input length, so an entry declaring `c: DeclassifyCT`
+/// received a handle nobody granted and declassified with it
+/// (`tests/attack/KNOWN_GAPS.md`). A single-file `sigil check` reports the list; `forge` gates it;
+/// both refuse by this one function ([`checked_tool_entry`]), so that `check` passes exactly the
+/// entries `forge` runs; `sigil-mcp`'s `sigil_check` calls it too. `sigil check --package` does
+/// not call it yet, and passes an entry every host refuses (OPEN, `tests/attack/KNOWN_GAPS.md`).
+/// The entry is the function [`tool_entry_function`] finds by the runtime's own rule.
+#[allow(clippy::result_large_err)]
+pub fn tool_entry_capabilities(
+    compilation: &Compilation,
+) -> Result<Option<Vec<String>>, Diagnostic> {
+    Ok(checked_tool_entry(compilation)?.map(|(_, caps)| caps))
+}
+
+/// The entry a host runs and the capability types it takes, after every rule a tool's entry
+/// meets: the runtime's selection ([`tool_entry_function`]), the forge entry ABI
+/// ([`entry_capability_types`]) and the label rule ([`entry_label_check`]), in that order.
+/// `Ok(None)` when no function is exported under an entry's name. `compile_tool` and
+/// [`tool_entry_capabilities`] (so a single-file `sigil check`) both go through here, so that
+/// `check` certifies exactly the entries a host runs and the two cannot disagree about one.
+#[allow(clippy::result_large_err)]
+fn checked_tool_entry(
+    compilation: &Compilation,
+) -> Result<Option<(&air::AirFunction, Vec<String>)>, Diagnostic> {
+    let Some(entry) = tool_entry_function(compilation)? else {
+        return Ok(None);
+    };
+    let caps = entry_capability_types(entry)?;
+    entry_label_check(compilation, entry)?;
+    Ok(Some((entry, caps)))
+}
+
+/// The function a tool's entry is: the AIR function whose export [`sigil_abi::select_tool_entry`]
+/// picks, the rule the runtime calls by. `Ok(None)` when no function's export names an entry.
+///
+/// The candidates are EVERY function of the compilation, both rings, exported or not: a superset
+/// of the exports of whichever module the runtime is given. Fail closed (S002) on more than one,
+/// so whenever both sides accept a module they name the same function — until 2026-11-10 the
+/// compiler took the first function whose export name contained `tool_main`, the runtime
+/// `tool__tool_main` and then the first export containing it, and a decoy declared before the
+/// entry chose what the host was asked to grant (HB-01). Fail closed (S002) as well when the one
+/// candidate is not a module function NAMED `tool_main`: the runtime sees only export names, and a
+/// function `a__tool_main` exports a name it cannot tell from a module `a`'s `tool_main`.
+#[allow(clippy::result_large_err)]
+fn tool_entry_function(compilation: &Compilation) -> Result<Option<&air::AirFunction>, Diagnostic> {
+    let functions = &compilation.air.functions;
+    let entry_export = match sigil_abi::select_tool_entry(
+        functions
+            .iter()
+            .map(|function| function.export_name.as_str()),
+    ) {
+        sigil_abi::ToolEntrySelection::Absent => return Ok(None),
+        sigil_abi::ToolEntrySelection::Unique(export) => export,
+        sigil_abi::ToolEntrySelection::Ambiguous(exports) => {
+            let second = functions
+                .iter()
+                .filter(|function| sigil_abi::is_tool_entry_export(&function.export_name))
+                .nth(1)
+                .map(|function| function.def_span);
+            return Err(Diagnostic::error(
+                codes::S002,
+                format!(
+                    "more than one function is exported under a forge entry's name ([{}]): a tool has exactly one `pub fn tool_main`, and neither the compiler nor the runtime chooses between candidates",
+                    exports.join(", ")
+                ),
+                second,
+            ));
+        }
+    };
+    let entry = functions
+        .iter()
+        .find(|function| function.export_name == entry_export)
+        .expect("select_tool_entry returns one of the export names it was given");
+    let named_tool_main = matches!(entry.kind, AirFunctionKind::ModuleFunction)
+        && entry
+            .name
+            .strip_suffix("::tool_main")
+            .is_some_and(|module| {
+                entry
+                    .export_name
+                    .strip_suffix(sigil_abi::TOOL_ENTRY_EXPORT_SUFFIX)
+                    == Some(module)
+            });
+    if !named_tool_main {
+        return Err(Diagnostic::error(
+            codes::S002,
+            format!(
+                "`{}` is exported under a forge entry's name but is not a module's `pub fn tool_main`, so it is no entry: a tool's entry is the function named `tool_main`",
+                entry.export_name
+            ),
+            Some(entry.def_span),
+        ));
+    }
+    Ok(Some(entry))
+}
+
+/// The label rule every path that runs a tool applies to its entry (decision (a) of the
+/// 2026-11-10 audit, HB-02): the entry's result is declared `@Public`, never above it and never
+/// `@Flow`. A host runs the entry with no label policy of its own: the bytes the entry returns
+/// leave as they are, so a result declared `@Secret` reached the caller with no capability, grant
+/// or declassification. A tool that holds a secret releases it with `declassify` and a capability
+/// the host grants, and returns `@Public`. Labels on the inputs are not part of the rule: an input
+/// declared `@Secret` makes the checker stricter inside the tool and lets nothing out. `None` for a
+/// Public result, else the reason. Applied through [`checked_tool_entry`] (so by `compile_tool`,
+/// hence `sigil forge`, `sigil-mcp`'s forge and `sigil-serve`, and by a single-file
+/// `sigil check` and `sigil-mcp`'s `sigil_check`) and by `sigil run --package` (R800), which
+/// applied it alone until 2026-11-10. Not yet by `sigil check --package`, which passes such an
+/// entry (OPEN, `tests/attack/KNOWN_GAPS.md`).
+pub fn tool_entry_label_violation(entry: &TypedFunction) -> Option<String> {
+    if entry.ret_flow {
+        return Some("its result is declared `@Flow`".to_owned());
+    }
+    if entry.ret_taint != TaintLabel::Public {
+        return Some(format!("its result is declared `@{:?}`", entry.ret_taint));
+    }
+    None
+}
+
+/// [`tool_entry_label_violation`] on the typed declaration of the AIR entry, as the S002 every
+/// path that certifies or runs a tool answers. Fails closed: an entry whose typed declaration
+/// cannot be found is refused as well, never treated as Public.
+#[allow(clippy::result_large_err)]
+fn entry_label_check(
+    compilation: &Compilation,
+    entry: &air::AirFunction,
+) -> Result<(), Diagnostic> {
+    let violation = match compilation
+        .typed
+        .modules
+        .iter()
+        .flat_map(|module| &module.functions)
+        .find(|function| function.export_name == entry.export_name)
+    {
+        Some(typed) => tool_entry_label_violation(typed),
+        None => Some("its typed declaration was not found".to_owned()),
+    };
+    match violation {
+        None => Ok(()),
+        Some(reason) => Err(Diagnostic::error(
+            codes::S002,
+            format!(
+                "`tool_main` is not the forge entry ABI: {reason}, above `@Public`; every host hands the entry's result to its caller with no label policy of its own, so a tool's entry is declared at `@Public` (lower a secret with `declassify` and a capability the host grants instead)"
+            ),
+            Some(entry.def_span),
+        )),
+    }
+}
+
+/// The entry ABI check of [`tool_entry_capabilities`] on the entry [`tool_entry_function`] found.
+#[allow(clippy::result_large_err)]
+fn entry_capability_types(entry: &air::AirFunction) -> Result<Vec<String>, Diagnostic> {
+    let not_the_abi = |reason: String| {
+        Diagnostic::error(
+            codes::S002,
+            format!(
+                "`tool_main` is not the forge entry ABI: {reason}; expected `pub fn tool_main(input_ptr: i64, input_len: i64) -> i64` (the inputs may be `i32`), with capability-typed parameters after the inputs only, each granted by the host (`sigil forge --grant-cap <Type>`)"
+            ),
+            Some(entry.def_span),
+        )
+    };
+    if entry.params.len() < 2 {
+        return Err(not_the_abi(format!(
+            "it takes {} parameter(s), not the input pointer and the input length",
+            entry.params.len()
+        )));
+    }
+    for (position, (_, ty)) in entry.params.iter().take(2).enumerate() {
+        if !matches!(ty, AirType::I64 | AirType::I32) {
+            return Err(not_the_abi(format!(
+                "input parameter {} is `{ty:?}`, not an integer",
+                position + 1
+            )));
+        }
+    }
+    if !matches!(entry.ret, AirType::I64) {
+        return Err(not_the_abi(format!(
+            "it returns `{:?}`, not `i64`",
+            entry.ret
+        )));
+    }
+    let mut caps = Vec::new();
+    for (position, (var, _)) in entry.params.iter().enumerate().skip(2) {
+        match entry.value_kinds.get(var) {
+            Some(AirValueKind::Cap(name)) => caps.push(name.clone()),
+            _ => {
+                let name = entry.debug_names.get(var).cloned().unwrap_or_default();
+                return Err(not_the_abi(format!(
+                    "parameter {} (`{name}`) is not a capability type",
+                    position + 1
+                )));
+            }
+        }
+    }
+    Ok(caps)
+}
+
 /// Compile a tool module for ephemeral (ToolForge) execution.
 ///
-/// The source must define a module with a `pub fn tool_main` export.
+/// The source must define a module with a `pub fn tool_main` export whose
+/// signature is the forge entry ABI (`tool_entry_capabilities`).
 /// Returns the compiled Wasm bytes, fuel budget, and function count.
 pub fn compile_tool(source: &str) -> Result<CompileResult, CompileError> {
     compile_tool_with_context(source, &CompilerContext::default())
@@ -206,28 +418,25 @@ pub fn compile_tool_with_context(
     let compilation = compile_module_with_context(source, context)?;
 
     // The export naming convention is `module__fn`, so tool_main in module
-    // "tool" becomes "tool__tool_main". We search for any export containing
-    // "tool_main".
-    let tool_functions = compilation
-        .air
-        .functions
-        .iter()
-        .filter(|f| f.export_name.contains("tool_main"))
-        .collect::<Vec<_>>();
-
-    if tool_functions.is_empty() {
-        return Err(CompileError::new(vec![Diagnostic::error(
-            codes::S002,
-            "tool module must export pub fn tool_main",
-            None,
-        )]));
-    }
-
-    let tool_ring = tool_functions
-        .iter()
-        .find(|f| !matches!(f.kind, AirFunctionKind::Closure))
-        .map(|f| f.ring)
-        .unwrap_or(Ring::Inner);
+    // "tool" becomes "tool__tool_main". The entry is the one function
+    // `tool_entry_function` finds by the runtime's rule (absent or ambiguous is
+    // refused, S002), its signature must be one the forge can call, and its
+    // result is declared `@Public` (decision (a), HB-02); any other is refused
+    // here, not called with made-up arguments or handed out unlabelled. The
+    // rules are `checked_tool_entry`'s, the ones a single-file `sigil check`
+    // applies. Its ring
+    // selects the module the runtime will be given.
+    let (entry_caps, tool_ring) = match checked_tool_entry(&compilation) {
+        Ok(Some((entry, caps))) => (caps, entry.ring),
+        Ok(None) => {
+            return Err(CompileError::new(vec![Diagnostic::error(
+                codes::S002,
+                "tool module must export pub fn tool_main",
+                None,
+            )]));
+        }
+        Err(diagnostic) => return Err(CompileError::new(vec![diagnostic])),
+    };
     let wasm = match tool_ring {
         Ring::Inner => &compilation.wasm_inner,
         Ring::Outer => compilation
@@ -252,6 +461,7 @@ pub fn compile_tool_with_context(
         warnings: compilation.warnings.clone(),
         solver_verified: compilation.capability_report.solver_verified,
         formal_security_report: compilation.formal_security_report,
+        entry_caps,
     })
 }
 
@@ -288,6 +498,14 @@ pub struct CompileOptions {
     /// `D >= N`; literals with `D < N` fire T199. When `None`, no
     /// build-time deadline check runs (legacy default).
     pub build_deadline: Option<i64>,
+}
+
+/// Fixed by the compiler entry point. The program, environment and any
+/// previously recorded solver verdict cannot opt an observation into reuse.
+#[derive(Clone, Copy)]
+pub(crate) enum RefinementMode {
+    Standard,
+    Fresh,
 }
 
 pub fn compile_named_module_with_options(
@@ -371,6 +589,7 @@ pub fn compile_project_with_context(
         options,
         ProjectEntryPolicy::Executable,
         context,
+        None,
     )
 }
 
@@ -393,7 +612,31 @@ pub fn compile_library_project_with_context(
     options: CompileOptions,
     context: &CompilerContext,
 ) -> Result<Compilation, CompileError> {
-    compile_project_with_policy(sources, None, options, ProjectEntryPolicy::Library, context)
+    compile_project_with_policy(
+        sources,
+        None,
+        options,
+        ProjectEntryPolicy::Library,
+        context,
+        None,
+    )
+}
+
+/// Observation only. All entry selection and security diagnostics use the
+/// ordinary executable path, including ambient dependency resolution.
+pub(crate) fn observe_compilation(
+    source: SourceFile,
+    context: &CompilerContext,
+    stages: &mut Option<crate::functional::Stages>,
+) -> Result<Compilation, CompileError> {
+    compile_project_with_policy(
+        vec![source],
+        None,
+        CompileOptions::default(),
+        ProjectEntryPolicy::Executable,
+        context,
+        Some(stages),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,6 +651,7 @@ fn compile_project_with_policy(
     options: CompileOptions,
     entry_policy: ProjectEntryPolicy,
     context: &CompilerContext,
+    stages: Option<&mut Option<crate::functional::Stages>>,
 ) -> Result<Compilation, CompileError> {
     // N10-W5S1: empty input rejection.
     if sources.is_empty() {
@@ -445,7 +689,7 @@ fn compile_project_with_policy(
     // which passes `<inline>` as the name). Every existing tool/*.sigil
     // and tests/* compiles byte-equally.
     if sources.len() == 1 {
-        return compile_source_with_options(&sources[0], options, context);
+        return compile_source_with_options(&sources[0], options, context, stages);
     }
 
     // ── Multi-file path ─────────────────────────────────────────────────
@@ -763,6 +1007,7 @@ fn compile_project_with_policy(
         Arc::new(source_map),
         options,
         context,
+        stages,
     )?;
     compilation.warnings.splice(0..0, parser_warnings_all);
     Ok(compilation)
@@ -1113,6 +1358,7 @@ fn compile_source_with_options(
     source: &SourceFile,
     options: CompileOptions,
     context: &CompilerContext,
+    stages: Option<&mut Option<crate::functional::Stages>>,
 ) -> Result<Compilation, CompileError> {
     // SourceId follow-up: build a one-entry SourceMap for the
     // single-file path. Source id = 0; every span the lexer/parser
@@ -1165,8 +1411,14 @@ fn compile_source_with_options(
         return Err(CompileError::with_sources(all, Arc::clone(&source_map)));
     }
 
-    let mut compilation =
-        compile_ast_with_options(ast, source.name().to_owned(), source_map, options, context)?;
+    let mut compilation = compile_ast_with_options(
+        ast,
+        source.name().to_owned(),
+        source_map,
+        options,
+        context,
+        stages,
+    )?;
     compilation.warnings.splice(0..0, parser_warnings);
     Ok(compilation)
 }
@@ -1183,6 +1435,7 @@ fn compile_ast_with_options(
     sources: Arc<SourceMap>,
     options: CompileOptions,
     context: &CompilerContext,
+    stages: Option<&mut Option<crate::functional::Stages>>,
 ) -> Result<Compilation, CompileError> {
     // S004: module count cap.
     if ast.modules.len() > MAX_MODULE_COUNT {
@@ -1240,8 +1493,12 @@ fn compile_ast_with_options(
 
     let to_err = |diags| CompileError::with_sources(diags, Arc::clone(&sources));
     let resolved = name_resolution::resolve(&ast).map_err(to_err)?;
-    let (mut typed, authority_registry, warnings) =
-        type_check::check_with_warnings(&resolved, &options).map_err(to_err)?;
+    let (mut typed, authority_registry, warnings) = if stages.is_some() {
+        type_check::check_with_refinements(&resolved, &options, RefinementMode::Fresh)
+    } else {
+        type_check::check_with_warnings(&resolved, &options)
+    }
+    .map_err(to_err)?;
     run_typed_security_passes(&typed).map_err(to_err)?;
     // Preserve the pre-desugar typed program for the retained v6-derived security obligations.
     // The v8 semantic prefix and v9 occurrence declarations below are projected from the resolved
@@ -1260,7 +1517,13 @@ fn compile_ast_with_options(
     effect_check::check_effect_handlers_gated(&typed).map_err(to_err)?;
     let effects_required = collect_program_effects(&typed, &ast);
     let typed_for_evidence = typed.clone();
-    let air = air::lower(&typed);
+    // IR-01: a construct the lowering cannot lower (a stdlib helper that is not in scope) is
+    // refused here with its diagnostic; it used to panic inside `air::lower`.
+    let air = air::lower_checked(&typed).map_err(to_err)?;
+    // IR-01 e: an operation the backend has no instruction for is refused here (Y002), at its
+    // source span and before any gate reads the AIR; `wasm.rs`'s binary-op panic is the
+    // unreachable backstop. The table is the emitter's own (`wasm::binary_instruction`).
+    wasm::check_encodable(&air).map_err(to_err)?;
     // Mandatory, load-bearing formal gate. The exact canonical bytes checked here are
     // fingerprinted in `FormalSecurityReport`; no environment switch or feature flag can bypass
     // this call. Defer an unsuccessful verdict until the compatibility gates below have had the
@@ -1273,7 +1536,16 @@ fn compile_ast_with_options(
     let capability_report = capability::verify(&air, &authority_registry).map_err(to_err)?;
     let ownership_report = ownership::verify(&air).map_err(to_err)?;
     let formal_security_report = formal_security_verdict.map_err(to_err)?;
+    let observed = stages.map(|slot| (slot, air.clone()));
     let (air, memory_report) = memory::lower(air);
+    if let Some((slot, a0)) = observed {
+        *slot = Some(crate::functional::Stages {
+            typed: typed_for_formal,
+            a0,
+            a1: air.clone(),
+            authority_registry,
+        });
+    }
     let (air, fuel_plan) = fuel::insert(air);
     let runtime_module = build_runtime_module(&typed, &air, fuel_plan.recommended_budget)
         .map_err(|diagnostic| to_err(vec![*diagnostic]))?;
@@ -1283,6 +1555,10 @@ fn compile_ast_with_options(
     // `Call` arm's ICE in `wasm.rs` is its unreachable backstop. Runs on the final, memory- and
     // fuel-lowered AIR (exactly what `emit` sees), so no later rewrite can reintroduce one.
     ring_check::check_air_ring_placement(&air).map_err(to_err)?;
+    // R009, on the same final AIR: an outer-ring statement that calls a host import the outer
+    // module does not have (messaging, spawn, a capability operation) is refused here, and the
+    // matching `.expect`s in `wasm.rs` are its unreachable backstop.
+    ring_check::check_air_outer_ring_imports(&air).map_err(to_err)?;
     let mut wasm_output = wasm::emit(&air);
     if let Some(requirement) = context.host_requirement() {
         wasm::append_host_profile_requirement(&mut wasm_output, requirement);
@@ -1642,6 +1918,8 @@ fn runtime_type(ty: &Type) -> Result<RuntimeTypeSpec, Box<Diagnostic>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use sigil_abi::RuntimeTypeSpec;
 
     use crate::air::{AirFunctionKind, AirStmt, AirTerminator};
@@ -1649,7 +1927,7 @@ mod tests {
 
     use super::{
         CompileLimits, compile_module, compile_named_module, compile_tool,
-        compile_tool_with_limits, runtime_type,
+        compile_tool_with_limits, runtime_type, tool_entry_capabilities, tool_entry_function,
     };
 
     #[test]
@@ -2373,10 +2651,11 @@ fn boot() -> Result<i64, str> {
 
     /// PR OptTry / N9-OptTry: `?` on `Option<T>` lowers to
     /// `AirStmt::OptionTry`, NOT `AirStmt::ResultTry`. Distinct variants
-    /// ensure the carriers' inverted tag semantics (Result is_ok=1
-    /// means Ok, Option tag=0 means Some) can't be conflated at wasm
-    /// emission time. Mirrors `compiles_result_constructors_and_try_to_air`
-    /// but asserts the dispatch routes to OptionTry exclusively.
+    /// keep each carrier reading its own tag constants at wasm emission
+    /// time (`OPTION_NONE_TAG` for Option, `RESULT_OK_TAG` for Result),
+    /// so neither can be retargeted by the other. Mirrors
+    /// `compiles_result_constructors_and_try_to_air` but asserts the
+    /// dispatch routes to OptionTry exclusively.
     #[test]
     fn compiles_option_try_to_option_try_air_variant() {
         let source = r#"
@@ -3954,9 +4233,10 @@ entry actor Main {
 
     #[test]
     fn attack_42_audit_evasion_structural() {
-        // Structural test: verify grants can only happen through the
-        // grant mechanism (no direct cross-ring calls). Outer code
-        // cannot call inner functions and vice versa without grant.
+        // Structural test: a capability is lent only through the
+        // grant mechanism, and a grant never crosses the ring boundary:
+        // outer code cannot call inner functions or vice versa, and a
+        // call made inside a grant body is no exception.
         // This is a compile-time guarantee from the ring checker.
         //
         // Note: runtime audit log verification is deferred to M4.
@@ -4016,6 +4296,271 @@ pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { FsIO, FFI, Unsafe } 
             .expect("outer tool must retain its outer certificate artifact");
         assert_eq!(&result.wasm, outer);
         assert_ne!(result.wasm_inner, *outer);
+    }
+
+    /// The forge entry ABI, both directions (`tool_entry_capabilities`): the canonical
+    /// signature and the `i32`-input form compile with no entry capabilities; capability
+    /// parameters after the inputs are listed in order, duplicates kept, because each is a
+    /// separate handle the host grants; and a `tool_main` the forge could not call — an
+    /// extra parameter that is not a capability, one input, a non-`i64` return — is S002
+    /// instead of being called with made-up arguments. Until 2026-10-29 the third form
+    /// compiled and ran: `compile_tool` selected the entry by NAME alone.
+    #[test]
+    fn tool_entry_lists_its_capability_parameters_in_order() {
+        let result = compile_tool(
+            "module tool;\ncap type DeclassifyCT {}\ncap type Declassify {}\n\
+             pub fn tool_main(input_ptr: i64, input_len: i64, c: DeclassifyCT, d: Declassify, c2: DeclassifyCT) -> i64 ! { Alloc } {\n\
+                 let s: i64 @SecretCT = load8(input_ptr);\n\
+                 let mid: i64 @Secret = declassify_ct(s + 1, c);\n\
+                 let v: i64 @Public = declassify(mid, d);\n\
+                 let mid2: i64 @Secret = declassify_ct(s + 2, c2);\n\
+                 let out: i64 = alloc(1);\n\
+                 store8(out, v);\n\
+                 return out * 4294967296 + 1;\n\
+             }\n",
+        )
+        .expect("an entry taking capabilities after the inputs is the ABI");
+        assert_eq!(
+            result.entry_caps,
+            vec![
+                "DeclassifyCT".to_string(),
+                "Declassify".to_string(),
+                "DeclassifyCT".to_string()
+            ],
+            "one entry per parameter, in order, duplicates kept"
+        );
+    }
+
+    #[test]
+    fn tool_entry_without_capability_parameters_lists_none() {
+        for source in [
+            "module tool;\npub fn tool_main(input_ptr: i64, input_len: i64) -> i64 { return 0; }\n",
+            "module tool;\npub fn tool_main(input_ptr: i32, input_len: i32) -> i64 { return 0; }\n",
+        ] {
+            let result = compile_tool(source).expect("the two input forms are the ABI");
+            assert!(result.entry_caps.is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn tool_entry_the_forge_cannot_call_is_s002() {
+        let cases = [
+            (
+                "module tool;\npub fn tool_main(input_ptr: i64, input_len: i64, extra: i64) -> i64 { return extra; }\n",
+                "parameter 3 (`extra`) is not a capability type",
+            ),
+            (
+                "module tool;\npub fn tool_main(input_ptr: i64) -> i64 { return 0; }\n",
+                "it takes 1 parameter(s)",
+            ),
+            (
+                "module tool;\npub fn tool_main(input_ptr: i64, input_len: i64) -> bool { return true; }\n",
+                "it returns `Bool`",
+            ),
+            (
+                "module tool;\npub fn tool_main(input_ptr: bool, input_len: i64) -> i64 { return 0; }\n",
+                "input parameter 1 is `Bool`",
+            ),
+        ];
+        for (source, reason) in cases {
+            let err = compile_tool(source).expect_err("the forge cannot call this entry");
+            let codes: Vec<&str> = err
+                .diagnostics()
+                .iter()
+                .map(|d| d.code().as_str())
+                .collect();
+            assert_eq!(codes, vec!["S002"], "{source}");
+            let message = err.diagnostics()[0].message();
+            assert!(message.contains(reason), "{message}");
+        }
+    }
+
+    /// HB-01 (audit 2026-11-10): the entry whose capability types `entry_caps` reports is the
+    /// function NAMED `tool_main`, the export the runtime calls, never the first function whose
+    /// export name merely contains `tool_main`. Until 2026-11-10 a decoy declared before the
+    /// entry decided what `sigil check` reported and so what the host was asked to grant, while
+    /// the runtime called the real entry. The decoy declared after the entry is the control: it
+    /// never decided anything.
+    #[test]
+    fn tool_entry_is_the_function_named_tool_main_not_a_decoy_beside_it() {
+        let header = "module tool;\ncap type Declassify {}\ncap type Harmless {}\n";
+        let entry = "pub fn tool_main(input_ptr: i64, input_len: i64, d: Declassify) -> i64 { return 0; }\n";
+        let decoy = |name: &str| {
+            format!(
+                "pub fn {name}(input_ptr: i64, input_len: i64, h: Harmless) -> i64 {{ return 0; }}\n"
+            )
+        };
+        for source in [
+            format!("{header}{}{entry}", decoy("a_tool_main")),
+            format!("{header}{entry}{}", decoy("z_tool_main")),
+        ] {
+            let result = compile_tool(&source).expect("an entry beside a decoy compiles");
+            assert_eq!(
+                result.entry_caps,
+                vec!["Declassify".to_string()],
+                "the entry's own capability types: {source}"
+            );
+        }
+    }
+
+    /// HB-01: an entry that is absent or ambiguous is refused, never chosen. A function whose
+    /// name only contains `tool_main` is no entry; `tool_main` in two modules, or an entry beside
+    /// a function whose export name also ends in `__tool_main`, is two candidates; and the one
+    /// candidate that is not a module's `tool_main` is no entry either. Until 2026-11-10 each of
+    /// these compiled, and the compiler and the runtime could each pick a different function.
+    #[test]
+    fn tool_entry_absent_or_ambiguous_is_s002() {
+        let cases = [
+            "module tool;\npub fn my_tool_main_v2(input_ptr: i64, input_len: i64) -> i64 { return 0; }\n",
+            "module first;\npub fn tool_main(input_ptr: i64, input_len: i64) -> i64 { return 0; }\n\
+             module tool;\npub fn tool_main(input_ptr: i64, input_len: i64) -> i64 { return 0; }\n",
+            "module tool;\npub fn a__tool_main(input_ptr: i64, input_len: i64) -> i64 { return 0; }\n\
+             pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 { return 0; }\n",
+            "module tool;\npub fn a__tool_main(input_ptr: i64, input_len: i64) -> i64 { return 0; }\n",
+        ];
+        for source in cases {
+            let err = compile_tool(source).expect_err("no single entry: refused, not chosen");
+            let codes: Vec<&str> = err
+                .diagnostics()
+                .iter()
+                .map(|d| d.code().as_str())
+                .collect();
+            assert_eq!(codes, vec!["S002"], "{source}");
+        }
+    }
+
+    /// The function exports of a wasm module, by name.
+    fn wasm_function_exports(wasm: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+            if let wasmparser::Payload::ExportSection(section) = payload.expect("valid wasm") {
+                for export in section {
+                    let export = export.expect("valid export");
+                    if export.kind == wasmparser::ExternalKind::Func {
+                        names.push(export.name.to_owned());
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    /// The function exports of `wasm` that no AIR function of the compilation is named.
+    fn exports_outside_air(air_names: &BTreeSet<&str>, wasm: &[u8]) -> Vec<String> {
+        wasm_function_exports(wasm)
+            .into_iter()
+            .filter(|name| !air_names.contains(name.as_str()))
+            .collect()
+    }
+
+    /// The premise of the one entry rule (HB-01, review round 1): the runtime selects the entry
+    /// among a module's function exports and the compiler among its AIR functions' export names,
+    /// and the two agree because every function a module exports is exported under an AIR
+    /// function's `export_name` — so the compiler's candidates are a superset of either ring's.
+    /// Pinned on a single-ring tool with a private helper, a tool beside a decoy, and the
+    /// committed two-ring fixture whose inner module comes first; for each, the runtime's
+    /// selection over the module `compile_tool` hands it is the compiler's entry. The anti-stub
+    /// plants an export the AIR does not name and requires the detector to report it.
+    #[test]
+    fn every_wasm_function_export_is_an_air_export_name() {
+        let sources = [
+            "module tool;\npub fn tool_main(input_ptr: i64, input_len: i64) -> i64 { return helper(); }\n\
+             pub fn helper() -> i64 { return hidden(); }\nfn hidden() -> i64 { return 0; }\n"
+                .to_owned(),
+            "module tool;\ncap type Declassify {}\ncap type Harmless {}\n\
+             pub fn a_tool_main(input_ptr: i64, input_len: i64, h: Harmless) -> i64 { return 0; }\n\
+             pub fn tool_main(input_ptr: i64, input_len: i64, d: Declassify) -> i64 { return 0; }\n"
+                .to_owned(),
+            include_str!("../../../tests/compile/ring_two_ring_inner_first.sigil").to_owned(),
+        ];
+        for source in &sources {
+            let compilation = compile_module(source).expect("the source compiles");
+            let air_names: BTreeSet<&str> = compilation
+                .air
+                .functions
+                .iter()
+                .map(|function| function.export_name.as_str())
+                .collect();
+            let mut modules = vec![compilation.wasm_inner.as_slice()];
+            modules.extend(compilation.wasm_outer.as_deref());
+            for wasm in &modules {
+                assert_eq!(
+                    exports_outside_air(&air_names, wasm),
+                    Vec::<String>::new(),
+                    "every function export carries an AIR export name: {source}"
+                );
+            }
+            let entry = tool_entry_function(&compilation)
+                .expect("one entry, not an ambiguous one")
+                .expect("the source has an entry")
+                .export_name
+                .clone();
+            let tool = compile_tool(source).expect("the source compiles as a tool");
+            assert_eq!(
+                sigil_abi::select_tool_entry(
+                    wasm_function_exports(&tool.wasm).iter().map(String::as_str)
+                ),
+                sigil_abi::ToolEntrySelection::Unique(entry.as_str()),
+                "the runtime's rule over the module it is given picks the compiler's entry: {source}"
+            );
+
+            // Anti-stub: an export the AIR does not name is reported, not passed over.
+            let mut planted = air_names.clone();
+            planted.remove(entry.as_str());
+            assert_eq!(
+                exports_outside_air(&planted, &tool.wasm),
+                vec![entry.clone()],
+                "the detector reports an export outside the AIR names"
+            );
+        }
+    }
+
+    /// HB-02 (audit 2026-11-10), decision (a): an entry whose result is declared above `@Public`
+    /// (`@Internal`, `@Secret`, `@SecretCT`) or `@Flow` is refused by every path that runs a tool,
+    /// with the rule `sigil run --package` already applied. A host runs the entry with no label
+    /// policy of its own, so until 2026-11-10 an entry declared `-> i64 @Secret` handed its result
+    /// to every forge host with no capability, grant or declassification. Inputs declared above
+    /// `@Public` stay accepted (the controls): they only make the checker stricter inside the tool,
+    /// which is how a tool holding a secret is written, releasing its result with `declassify`.
+    /// The bodies return 0: the refusal is about the declaration. `tool_entry_capabilities`, which
+    /// a single-file `sigil check` calls, gives the same answer on every case: that `check` passes
+    /// exactly the entries `forge` runs.
+    #[test]
+    fn a_tool_entry_declared_above_public_is_s002() {
+        for signature in [
+            "pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 @Secret",
+            "pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 @Internal",
+            "pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 @SecretCT",
+            "pub fn tool_main(input_ptr: i64 @Secret, input_len: i64 @Secret) -> i64 @Secret",
+            "pub fn tool_main(input_ptr: i64 @Flow, input_len: i64 @Flow) -> i64 @Flow",
+        ] {
+            let source = format!("module tool;\n{signature} {{ return 0; }}\n");
+            let err = compile_tool(&source).expect_err("an entry above @Public runs on no host");
+            let codes: Vec<&str> = err
+                .diagnostics()
+                .iter()
+                .map(|d| d.code().as_str())
+                .collect();
+            assert_eq!(codes, vec!["S002"], "{source}");
+            let compilation = compile_module(&source).expect("the module itself is well-typed");
+            let refused = tool_entry_capabilities(&compilation)
+                .expect_err("`check` refuses what every host refuses");
+            assert_eq!(refused.code().as_str(), "S002", "{source}");
+        }
+        for signature in [
+            "pub fn tool_main(input_ptr: i64 @Secret, input_len: i64 @Secret) -> i64",
+            "pub fn tool_main(input_ptr: i64 @Internal, input_len: i64) -> i64",
+            "pub fn tool_main(input_ptr: i64 @Flow, input_len: i64) -> i64",
+        ] {
+            let source = format!("module tool;\n{signature} {{ return 0; }}\n");
+            compile_tool(&source).expect("a Public result runs whatever its inputs are labelled");
+            let compilation = compile_module(&source).expect("the module itself is well-typed");
+            assert_eq!(
+                tool_entry_capabilities(&compilation).expect("`check` passes what forge runs"),
+                Some(Vec::new()),
+                "{source}"
+            );
+        }
     }
 
     #[test]

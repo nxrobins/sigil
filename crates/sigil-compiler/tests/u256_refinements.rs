@@ -30,6 +30,17 @@ fn u256_refinement_field_is_admitted() {
     );
 }
 
+// IR-01 class j: a refinement on a record-typed field. The declaration is T212;
+// the release build stopped there, while the debug build went on to a read of
+// the field and hit the V18 `debug_assert!` (written for a clause the gate had
+// let through) — a panic on user input. Both builds now report exactly T212.
+// The audit's class-j input, verbatim.
+#[test]
+fn record_typed_refinement_field_read_is_t212_in_every_build() {
+    let src = "module m;\nrecord N { c: i64 }\nrecord A { v: N } where v > -1\nfn f(a: A) -> i64 {\n    let n: N = a.v;\n    return 0;\n}\n";
+    assert_eq!(codes(src, "record_typed_field"), ["T212"]);
+}
+
 #[test]
 fn i256_refinement_field_rejected_t212() {
     // NC-1: u256-ONLY. i256 stays T212 — admitting it would let the unsigned range

@@ -1,0 +1,14 @@
+// Observe signed shifts and narrow masks independently of constant-time lowering.
+module tool;
+
+fn bitmask(a: i32, b: i32) -> i32 {
+    return a & b;
+}
+
+fn signed_shift(a: i64, b: i64) -> i64 {
+    return a >> b;
+}
+
+pub fn tool_main(p: i64, n: i64) -> i64 {
+    return 0;
+}

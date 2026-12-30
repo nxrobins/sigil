@@ -6,30 +6,89 @@
 //! back afterwards (best-effort: a registry error never fails the
 //! forge that already succeeded).
 
+use std::path::{Path, PathBuf};
+
 use anyhow::bail;
 use serde_json::json;
 use sigil_compiler::{
-    CompileLimits, CompilerContext, compile_tool_with_limits_and_context, source::SourceFile,
+    CompileLimits, CompilerContext, compile_tool_with_limits_and_context, diagnostics::codes,
+    source::SourceFile,
 };
 use sigil_runtime::{
-    FsGrant, HttpMethod, IoGrants, KvGrant, KvWriteGrant, NetGrant, RandomGrant, TimeGrant,
-    execute_ephemeral,
+    CapGrant, FsGrant, HttpMethod, IoGrants, KvGrant, KvWriteGrant, NetGrant, RandomGrant,
+    TimeGrant, execute_ephemeral_with_entry_caps,
 };
 
 use crate::json_envelope::{
-    Envelope, OutputFormat, compile_error_to_json, tool_error_to_diagnostic,
+    Envelope, OutputFormat, compile_error_to_json, emit_generic_error, tool_error_to_diagnostic,
 };
 
 use crate::args::{CommandKind, ForgeCommand};
 
 use crate::cert_gate::{
-    GateFailure, emit_gate_failure, gate_cert, gate_forge_grants, load_cert_file_with_policy,
-    require_solver_verified_from_env,
+    GateFailure, emit_gate_failure, gate_cert, gate_forge_caps, gate_forge_grants,
+    load_cert_file_with_policy, require_solver_verified_from_env,
 };
 
 use crate::check_run::{print_wat, wasm_to_wat_string};
 
 use crate::registry_cmd::open_registry;
+
+/// One launch of the signed, operator-selected tool. No path, profile,
+/// template, grant or certificate can be overridden by the request.
+#[cfg(all(
+    feature = "functional-pilot",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) fn required(args: &[String]) -> std::process::ExitCode {
+    use sigil_runtime::ephemeral::pilot::companion::required::{Refusal, Required, Route};
+    use std::process::ExitCode;
+
+    let run = || {
+        let [mode, config, rest @ ..] = args else {
+            return Err(Refusal::Unsupported);
+        };
+        if mode == "--provision-functional-pilot" && rest.is_empty() {
+            Required::provision(config.as_ref())?;
+            return Ok(json!({"status":"provisioned"}));
+        }
+        let [verb, fuel_flag, fuel, input_flag, input, json_flag] = rest else {
+            return Err(Refusal::Unsupported);
+        };
+        if mode != "--require-functional-pilot"
+            || verb != "forge"
+            || fuel_flag != "--fuel"
+            || json_flag != "--json"
+        {
+            return Err(Refusal::Unsupported);
+        }
+        let budget = fuel.parse::<u64>().map_err(|_| Refusal::Rejected)?;
+        let bytes = match input_flag.as_str() {
+            "--input" if input.len() <= 4096 => input.as_bytes().to_vec(),
+            "--input-hex" if input.len() <= 8192 => {
+                crate::args::decode_hex(input).ok_or(Refusal::Rejected)?
+            }
+            _ => return Err(Refusal::Rejected),
+        };
+        let tool = Required::open(config.as_ref(), Route::Forge)?;
+        let result = tool
+            .calls()
+            .execute(None, &bytes, budget, &IoGrants::none())?;
+        let output: String = result.output.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(json!({"schema_version":2,"command":"forge","status":"ok",
+            "data":{"output_hex":output,"output_bytes":result.output.len(),"fuel_consumed":result.fuel_consumed}}))
+    };
+    match run() {
+        Ok(reply) => {
+            println!("{reply}");
+            ExitCode::SUCCESS
+        }
+        Err(reason) => {
+            println!("{}", json!({"status":"error","reason":reason.code()}));
+            ExitCode::FAILURE
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Forge
@@ -110,14 +169,23 @@ pub(crate) fn run_forge(
 
     // P0: fail closed on an unverified artifact BEFORE executing it, whether or
     // not a `--cert` was supplied. `forge` compiles AND runs the tool; on a
-    // solver-off toolchain the Z3 flow-sensitive obligations (capability flow,
-    // refinement discharge) are skipped, so without this gate `sigil forge`
-    // silently executes a tool whose refinements were never checked (e.g. a
-    // `Range { lo, hi } where lo <= hi` violated by construction). We gate on
+    // solver-off toolchain the Z3 flow-sensitive capability-flow obligations are
+    // skipped (refinement contracts are decided natively since DBC-1b), so
+    // without this gate `sigil forge` silently executes a tool whose capability
+    // flow was never proved. We gate on
     // the freshly-DERIVED `compile_result.solver_verified` (unforgeable),
     // default-closed, with the `SIGIL_ALLOW_UNVERIFIED_CERT=1` override.
     if require_solver_verified_from_env() && !compile_result.solver_verified {
         return emit_gate_failure(CommandKind::Forge, fmt, GateFailure::SolverUnverified);
+    }
+
+    // The entry's capability parameters against the host's `--grant-cap`
+    // flags, both directions, cert or no cert (R822). The forge has no
+    // capability table: the handle each granted parameter receives is inert,
+    // and this gate is what a grant means — the host agreed to what the
+    // capability authorizes, a declassification above all.
+    if let Err(failure) = gate_forge_caps(&compile_result.entry_caps, &command.cap_grants) {
+        return emit_gate_failure(CommandKind::Forge, fmt, failure);
     }
 
     // Iteration 38 of Spec A + E (axis-5 seventh touch): cert gate
@@ -179,15 +247,61 @@ pub(crate) fn run_forge(
         }
     }
 
-    let grants = IoGrants {
-        fs: command
+    // Every directory a grant names resolves here, or the forge refuses to
+    // run (R800, before the tool runs): a root that does not canonicalize —
+    // `--fs ""` from an unset variable, a typo, a missing directory — is never
+    // kept raw as the grant. Until 2026-11-10 it was, and the runtime's prefix
+    // test is true of every path for the empty root, so `--fs ""` granted the
+    // whole filesystem (HB-03). The runtime refuses an empty or relative root
+    // on its own as well (`IoGrants::validate`).
+    let resolved = (|| -> anyhow::Result<(Vec<FsGrant>, Vec<KvGrant>, Vec<KvWriteGrant>)> {
+        let fs = command
             .fs_roots
             .iter()
             .map(|root| {
-                let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-                FsGrant { root: canonical }
+                Ok(FsGrant {
+                    root: canonical_grant_root("--fs", root)?,
+                })
             })
-            .collect(),
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let kv = command
+            .kv_grants
+            .iter()
+            .map(|(ns, dir)| {
+                Ok(KvGrant {
+                    namespace: ns.clone(),
+                    root: canonical_grant_root("--kv", dir)?,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let kv_write = command
+            .kv_write_grants
+            .iter()
+            .map(|(ns, dir)| {
+                Ok(KvWriteGrant {
+                    namespace: ns.clone(),
+                    root: canonical_grant_root("--kv-write", dir)?,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok((fs, kv, kv_write))
+    })();
+    let (fs, kv, kv_write) = match resolved {
+        Ok(roots) => roots,
+        Err(error) => {
+            if fmt.is_json() {
+                emit_generic_error(
+                    CommandKind::Forge.json_name(),
+                    codes::R800,
+                    format!("{error:#}"),
+                );
+            }
+            bail!("{error:#}");
+        }
+    };
+
+    let grants = IoGrants {
+        fs,
         net: command
             .net_hosts
             .iter()
@@ -196,28 +310,8 @@ pub(crate) fn run_forge(
                 methods: vec![HttpMethod::Get, HttpMethod::Post],
             })
             .collect(),
-        kv: command
-            .kv_grants
-            .iter()
-            .map(|(ns, dir)| {
-                let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-                KvGrant {
-                    namespace: ns.clone(),
-                    root: canonical,
-                }
-            })
-            .collect(),
-        kv_write: command
-            .kv_write_grants
-            .iter()
-            .map(|(ns, dir)| {
-                let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-                KvWriteGrant {
-                    namespace: ns.clone(),
-                    root: canonical,
-                }
-            })
-            .collect(),
+        kv,
+        kv_write,
         // Slot-registry addendum: deterministic Clock + Random grants.
         // Wall / Secure remain reachable via absence of the corresponding
         // flag (caller doesn't pass --frozen-time / --random-seed).
@@ -227,6 +321,18 @@ pub(crate) fn run_forge(
         random: command
             .random_seed
             .map_or_else(Vec::new, |seed| vec![RandomGrant::Seeded(seed)]),
+        // What the host granted, by type: one grant per `--grant-cap` flag,
+        // never derived from what the entry declares. The gate above matched
+        // these names against the entry's types; the runtime matches them
+        // again, by name, against the entry it calls, told the entry's types
+        // by `entry_caps` below (fail closed on any difference).
+        caps: command
+            .cap_grants
+            .iter()
+            .map(|type_name| CapGrant {
+                type_name: type_name.clone(),
+            })
+            .collect(),
         // Phase 5a-2: CLI doesn't expose fs_write grants yet.
         // Tools that need them must use sigil-mcp (bench harness) or
         // direct execute_ephemeral calls with explicit grants.
@@ -241,7 +347,13 @@ pub(crate) fn run_forge(
         .as_deref()
         .filter(|b| !b.is_empty())
         .unwrap_or(command.input.as_bytes());
-    match execute_ephemeral(&compile_result.wasm, input_bytes, command.fuel, &grants) {
+    match execute_ephemeral_with_entry_caps(
+        &compile_result.wasm,
+        input_bytes,
+        command.fuel,
+        &grants,
+        &compile_result.entry_caps,
+    ) {
         Ok(result) => {
             if fmt.is_json() {
                 emit_forge_success(command, &compile_result, &result, &label)?;
@@ -278,6 +390,27 @@ pub(crate) fn run_forge(
     Ok(())
 }
 
+/// A grant root named on the command line, canonicalized, or the reason the
+/// forge refuses to run: a path that does not resolve to an existing directory
+/// is never kept raw as a grant root (fails closed, HB-03), and a path that
+/// resolves to a file is refused too, as `sigil-serve` refuses it: a grant root
+/// names a directory.
+fn canonical_grant_root(flag: &str, root: &Path) -> anyhow::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(root).map_err(|error| {
+        anyhow::anyhow!(
+            "{flag} `{}` does not resolve to an existing directory ({error}); a grant root must name one",
+            root.display()
+        )
+    })?;
+    if !canonical.is_dir() {
+        bail!(
+            "{flag} `{}` is not a directory; a grant root must name one",
+            root.display()
+        );
+    }
+    Ok(canonical)
+}
+
 fn emit_forge_success(
     command: &ForgeCommand,
     compile_result: &sigil_compiler::CompileResult,
@@ -305,6 +438,7 @@ fn emit_forge_success(
         "output_text": output_text,
         "output_hex": output_hex,
         "template_id": command.template_id,
+        "entry_caps": compile_result.entry_caps,
     });
     if command.dump_wat {
         let wat = wasm_to_wat_string(&compile_result.wasm)?;

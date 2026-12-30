@@ -133,3 +133,82 @@ fn comma_form_still_works() {
         60
     );
 }
+
+// ── the expansion budget (IR-02, audit 2026-11-10; owner decision c) ────────
+//
+// `[elem; N]` becomes N syntax-tree nodes when it is parsed, and every later
+// pass pays for each of them: on the debug build about 9 KB of memory per
+// element, and time that grows faster than N. `let a = [0; 65535];` (59 bytes)
+// compiled for 23 s in 625 MB, and sixty-four such lines reached 9.4 GB. The
+// parser now holds a source file's array-repeat literals to a BUDGET on what
+// they expand to, charged where each count is parsed.
+
+/// A tool whose body is `literals` lets of `[elem; count]`.
+fn repeats(elem: &str, count: usize, literals: usize) -> String {
+    let body: String = (0..literals)
+        .map(|i| format!("    let a{i} = [{elem}; {count}];\n"))
+        .collect();
+    tool(&format!("{body}    return 0;"))
+}
+
+fn clean() -> Vec<String> {
+    Vec::new()
+}
+
+#[test]
+fn the_audits_literal_is_refused_where_its_count_is_parsed() {
+    // The reproduction: exactly one source diagnostic, and no 23-second
+    // compile behind it (this test finishing promptly is part of the claim).
+    assert_eq!(codes_of(&repeats("0", 65535, 1)), ["T239"]);
+    // The audit's string row: a 10,000-byte element, 65,535 times (5.1 GB).
+    let long = format!("\"{}\"", "a".repeat(10_000));
+    assert_eq!(codes_of(&repeats(&long, 65535, 1)), ["T239"]);
+}
+
+#[test]
+fn the_budget_is_4096_elements_for_one_literal() {
+    assert_eq!(codes_of(&repeats("0", 4096, 1)), clean());
+    assert_eq!(codes_of(&repeats("0", 4097, 1)), ["T239"]);
+    // The tree's own largest count, with room: sixteen times over.
+    assert_eq!(codes_of(&repeats("0", 256, 1)), clean());
+}
+
+#[test]
+fn the_budget_is_on_the_files_total_not_on_each_literal() {
+    // A cap on each literal alone bounds nothing: a file can hold thousands of
+    // them. Sixteen literals of 256 spend the budget exactly ...
+    assert_eq!(codes_of(&repeats("0", 256, 16)), clean());
+    // ... the seventeenth is refused, and the sixteen before it stand ...
+    assert_eq!(codes_of(&repeats("0", 256, 17)), ["T239"]);
+    // ... and a refused literal spends nothing, so each one past the budget is
+    // reported, once.
+    assert_eq!(codes_of(&repeats("0", 256, 20)), ["T239"; 4]);
+    // The audit's sixty-four lines: the first is refused already.
+    assert_eq!(codes_of(&repeats("0", 65535, 64)), ["T239"; 64]);
+}
+
+#[test]
+fn a_string_element_is_charged_for_its_bytes() {
+    // Each copy of a string copies its bytes, so a string element counts one
+    // plus its length: `"abcd"` is 5, and 819 of them fit where 820 do not.
+    assert_eq!(codes_of(&repeats("\"abcd\"", 819, 1)), clean());
+    assert_eq!(codes_of(&repeats("\"abcd\"", 820, 1)), ["T239"]);
+    // An empty string is one unit, like a scalar.
+    assert_eq!(codes_of(&repeats("\"\"", 4096, 1)), clean());
+    assert_eq!(codes_of(&repeats("\"\"", 4097, 1)), ["T239"]);
+    // Scalars of every kind are one unit each.
+    for elem in ["true", "1.5", "0x7f"] {
+        assert_eq!(codes_of(&repeats(elem, 4096, 1)), clean(), "{elem}");
+        assert_eq!(codes_of(&repeats(elem, 4097, 1)), ["T239"], "{elem}");
+    }
+}
+
+#[test]
+fn a_zero_count_spends_nothing() {
+    // `[0; 0]` expands to no element, however many there are.
+    let body: String = (0..5_000)
+        .map(|i| format!("    let z{i}: [i64; 0] = [0; 0];\n"))
+        .collect();
+    let src = tool(&format!("{body}    let a = [0; 4096];\n    return 0;"));
+    assert_eq!(codes_of(&src), clean());
+}

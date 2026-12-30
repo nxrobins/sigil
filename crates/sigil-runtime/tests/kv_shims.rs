@@ -47,6 +47,16 @@ impl Drop for KvDir {
     }
 }
 
+/// A path that is absolute on every platform, for a grant root that needs no directory behind
+/// it. `/data/kv` has no drive on Windows, so it is not absolute there, and a grant whose root
+/// is not absolute is refused by `IoGrants::validate` and never resolves (HB-03): a test that
+/// spells its root that way fails on Windows alone, or passes there for another reason.
+fn absolute_path(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(name);
+    assert!(path.is_absolute(), "the temp dir is not absolute: {path:?}");
+    path
+}
+
 /// Emit statements materializing `bytes` in guest memory, binding
 /// `<name>_ptr: i32`.
 fn store_buf(name: &str, bytes: &[u8]) -> String {
@@ -235,6 +245,157 @@ fn kv_put_overwrites() {
     );
 }
 
+/// Sets its flag when dropped, so a scope's stop signal is raised even while a panic unwinds.
+struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// HB-04 (audit 2026-11-10): concurrent puts of one key are each atomic, as
+/// `docs/kv-runtime-capability.md` promises ("never a torn write"). Until 2026-11-10 every writer
+/// of a key used the same temporary file, `<sha256(key)>.kv.tmp`, so two runs interleaved their
+/// bytes in it, the loser's rename failed (500), and a reader could see a value nobody put. Here
+/// eight runs put one of two values of one key twenty times each while a ninth reads it back:
+/// every put succeeds, every read is exactly one of the two values, and afterwards the directory
+/// holds the key's file and nothing else, and the key reads back as one of the two values, whole.
+/// The reader's reads are counted and must include some completed while a writer was still
+/// running: a race the reader never watched proves nothing (SC-P4). The stop signal is a drop
+/// guard, so a panicking writer fails the test instead of leaving the reader running forever, and
+/// every thread starts behind a gate the main thread holds while it spawns them: if a spawn fails,
+/// unwinding sets the stop signal and then opens the gate, so the threads already started finish
+/// instead of waiting for ones that never will (a barrier would wait forever).
+/// `a_directory_at_the_old_shared_temporary_name_does_not_block_a_put` is the deterministic twin.
+#[test]
+fn concurrent_puts_of_one_key_are_each_atomic() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = KvDir::new("concurrent_puts");
+    let put = compile_tool(&put_tool("ns", b"shared"))
+        .expect("put tool compiles")
+        .wasm;
+    let get = compile_tool(&get_tool("ns", b"shared"))
+        .expect("get tool compiles")
+        .wasm;
+    let writes = write_grants("ns", dir.path());
+    let reads = read_grants("ns", dir.path());
+    let a = vec![b'A'; 256 * 1024];
+    let b = vec![b'B'; 128 * 1024 + 7];
+    execute_ephemeral(&put, &a, FUEL, &writes).expect("the first put lands before the race");
+
+    let done = AtomicBool::new(false);
+    let reads_while_writing = AtomicUsize::new(0);
+    let writers_running = AtomicUsize::new(8);
+    let gate = std::sync::RwLock::new(());
+    let (failed_puts, bad_reads) = std::thread::scope(|scope| {
+        // Declared first, so on unwinding it drops last: after `stop_reader` has set `done`.
+        let open = gate.write().expect("the start gate");
+        let reader = scope.spawn(|| {
+            let mut bad = Vec::new();
+            drop(gate.read()); // waits for the gate; a poisoned gate opens as well
+            while !done.load(Ordering::Acquire) {
+                match execute_ephemeral(&get, b"", FUEL, &reads) {
+                    Ok(read) if read.output == a || read.output == b => {}
+                    other => bad.push(format!("{:?}", other.map(|read| read.output.len()))),
+                }
+                if writers_running.load(Ordering::Acquire) > 0 {
+                    reads_while_writing.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            bad
+        });
+        let stop_reader = SetOnDrop(&done);
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let (put, writes, gate, running) = (&put, &writes, &gate, &writers_running);
+                let value = if i % 2 == 0 { &a } else { &b };
+                scope.spawn(move || {
+                    drop(gate.read());
+                    let failed = (0..20)
+                        .filter(|_| {
+                            !matches!(
+                                execute_ephemeral(put, value, FUEL, writes),
+                                Ok(ref result) if result.output.is_empty()
+                            )
+                        })
+                        .count();
+                    running.fetch_sub(1, Ordering::Release);
+                    failed
+                })
+            })
+            .collect();
+        drop(open);
+        let failed: usize = writers
+            .into_iter()
+            .map(|writer| writer.join().expect("writer thread"))
+            .sum();
+        drop(stop_reader);
+        (failed, reader.join().expect("reader thread"))
+    });
+    assert_eq!(failed_puts, 0, "every concurrent put succeeds");
+    assert!(
+        bad_reads.is_empty(),
+        "reads that were neither value: {bad_reads:?}"
+    );
+    assert!(
+        reads_while_writing.load(Ordering::Relaxed) > 0,
+        "the reader completed no read while a writer ran: the race went unwatched"
+    );
+    let last =
+        execute_ephemeral(&get, b"", FUEL, &reads).expect("the key reads back after the race");
+    assert!(
+        last.output == a || last.output == b,
+        "the key holds one of the two values, whole ({} bytes)",
+        last.output.len()
+    );
+    let left: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("read the kv directory")
+        .map(|entry| {
+            entry
+                .expect("kv directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        left.len(),
+        1,
+        "the key's file and no temporary file: {left:?}"
+    );
+    assert!(left[0].ends_with(".kv"), "{left:?}");
+}
+
+/// HB-04's deterministic twin: until 2026-11-10 every put of a key wrote one shared temporary
+/// file, `<sha256(key)>.kv.tmp`, so a directory or an unwritable entry at that name failed every
+/// put of the key with 500 (a plain file there was overwritten, and a symlink followed). Here a
+/// directory is planted where the old code would have written. Each put now creates a
+/// temporary file of its own and never touches that name, so the put lands and reads back.
+#[test]
+fn a_directory_at_the_old_shared_temporary_name_does_not_block_a_put() {
+    use sha2::{Digest, Sha256};
+
+    let dir = KvDir::new("planted_tmp");
+    let key_hex: String = Sha256::digest(b"shared")
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::fs::create_dir(dir.path().join(format!("{key_hex}.kv.tmp")))
+        .expect("plant a directory at the old shared temporary name");
+    let grants = rw_grants("ns", dir.path());
+    assert_eq!(
+        run(&put_tool("ns", b"shared"), b"value", &grants),
+        Ok(vec![]),
+        "the put lands beside the planted directory"
+    );
+    assert_eq!(
+        run(&get_tool("ns", b"shared"), b"", &grants),
+        Ok(b"value".to_vec())
+    );
+}
+
 #[test]
 fn kv_delete_then_get() {
     let dir = KvDir::new("delete");
@@ -339,7 +500,7 @@ fn r808_kv_categories_capped() {
     let over: Vec<KvGrant> = (0..=MAX_GRANTS_PER_CATEGORY)
         .map(|i| KvGrant {
             namespace: format!("ns{i}"),
-            root: PathBuf::from("/tmp/kv"),
+            root: absolute_path("sigil_kv_capped"),
         })
         .collect();
     let grants = IoGrants {
@@ -352,7 +513,7 @@ fn r808_kv_categories_capped() {
     let over_w: Vec<KvWriteGrant> = (0..=MAX_GRANTS_PER_CATEGORY)
         .map(|i| KvWriteGrant {
             namespace: format!("ns{i}"),
-            root: PathBuf::from("/tmp/kv"),
+            root: absolute_path("sigil_kv_capped"),
         })
         .collect();
     let grants_w = IoGrants {
@@ -367,14 +528,15 @@ fn r808_kv_categories_capped() {
 
 #[test]
 fn kv_grant_root_resolution() {
-    let grants = rw_grants("ns", Path::new("/data/kv"));
+    let root = absolute_path("sigil_kv_root_resolution");
+    let grants = rw_grants("ns", &root);
     assert_eq!(
         grants.kv_read_root("ns"),
-        Some(Path::new("/data/kv")),
+        Some(root.as_path()),
         "read root resolves for granted namespace"
     );
     assert_eq!(grants.kv_read_root("other"), None, "ungranted = None");
-    assert_eq!(grants.kv_write_root("ns"), Some(Path::new("/data/kv")));
+    assert_eq!(grants.kv_write_root("ns"), Some(root.as_path()));
     assert_eq!(grants.kv_write_root("other"), None);
 }
 

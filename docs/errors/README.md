@@ -22,6 +22,11 @@ Regenerate: `SIGIL_REGEN_DOC_PAGES=1 cargo test -p sigil-compiler --test diagnos
 - [T272](T272.md) — `mint` of a non-mintable capability type
 - [T273](T273.md) — `mint` site does not hold the minting authority
 - [T277](T277.md) — `mint … for <target>` target is not a resource
+## Codegen
+
+- [Y001](Y001.md) — A construct's stdlib helper is not in scope
+- [Y002](Y002.md) — An operator has no instruction for its operands' types
+- [Y003](Y003.md) — Two instances or functions the lowering files under one name differ
 ## Effect
 
 - [E001](E001.md) — Undeclared effect required by callee
@@ -58,6 +63,7 @@ Regenerate: `SIGIL_REGEN_DOC_PAGES=1 cargo test -p sigil-compiler --test diagnos
 - [I011](I011.md) — Internal compiler error: impl method missing from generic_impl_methods
 - [I012](I012.md) — Internal compiler error: substituted_params arity mismatch with method AST
 - [I013](I013.md) — Internal compiler error: formal CSIR verification failed
+- [I014](I014.md) — Internal compiler error: refinement backends disagree
 - [R800](R800.md) — Runtime error
 - [R801](R801.md) — Fuel exhausted
 - [R802](R802.md) — Missing Wasm export
@@ -65,7 +71,7 @@ Regenerate: `SIGIL_REGEN_DOC_PAGES=1 cargo test -p sigil-compiler --test diagnos
 - [R804](R804.md) — Tool module missing `tool_main` entry point
 - [R806](R806.md) — Capability table error
 - [R807](R807.md) — Wasm validation or instantiation error
-- [R808](R808.md) — I/O grant set exceeds per-category cap
+- [R808](R808.md) — I/O grant set refused before the tool ran
 - [R809](R809.md) — Verification certificate did not validate
 - [R810](R810.md) — Certificate file unreadable, not a regular file, or over 1 MB
 - [R811](R811.md) — Certificate JSON parse failure
@@ -74,11 +80,15 @@ Regenerate: `SIGIL_REGEN_DOC_PAGES=1 cargo test -p sigil-compiler --test diagnos
 - [R814](R814.md) — WASM inner-module fingerprint mismatch
 - [R815](R815.md) — WASM outer-module fingerprint mismatch or missing
 - [R816](R816.md) — Effect set mismatch between certificate and runtime
-- [R817](R817.md) — Certificate not solver-verified (Z3 proofs did not run)
+- [R817](R817.md) — Certificate not solver-verified (Z3 capability-flow proofs did not run)
 - [R818](R818.md) — Persistent heap exhausted
 - [R819](R819.md) — Formal security report or CSIR fingerprint mismatch
 - [R820](R820.md) — Certificate provenance did not validate
 - [R821](R821.md) — Shipped WASM module could not be bound to the certificate's source
+- [R822](R822.md) — Capability grants do not match the tool entry's parameters
+- [R823](R823.md) — Request stopped by the server at a limit
+- [R824](R824.md) — Request's worker process ended without an answer
+- [R825](R825.md) — Grant request refused by the operator's grant ceiling
 ## Lexer
 
 - [L001](L001.md) — Invalid integer literal
@@ -163,25 +173,30 @@ Regenerate: `SIGIL_REGEN_DOC_PAGES=1 cargo test -p sigil-compiler --test diagnos
 - [T228](T228.md) — Method-level type parameter shadows impl-block-level type parameter
 - [T229](T229.md) — Impl block declares duplicate type parameter names
 - [T230](T230.md) — Method `self`-param type-args don't mirror impl block's type parameters
-- [T239](T239.md) — Array-type size is out of range or not an integer literal
+- [T239](T239.md) — Array size or array-repeat count is out of range, over the expansion budget, or not an integer literal
 ## Ring
 
 - [R001](R001.md) — Outer-ring code cannot own capabilities
 - [R002](R002.md) — Capability reference returned from an outer-ring function
 - [R003](R003.md) — Inner-ring code cannot call `extern` functions
-- [R004](R004.md) — Direct cross-ring call requires a grant
+- [R004](R004.md) — Call across the ring boundary
 - [R005](R005.md) — Compatibility alias for T109 ring-error sanitization
 - [R006](R006.md) — `#[trusted]` requires `#[ring(outer)]`
-- [R007](R007.md) — Monomorphized generic instance is filed in the other ring
+- [R007](R007.md) — A lowered call crosses the ring boundary
+- [R008](R008.md) — Outer-ring `extern` requires `#[trusted]`
+- [R009](R009.md) — Messaging, spawn or capability operation in outer-ring code
+- [R014](R014.md) — Actor declared in an outer-ring module
 ## SourceLimit
 
 - [S001](S001.md) — Source exceeds maximum byte size
-- [S002](S002.md) — Tool module missing `tool_main`
+- [S002](S002.md) — Tool module missing `tool_main`, or `tool_main` is not the forge entry ABI
 - [S003](S003.md) — Source must not be empty
 - [S004](S004.md) — Too many modules in compilation unit
 - [S005](S005.md) — Source byte cap exceeded
 - [S006](S006.md) — Function count cap exceeded
 - [S007](S007.md) — Nesting depth cap exceeded (expression, block, or type)
+- [S009](S009.md) — Taint analysis work budget exceeded
+- [S010](S010.md) — Taint analysis compilation work budget exceeded
 ## TypeCheck
 
 - [T040](T040.md) — Constant value type mismatch
@@ -351,3 +366,5 @@ Regenerate: `SIGIL_REGEN_DOC_PAGES=1 cargo test -p sigil-compiler --test diagnos
 - [T281](T281.md) — Unsupported reference or slice element type
 - [T282](T282.md) — Range pattern bound is not an integer literal
 - [T283](T283.md) — `tool_main` is not `pub`
+- [T284](T284.md) — Record literal does not give every declared field exactly once
+- [T285](T285.md) — Two instances, or an instance and a declared function, would share one name

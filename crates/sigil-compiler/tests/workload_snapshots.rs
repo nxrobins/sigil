@@ -4,13 +4,14 @@
 //! CapabilityWorkload** for every fixture in `cve_corpus/` and
 //! `z3_corpus/`.
 //!
-//! **Solver-gated.** Several fixtures (e.g. `z3_corpus/26_refinement_fail`)
-//! depend on Z3 to reject refinement violations. Without the `solver`
-//! feature, those checks no-op and the fixture passes type-check — a
-//! different outcome whose snapshots would conflict with the `solver`-
-//! enabled ones. The `#![cfg(feature = "solver")]` gate at the crate
-//! root keeps this test in the solver-enabled-only matrix slot, matching
-//! `cache_determinism.rs`'s precedent for the same reason.
+//! **Solver-gated.** Until DBC-1b a build without the `solver` feature
+//! decided no refinement obligation, so fixtures such as
+//! `z3_corpus/26_refinement_fail` passed type-check there and their
+//! snapshots would have conflicted with the solver build's. Both builds now
+//! decide every obligation (the native decider), so the goldens are the same
+//! in either; the `#![cfg(feature = "solver")]` gate at the crate root stays
+//! so the goldens keep one home, the solver lane, matching
+//! `cache_determinism.rs`'s precedent.
 //!
 //! ## What this catches
 //!

@@ -41,7 +41,7 @@ Every PR is one of two classes, enforced by `crates/sigil-compiler/tests/parity_
 - **The gating test lane is `cargo test --workspace --no-default-features`.** Default
   features include `solver` (needs native libz3, not present on most machines) — most
   local testing wants `--no-default-features`. The solver lane runs separately in CI with
-  a SHA256-pinned Z3 4.12.2 (see `ci.yml` for the exact install ritual if you need it).
+  a SHA256-pinned Z3 4.16.0 (see `ci.yml` for the exact install ritual if you need it).
 - **Code-shaped tokens in test files move census pins.** `soundness_contract.rs` counts
   every `[A-Z]{1,3}[0-9]{3}` token in `crates/**/tests` files — comments and strings
   included — against `docs/diagnostic-test-gaps.txt` and pinned reference counts. An
@@ -72,14 +72,23 @@ Every PR is one of two classes, enforced by `crates/sigil-compiler/tests/parity_
   byte-compare them on the Windows lane. `git diff --check` gates whitespace errors
   (the hygiene lane excludes `*.md`, `*.patch`, and `bench/fixtures/**`).
 - **Every commit needs a DCO sign-off.** The hygiene lane fails closed on one unsigned
-  commit anywhere in `main..head` — commit with `git commit -s`. Nothing local catches
-  this, and fixing it after the fact means amending every commit in the range and
-  force-pushing, so sign as you go.
+  commit anywhere in `main..head` — commit with `git commit -s`. Fixing it after the fact
+  means amending every commit in the range and force-pushing, so sign as you go; the
+  local runner below checks the range before you push.
+- **Rehearse CI locally before every push.** `python tools/ci_locally.py --tier quick`
+  executes the hygiene lane, the workflow validator and the `checks` lane's lints from the
+  workflow files themselves (so it cannot drift from CI) in about two minutes;
+  `--tier lane` runs the full `test`, `solver` and `interp-ddc` lanes, throttled. A push
+  that reds a lane costs a full hosted re-run of every lane (about 87 runner-minutes per
+  pull-request push, 345 for a merge); 26 of the 34 code reds in October 2026 were
+  catchable by the quick tier. SKIP and KNOWN-RED rows are printed, never hidden.
 - **Fixture headers**: description line first (the corpus extractor reads it as prose),
   machine expectation second (`// expect-error: T044, T088` — exact codes, comma-set).
 
 ## Commands
 
+    python tools/ci_locally.py --tier quick        # the hygiene + lint lanes, locally, before every push
+    python tools/ci_locally.py --tier lane --build-jobs 4 --test-threads 2   # every required lane, throttled
     cargo test --workspace --no-default-features   # the gating lane
     cargo test -p <crate> --no-default-features    # one crate
     cargo fmt --all && cargo clippy --workspace --all-targets --no-default-features -- -D warnings
@@ -89,9 +98,13 @@ Every PR is one of two classes, enforced by `crates/sigil-compiler/tests/parity_
 CI lanes beyond `test`: `checks` (fmt/clippy), `solver` (pinned Z3), `interp-ddc`
 (diverse double-compilation, digest-pinned), `hygiene` (python lint, DCO sign-off,
 private-identifier sweep, workflow validity, interpreter pins, selfhost ergonomics
-ratchet, whitespace), portability (macOS/Windows — parity and the compiler-side censuses run
-there too; **gated**: push-to-main, or a PR labelled `ci-portability`, which takes effect
-on that PR's next push — macOS bills at 10x and Windows at 2x), Lean.
+ratchet, whitespace), Lean. **Drafts buy no hosted minutes**: every hosted lane skips a
+draft PR until it is marked ready, so iterate on a draft with the local runner and mark it
+ready once `--tier lane` is green. **Gated lanes**: `bench-tests` and the training suites
+run on main or on a PR labelled `ci-bench` (next push); the export runtime suite on main or
+`ci-export` (at once); portability (macOS/Windows, 10x and 2x billing) lives in
+`portability.yml` and runs nightly only when main moved, on dispatch, or on `ci-portability`
+(at once).
 
 ## Map
 

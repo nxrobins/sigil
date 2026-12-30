@@ -48,21 +48,30 @@ Mirrored from the Rust constants; a disagreement fails the build. Never hand-edi
 re-measuring (SC-P1: pin the measured value, never the documented one).
 
 ```pins
-PIN_CAP0_SRC_CHARS = 1150294
-PIN_CAP0_MODULE_BYTES = 454195
-PIN_CAP0_RUNNABLE_SRC_CHARS = 1150649
-PIN_CAP0_RUNNABLE_MODULE_BYTES = 454549
-PIN_WITH_DRIVER_SRC_CHARS = 1151129
-PIN_WITH_DRIVER_MODULE_BYTES = 454894
-PIN_STAGE1_CAP0_MODULE_BYTES = 454195
-PIN_STAGE1_RUNNABLE_MODULE_BYTES = 454549
-PIN_STAGE1_WITH_DRIVER_MODULE_BYTES = 454894
+PIN_CAP0_SRC_CHARS = 1679652
+PIN_CAP0_MODULE_BYTES = 667539
+PIN_CAP0_RUNNABLE_SRC_CHARS = 1680007
+PIN_CAP0_RUNNABLE_MODULE_BYTES = 667893
+PIN_WITH_DRIVER_SRC_CHARS = 1680487
+PIN_WITH_DRIVER_MODULE_BYTES = 668238
+PIN_STAGE1_CAP0_MODULE_BYTES = 667539
+PIN_STAGE1_RUNNABLE_MODULE_BYTES = 667893
+PIN_STAGE1_WITH_DRIVER_MODULE_BYTES = 668238
 PIN_FLOOR_SRC_CHARS = 1000000
 PIN_FLOOR_MODULE_BYTES = 400000
 PIN4_KNOWN_DIVERGENCES = 0
 PIN_AXIOM_TARGETS = 1308
-PIN_DIAGNOSTIC_TEST_GAPS = 59
+PIN_DIAGNOSTIC_TEST_GAPS = 51
 PIN_STRIP_LIST_ENTRIES = 6
+SHP_KNOWN_DIVERGENCES = 0
+SHP_EXPANDED_FLOOR = 167
+SHP_IDENTICAL_FLOOR_F = 78
+SHP_IDENTICAL_FLOOR_T = 180
+SHP_IDENTICAL_FLOOR_X = 414
+SHP_CORPUS_FLOOR_F = 215
+SHP_CORPUS_FLOOR_T = 183
+SHP_CORPUS_FLOOR_X = 647
+SHP_IDENTICAL_KINDS_COUNT = 30
 ```
 
 **Prose in §B does not restate these numbers.** Claims 26 and 29 each carried a figure that had
@@ -115,8 +124,10 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
 10. **Generic-enum method monomorphization is byte-identical**, and un-covered shapes fail closed
     rather than diverging. @test:ag6_generic_enum_method_corpus and @test:ag6_generic_enum_method_no_divergence
 11. **Generic-enum instance cell sizing is byte-identical in both construct forms** (qualified and
-    bare), at width-4/width-8 and with multiple type parameters, across annotations, returns, and
-    free-call arguments. Unresolved self-host contexts fail closed.
+    bare), at width-4/width-8 and with multiple type parameters, across annotations, returns,
+    arguments of methods and non-generic free functions, and tuple elements, including a narrow
+    literal payload stored at its instance's width (SR-032). Unresolved self-host contexts fail
+    closed.
     @test:generic_unit_variant_layout_is_context_independent
     @test:ag6_6_narrow_variant_size_corpus
     @test:ag6_7_unresolved_generic_enum_contexts_fail_closed
@@ -216,14 +227,42 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
 27. **Capability sinks deliberately require the capability type's full authority mask.** Callee
     bodies do not infer or weaken that contract; a narrowed three-authority capability is rejected
     while its full-authority twin is accepted. @test:cap_sink_contract_is_deliberately_full_mask
-28. **Known unsupported self-host taint contexts reject explicitly.** Early exits in nonpublic
-    contexts, tuple lets in nonpublic contexts, guarded matches, actor/spawn boundaries,
-    closure-value taint, and unknown syntax emit `SH_TAINT_UNSUPPORTED`; the composed self-host
-    compiler treats that verdict as a taint-stage rejection. (All-public tuple lets, `break`, and
-    `continue` are SUPPORTED — the oracle desugars the first pre-taint and emits no codes for the
-    other two, so the all-public projection is exact there.)
+28. **Known unsupported self-host taint contexts reject explicitly.** A tuple let under a nonpublic pc,
+    guarded matches, actor/spawn boundaries, closure-value taint, a function naming more `alloc`
+    regions than the shadow's region mask holds, a type alias, any shape the heap-floor typing
+    cannot classify at a non-public label, a call whose callee the shadow cannot name (a `grant`
+    of a closure held in a local included) or whose summary it cannot decide while a label (an
+    effect operation's parameter label included) makes the summaries live, a region body outside
+    the scalar-only rule, a `?` on a non-public operand (production's conditional return, whose
+    sink and continuation this walk does not carry), and unknown syntax emit
+    `SH_TAINT_UNSUPPORTED`; the
+    composed self-host compiler treats that verdict as a taint-stage rejection. (Control-flow
+    joins, nonpublic early exits (since W8 also the label an exit inside a loop carries to the next
+    iteration and past the loop, and since F2 the label a `break` carries to the loop's next
+    iteration) and the M6 region model are MODELLED since SHP-5a and pinned exact
+    against the oracle on fixtures and on a generated join surface; all-public tuple lets are exact
+    because the oracle desugars them pre-taint. The `split`/`draw` quantity rule and the
+    intraprocedural heap floors are MODELLED since SHP-5c-1, the call-site summaries since
+    SHP-5c-2 and the slot intrinsics and region statements since SHP-5c-3 — a region body admitted
+    by the scalar-only rule in place of production's escape lattice — each pinned on a reject and
+    a clean twin; a closure's value is the lub of its captures and a call through a closure-typed
+    local checks every argument against Public since SHP-7a, the program-wide bound such a call
+    applies still refused while the summaries are live. Since the FG-1 review the shadow also
+    decides the two walks whose diagnostics production otherwise discards, an assignment target's
+    index walk and a `while` guard's re-evaluation at the loop head, as production does: by
+    whether the walk checked a `?`, pinned against production's code sets on both walks and on
+    their `?`-free fences.)
     @test:sh_taint_unsupported_shapes_are_explicit
     @test:boot1_unsupported_taint_shape_fails_closed
+    @test:sh_taint_region_overflow_is_explicit
+    @test:sh_taint_reject_matches_oracle
+    @test:sh_taint_accept_is_clean_both_sides
+    @test:sh_taint_program_bound_sites_refuse_only_while_live
+    @test:sh_taint_try_operand_beyond_the_refusal
+    @test:sh_taint_function_exit_inside_a_loop_matches_the_oracle
+    @test:sh_taint_try_reports_a_discarded_walk_like_production
+    @test:sh_taint_break_reaches_the_next_iteration_like_the_oracle
+    @test:joinmodel_surface_agrees_exactly
 29. **The diagnostic security surface is measured and drift-pinned.** The census distinguishes
     registration, active production references, direct test references, dedicated fixtures, and
     self-host shadows; its direct-test backlog (`PIN_DIAGNOSTIC_TEST_GAPS` codes, §A) and two
@@ -625,10 +664,12 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
     @test:taint_checker_source_has_no_release_abort_primitives
 
 45. **The production formal verifier retains bounded large-envelope coverage.** The real self-host
-    trio projects roughly a quarter-million CSIR records and must pass the exact linked Lean verifier
+    trio projects several hundred thousand CSIR records and must pass the exact linked Lean verifier
     within two fail-closed bounds that have different owners. The tight one is the isolated scaling
-    canary, `SELFHOST_TRIO_CANARY_MS` (five seconds): the `Formal verifier scaling canary` step runs
-    the canary test alone with `SIGIL_CORPUS_SCALING_CANARY` set, so its wall clock measures the
+    canary, `SELFHOST_TRIO_CANARY_MS` (seven seconds, re-baselined from five on 2026-10-04 and
+    from six on 2026-11-01 on the measured runner distribution and per-node cost its doc comment
+    records): the `Formal verifier scaling canary` step
+    runs the canary test alone with `SIGIL_CORPUS_SCALING_CANARY` set, so its wall clock measures the
     verifier and nothing else, and a malformed arming value panics rather than disarming. The wider
     one is the corpus extractor's drop bound, `VALIDATE_BUDGET_MS` (thirty seconds): it exists to
     bound a hung compile and is asserted by the same test in every lane, armed or not, because a
@@ -645,8 +686,8 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
     tail-recursive operand traversal. The canary has an
     explicit command in a required CI lane, and another test
     prevents that command or its arming line from disappearing. This is regression evidence for the measured fixture
-    and known bug classes, not an asymptotic proof or a claim that all one-million-record inputs
-    finish within five seconds.
+    and known bug classes, not an asymptotic proof or a claim that all two-million-record inputs
+    finish within seven seconds.
     @test:selfhost_trio_completes_within_validation_budget
     @test:lean_kernel_caches_whole_program_indexes_outside_inner_loops
     @test:linked_lean_indexes_large_single_function_without_nested_copying
@@ -720,14 +761,14 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
     host-boundary fence: it does not reach a row-less `handle Unsafe`, and its validator walks
     free `FnDef` items only. This is a pin on the documented design decision and those codes, not
     a claim that inner-ring effect rows are checked, and it says nothing about generic code:
-    monomorphized instances are filed under the program's first module regardless of their
-    defining module, and on `main` at `ae026aec` the check keyed on that filing, so an outer-ring
+    on `main` at `ae026aec` monomorphized instances were filed under the program's first module
+    regardless of their defining module and the check keyed on that filing, so an outer-ring
     generic escaped the check (and R001/R002) when the first module was inner-ring, and an
     inner-ring generic was checked (E001/E002) and escaped R003 when the first module was
-    outer-ring; claim 50 governs the CHECKING of generic code by the meet now (an instance is
-    still emitted in its filing module's ring, so a meet-accepted instance filed in another ring
-    than its caller is refused at emission with R007 until #768), SND-RING-001 records the
-    ring-code side, and SND-EFFECT-001 and `tests/attack/KNOWN_GAPS.md` record the closed gap.
+    outer-ring; claim 50 governs generic code by its DEFINER now (`docs/specs/lexical-generics.md`,
+    LG-4), claim 57 the resolution of generic calls and bodies (LG-1..LG-3, LG-5, LG-6),
+    SND-RING-001 records the ring-code side, and SND-EFFECT-001 and
+    `tests/attack/KNOWN_GAPS.md` record the closed gaps.
     The exemption fails open if
     an inner-ring primitive that performs a host effect is ever added without removing the skip.
     Finally, this exemption does not scope the CODE E001, only the effect checker: the type
@@ -764,13 +805,16 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
     inner-first layout (the default-ring layout) emits the same call indices as the swapped
     layout and a same-signature neighbour — a plain function or a closure — is never invoked
     in place of the named one. A lowered call whose callee sits in the other ring is never
-    emitted: R004 rejects one in source, and because a monomorphized generic instance is filed
-    under the first module (inheriting ITS ring), R004-clean source can still lower to one — the
-    AIR-level gate `ring_check::check_air_ring_placement` rejects that with R007 before
-    emission, in both layouts, and is shown silent on every correctly placed two-ring fixture
-    and firing on a planted cross-ring call. The emitter's narrated ICE is that gate's backstop,
-    reachable only from hand-built AIR. Bound: such a program is a refused compile, not an
-    emitted module (see SR-018). The static checkers decode every emitted `call` and every element
+    emitted: R004 rejects one in source, a monomorphized generic instance is filed into the first
+    module of its DEFINER's ring (`docs/specs/lexical-generics.md`, LG-5), so a same-ring generic
+    call lowers to a same-ring call in either module order and compiles, emits and RUNS, and the
+    AIR-level gate `ring_check::check_air_ring_placement` refuses with R007 whatever still
+    crosses after lowering — a lowering-inserted call (an outer-ring f-string, #772) or hand-built
+    AIR — shown silent on every two-ring fixture, the generic shape in both layouts included, and
+    firing on a planted cross-ring call. The emitter's narrated ICE is that gate's backstop.
+    (Until LG-5 the instance was filed under the first module and took ITS ring, so R004-clean
+    source lowered to a cross-ring call that the gate refused in both layouts — SR-018's bound,
+    lifted by #768.) The static checkers decode every emitted `call` and every element
     segment, and are shown rejecting the old call formula planted at the exact call site and the
     old compact table planted over the sections, both in modules the wasm validator accepts;
     the runtime witnesses cover the outer->outer, inner->inner, same-signature function,
@@ -783,8 +827,9 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
     @test:same_signature_closure_neighbour_is_not_in_the_named_closures_slot
     @test:actor_handler_calls_resolve_with_an_outer_module_first
     @test:cross_ring_call_reaching_emission_is_an_ice
-    @test:a_generic_across_the_ring_boundary_is_rejected_in_both_layouts
-    @test:the_generic_shape_returns_a_diagnostic_instead_of_panicking
+    @test:a_generic_is_emitted_into_its_definers_ring_in_both_layouts
+    @test:the_generic_shape_compiles_without_panicking_in_both_layouts
+    @test:a_generic_instance_runs_in_its_callers_ring_in_both_layouts
     @test:the_gate_is_silent_on_two_ring_programs_that_are_placed_correctly
     @test:the_gate_rejects_the_hand_built_cross_ring_air
     @test:anti_stub_old_formula_index_is_detected_although_it_validates
@@ -797,61 +842,37 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
     @test:outer_first_actor_handler_calls_the_named_inner_helper
 
 50. **A monomorphized generic instance — and any closure lambda-lifted while its body is
-    re-checked — is effect- and ring-checked under the MEET of the module that DEFINED the generic
-    and every module whose scope resolved names in the re-checked body, whatever module sorts
-    first.** The meet: exempt from the effect walk only if EVERY governing module is inner-ring;
-    `handle Unsafe` authority (E002) only if EVERY governing module is `#[trusted]`; the outer-ring
-    rules (R001/R002) if ANY governing module is outer-ring and R003 if ANY is inner-ring. That is
-    the whole rule and nothing stronger: an instance never holds a privilege some governing module
-    lacks, a generic instantiated from its OWN module gets exactly its non-generic twin's checker
-    verdict, and a generic instantiated from another module gets at most the lesser module's
-    privileges. The meet decides what the CHECKERS accept; it does not move where an instance is
-    emitted. An instance whose filing module sits in another ring than a module that calls it is
-    refused at emission with exactly R007 (the two-ring placement gate of claim 49), whatever the
-    meet decided, until instances are emitted into their governing ring
-    (issue #768 in nxrobins/sigil-dev; landed this way by the author's decision of
-    2026-10-01). Every such meet-accepted layout is pinned at two layers: the checker layer
-    (parse, resolve, type-check, ring/effect/taint, before AIR) accepts it and the pipeline
-    refuses it with exactly R007.
-    Why the definer alone is not enough: a generic body is re-checked per instantiation, and its
-    callee names do not resolve in the definer's scope — a FREE-FN instance is re-checked in the
-    CALLING module's context, and an IMPL-METHOD instance, though it takes its function sigs from
-    its definer, still falls back to the checked module's `use` scope. Instances stay FILED under
-    the first module (the self-host monomorphizer's emission-order pin; re-homing them moves the
-    certified selfhost bytes because the ambient stdlib rides along as separate modules); the walks
-    read the home recorded at instantiation (`TypedProgram::governing_context`). History, each
-    step pinned as an exact code set beside a non-generic twin or a same-layout control (SC-P4):
-    keyed on the filing module, an inner-ring first module exempted an outer-ring generic's
-    instance (an empty-row instance reaching `NetIO`, or an FFI chain behind an empty `tool_main`
-    row, compiled clean and was certified) and an outer-ring first module let an inner-ring
-    generic call an extern past R003; keyed on the name prefix (the CALLING module), an untrusted
-    module's `handle Unsafe`, bare or wrapped in a closure, passed E002 from a trusted caller;
-    keyed on the DEFINER alone, the reverse held — an inner-ring generic hid an outer caller's FFI
-    chain (certified), an untrusted outer module discharged FFI through an inner generic's `handle
-    Unsafe` (in either module order), a trusted generic's `handle Unsafe` ran an untrusted
-    caller's own same-named helper, a trusted generic impl method's `handle Unsafe` reached an
-    untrusted module through the caller's `use` scope, and an inner module reached an `extern`
-    through an outer generic. All of these reject under the meet. Behavior against main
-    `ae026aec`, where main's verdict was a filing artifact: a generic instantiated from its own
-    inner-ring module with an outer module first now passes every checker, as its twin always did
-    (main: E001/E002), and is refused at emission with exactly R007 (its instance is filed in the
-    outer ring); an outer-ring generic that declares its effect, with an inner module first, is
-    likewise checker-accepted and refused with R007 (main accepted it and miscompiled the
-    cross-ring call indices — the bug claim 49 closes); a trusted generic's `handle Unsafe`
-    instantiated from an untrusted module is now exactly E002 in every module order, including
-    the trusted-first order main accepted, whereas its non-generic twin (which resolves only in
-    its trusted module) stays accepted. Not claimed: the wasm ring an instance is EMITTED into
-    still follows the filing module (hence the R007 refusals above, #768); the ring-blind
-    second E001 emitter (`bind_and_check_effect_rows`) reads no module at all, so the meet neither
-    enables nor suppresses it (pinned, with a pure-closure control); NON-generic inner-ring code
-    stays exempt from the effect walk by design — this claim is about WHICH modules govern a
-    generic's body, not about whether the inner-ring exemption and its R003/E003/R004 fences are
-    sound; and a generic free fn is still RESOLVED program-wide by bare name, bypassing `use` and
-    R004 at every checker (a pinned known gap, `tests/attack/KNOWN_GAPS.md`) — the meet bounds what
-    such an instance may do, not whether the call is visible; end to end an inner module's call to
-    an outer generic is refused with R007 only when the instance happens to be filed in the outer
-    ring, and is accepted when the inner caller sorts first. The principled replacement (re-check a
-    free-fn instance in its definer's scope, as impl methods nearly are) is SR-019's follow-up.
+    checked — is effect- and ring-checked under its DEFINING module's ring and trust, whatever
+    module sorts first and whoever instantiates it** (`docs/specs/lexical-generics.md`, LG-4).
+    Since LG-2/LG-3 (claim 57) an instance body resolves names in its definer's scope and nowhere
+    else, so the definer is the one module whose code the body can run and the one whose
+    privileges it holds: exempt from the effect walk iff the definer is inner-ring, holding
+    `handle Unsafe` authority (E002) iff the definer is `#[trusted]`, under the outer-ring rules
+    (R001/R002) iff the definer is outer-ring and R003 iff it is inner-ring — exactly its
+    non-generic twin's checker verdict, each pinned beside that twin or a same-layout control
+    (SC-P4). The instance is also emitted in its definer's ring (LG-5, claim 49), so a program the
+    checkers accept is not refused at emission. History: on `main` at `ae026aec` the walks keyed on
+    the FILING module (`modules[0]`), so an inner-ring first module exempted an outer-ring
+    generic's instance (an empty-row instance reaching `NetIO`, or an FFI chain behind an empty
+    `tool_main` row, compiled clean and was certified) and an outer-ring first module let an
+    inner-ring generic call an extern past R003; keyed on the name prefix (the CALLING module), an
+    untrusted module's `handle Unsafe`, bare or wrapped in a closure, passed E002 from a trusted
+    caller; BUG-5b rounds 1-3 then recorded the definer plus every module whose scope the body
+    resolved names in and took their fail-closed MEET, because a free-fn body was re-checked in its
+    CALLER's scope and an impl-method body fell back to the checked module's `use` scope — which
+    rejected a trusted generic's `handle Unsafe` from an untrusted caller (bare, in a closure, and
+    in a generic method whose first instantiator was untrusted) and a trusted module's generic
+    extern wrapper instantiated by an untrusted module, where every non-generic twin was accepted
+    (SR-019); and the meet governed checking only, so a same-ring generic call behind a first module
+    of the other ring was refused at emission with R007 (#768). With the body checked at home the
+    meet is the definer and those over-rejections are gone, each pinned as an accept beside its
+    twin; the trust-laundering repros that motivated the meet stay exactly E002, because the
+    untrusted code was the definer's all along; and the R007 refusals are gone with the filing.
+    Not claimed: the ring-blind second E001 emitter (`bind_and_check_effect_rows`) reads no module
+    at all, so the definer neither enables nor suppresses it (pinned, with a pure-closure control
+    that compiles end to end); NON-generic inner-ring code stays exempt from the effect walk by
+    design — this claim is about WHICH module governs a generic's body, not about whether the
+    inner-ring exemption and its R003/E003/R004 fences are sound.
     @test:inner_first_outer_generic_fn_is_effect_checked
     @test:inner_first_outer_generic_impl_method_is_effect_checked
     @test:inner_first_outer_ffi_chain_rejects_without_certificate
@@ -860,19 +881,23 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
     @test:outer_generic_declaring_its_effect_is_accepted
     @test:use_imported_generic_is_checked_under_definer_trust
     @test:nongeneric_and_same_module_twins_prove_e002_fires
-    @test:trusted_generic_instantiated_from_untrusted_caller_is_e002
-    @test:caller_scope_helper_under_trusted_generic_handle_is_e002
-    @test:impl_method_use_scope_fallback_is_governed_by_the_meet
-    @test:inner_ring_generic_leak_is_exempt_only_when_every_governing_module_is_inner
-    @test:inner_ring_generic_handle_unsafe_is_exempt_only_when_every_governing_module_is_inner
-    @test:outer_generic_resolving_an_inner_callers_extern_is_r003
-    @test:outer_ring_cap_rules_follow_the_governing_context_for_generics
+    @test:trusted_generic_handle_unsafe_is_accepted_from_an_untrusted_caller
+    @test:trusted_generic_method_handle_unsafe_is_accepted_whoever_instantiates_it
+    @test:caller_scope_helper_never_reaches_a_generic_body
+    @test:impl_method_body_resolves_only_in_its_definers_scope
+    @test:inner_ring_generic_exemption_follows_its_definer
+    @test:inner_ring_generic_handle_unsafe_follows_its_definer
+    @test:outer_generic_cannot_reach_an_inner_callers_extern
+    @test:outer_ring_cap_rules_follow_the_definer_for_generics
     @test:closure_lifted_in_an_instance_is_checked_under_definer_trust
     @test:closure_trust_twins_prove_e002_fires_through_a_closure
-    @test:trusted_generic_closure_instantiated_from_untrusted_caller_is_e002
+    @test:trusted_generic_closure_is_accepted_from_an_untrusted_caller
     @test:review_repros_borrowing_a_trusted_modules_authority_are_e002
     @test:inner_ring_definer_accept_does_not_reach_the_ring_blind_row_check
-    @test:known_gap_generic_free_fn_call_bypasses_use_and_r004
+    @test:trusted_generic_wrapper_is_accepted_from_an_untrusted_module
+    @test:r008_call_half_holds_an_untrusted_definers_own_extern
+    @test:r008_call_half_message_names_the_definer
+    @test:ring_routing_mirror_direction_accepts_legal_generics
 
 51. **A restricted capability cannot enter a slot through an alias.** Both authority checkers key
     a slot's contents on the taking function's own AIR variable (the Z3 meet over same-variable
@@ -955,31 +980,53 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
     bound; by a closure body flowing back to its construct site (S9); by the least fixpoint of what
     every handler of an actor leaves in persistent state (S10); and by string literals and
     f-strings, which are reads of shared static data (S11). Which intrinsics read or write memory
-    is one total classification with a planted-variant census. Every switch only ever raises a
+    is one total classification with a planted-variant census; which EXPRESSIONS are typed reads is
+    `reads_typed_memory`, and since M6 ADDRESS LABEL (claim 55) the memory-free intrinsics —
+    `alloc`, `ct_eq`/`ct_select`/`ct_lt`, a width conversion, a trap — are not among them: they
+    read nothing, and their operands already carry their floors. Every switch only ever raises a
     label (fail closed), is `pub const` and measurable off, and is on as shipped except S3 (the
     pinned configuration). The floors label what a READ returns; a pointer that reaches a sink
     UNREAD — `tool_main` returning its output buffer's packed pointer, the host reading the
-    buffer — carries the M6 region taint instead, which every raw write raises for every operand
-    that is a REGIONED LOCAL (a local bound to `alloc`, or to `+`/`-` arithmetic over `alloc` calls
-    and regioned locals — `alloc(8)`, `alloc(8) + k`, `out + i`, at a `let` or a rebind; a write
-    through any other pointer expression is attributed to no region — §C HF-1), with the value,
-    address and bound
-    joined with the pc; which a callee's summary carries per parameter slot so the call site
-    taints the argument it wrote through; which a closure body flows back to its construct site;
+    buffer — carries the M6 region taint instead, which every raw write raises for every region
+    its ADDRESS may point into, at the value, address and bound joined with the pc. (Corrected,
+    round 9: this sentence used to read "for every operand that is a regioned local — a local
+    bound to `alloc`, or to `+`/`-` arithmetic over `alloc` calls and regioned locals; a write
+    through any other pointer expression is attributed to no region", the SR-027 surface. Now
+    every parameter and capture is regioned at entry; the regions of an expression are the union
+    over every operand of every kind — `out | 0`, an array element or record field read, a
+    pattern's bindings over its scrutinee, and a callee's result over its arguments plus a fresh
+    buffer exactly when the callee can return a pointer; and a pointer the function cannot
+    attribute — a raw read, a state field, an unnamed or unknown-returning callee's result, an
+    extern call's cell, a bare constant — points into the pseudo-region UNKNOWN, whose taint
+    every regioned pointer folds: address-blind, as the floors are.) The region taint is also
+    what a callee's summary carries per parameter slot so the call site taints the argument it
+    wrote through, with `writes_unregioned` for a write no region of the callee's frame could
+    name; what a closure body flows back to its construct site;
     and whose region facts are joined at every control-flow merge — loop back-edges, `if` and
-    `match` arms, block shadows — so a pointer rebound on one path is attributed to every
-    candidate region at the store. Each closed channel is pinned exact-set on both sides — the
+    `match` arms, the right operand of `&&` / `||` (an `if` arm since FG-2: it was analysed in a
+    dropped copy of the environment, losing what a callee there wrote), block shadows — so a
+    pointer rebound on one path is attributed to every candidate region at the store. Each closed channel is pinned exact-set on both sides — the
     leak as `T001`, a clean twin accepted — and the coarse rules' false positives are pinned as
     counted costs rather than hidden. What this does NOT cover is §C HF-1 and §D.
     @test:ffi_digest_read_through_predicted_address_is_t001
     @test:callee_storing_its_own_secret_through_a_returned_caller_pointer_is_t001
     @test:pointer_rebound_across_a_loop_back_edge_taints_the_returned_region_is_t001
     @test:alloc_plus_zero_bound_directly_then_stored_through_and_returned_is_t001
+    @test:secret_stored_through_the_parameter_pointer_then_returned_is_t001
+    @test:secret_stored_through_the_parameter_pointer_by_a_callee_then_returned_is_t001
+    @test:pointer_smuggled_through_an_array_element_then_stored_through_is_t001
+    @test:secret_stored_through_a_record_field_pointer_then_returned_is_t001
+    @test:secret_stored_through_a_callees_pointer_result_then_the_buffer_returned_is_t001
+    @test:secret_stored_through_the_pointer_or_zero_then_returned_is_t001
+    @test:callee_storing_a_secret_at_a_constant_address_taints_the_callers_buffer_is_t001
     @test:secret_store_read_back_through_fresh_region_is_t001
     @test:secret_raw_store_into_typed_array_read_back_via_index_is_t001
     @test:public_value_stored_at_a_secret_address_is_t001
     @test:alias_taken_before_a_secret_element_write_is_t001
     @test:callee_typed_write_of_its_own_secret_through_mut_is_t001
+    @test:short_circuit_callee_storing_a_secret_through_the_callers_buffer_is_t001
+    @test:short_circuit_callee_writing_a_secret_through_a_mut_array_is_t001
+    @test:short_circuit_callee_storing_under_a_secret_left_operand_is_t001
     @test:helper_returning_a_raw_read_after_callers_ffi_is_t001
     @test:str_from_raw_over_the_ffi_digest_is_t001
     @test:grant_closure_writing_its_own_secret_into_a_capture_is_t001
@@ -988,6 +1035,269 @@ file exists to prevent, surviving inside the file itself. Measurements belong in
     @test:f_string_compare_after_a_secret_store_is_t001
     @test:intrinsic_memory_census_is_total
     @test:heap_floor_switch_configuration_is_pinned
+
+### Self-hosted backend parity (SHP)
+
+54. **On every program production accepts in the gated corpora, the committed self-compiled
+    compiler, handed the program production compiled, emits production's module or refuses; the
+    divergence set is pinned empty.** The seed and production `compile_module` both compile every
+    program production accepts in three corpora: the parity-manifest roots plus the Z3 corpus, the
+    agent tools, and the SIGIL programs embedded in the test sources (the self-hosted differential
+    suites excluded, being curated to the self-hosted surface). Both compile one input: the seed is
+    handed every file of production's source map in its order, so a program production expanded with
+    ambient stdlib modules reaches the seed with those modules after the source (SHP-3). On every
+    such program, production's stages (the stage chain the seed mirrors, plus the effect desugar)
+    are shown compiling that text to production's exact modules, and a floor on those programs
+    (`SHP_EXPANDED_FLOOR`) keeps the check from going vacuous. Each seed answer is classified
+    Identical, Poison, Refused, Trap or Diverge, and the classifier fails closed: a refusal counts
+    only in the exact form the pipeline writes (the poison marker alone, or a known stage and a
+    well-formed code stream), and any other output is a divergence, as is a module count that
+    differs from production's: a program with an outer-ring module is answered in the protocol's
+    two-module form, inner then outer, and each module must be production's. The divergence count
+    (`SHP_KNOWN_DIVERGENCES`) and its label set are pinned EMPTY, so any divergence fails the gate;
+    traps and production panics are exact sets; and per-corpus floors on byte-identical programs
+    (`SHP_IDENTICAL_FLOOR_F`, `SHP_IDENTICAL_FLOOR_T`, `SHP_IDENTICAL_FLOOR_X`) and on accepted
+    programs (`SHP_CORPUS_FLOOR_F`, `SHP_CORPUS_FLOOR_T`, `SHP_CORPUS_FLOOR_X`) keep coverage from
+    eroding and the gate from going vacuous. Programs of every construct class SHP-0b fixed or
+    fenced (the classes its review found outside the corpora included), SHP-1 taught or fenced,
+    SHP-2b emitted or fenced, SHP-5a's shadow admitted or its emitter fenced, SHP-5b emitted or
+    fenced (security release, cap borrows and the capability operations) and SHP-5c-3 emitted or
+    fenced (the slot intrinsics and region statements) are pinned by name to their verdicts, so a regression fails by the construct's name; the fence comparator is shown
+    reporting a planted wrong pin. The production AIR statement kinds Identical programs carry are
+    a grow-only set (`SHP_IDENTICAL_KINDS_COUNT` is its size), and its comparator is shown
+    reporting a planted kind and a removed one, each by name. A call to an
+    extern another module declares, which production rejects, is pinned refused by the seed too, and
+    a module answer is shown not to pass; so is an extern named like any intrinsic production's
+    resolver lists, read from that resolver. The classifier is shown catching a flipped byte, an
+    empty module and an invalid one, and every malformed refusal form; every malformed two-module
+    form (swapped, missing, empty or extra modules) and an outer module whose call names a
+    same-signature neighbour by its global function index (SR-018's bug); the expansion check
+    failing a text that drops one of production's modules and one that holds them in another order,
+    and a handler program production expands compiling to production's modules only with the effect
+    desugar; the extractor finding every planted literal form while comments, doc comments and char
+    literals yield nothing; and an embedded program's label staying with its pin when a copy of the
+    program appears in another file. The gate runs in the default `test` lane. **Scope, stated
+    exactly:** this bounds the seed on these corpora and the named fences, nowhere else; and an
+    Identical module is exactly as correct as production's, no more.
+    @test:shp_divergence_is_exactly_the_pinned_set
+    @test:shp0b_fences_hold_on_the_committed_seed
+    @test:shp1_fences_hold_on_the_committed_seed
+    @test:shp2_fences_hold_on_the_committed_seed
+    @test:shp5_fences_hold_on_the_committed_seed
+    @test:shp5_the_taint_stage_passes_control_flow_over_secrets
+    @test:shp5b_fences_hold_on_the_committed_seed
+    @test:shp5b_identical_kinds_cover_the_pinned_set
+    @test:shp5c3_fences_hold_on_the_committed_seed
+    @test:shp_classifier_detects_planted_divergence
+    @test:shp2_classifier_reads_the_two_ring_form
+    @test:shp3_the_seed_is_handed_the_program_production_compiled
+    @test:shp3_production_stages_include_the_effect_desugar
+    @test:shp2_call_to_another_modules_extern_is_refused
+    @test:shp2_extern_named_like_an_intrinsic_is_refused
+    @test:shp_extractor_finds_planted_programs
+    @test:shp_labels_stay_with_their_pins
+
+55. **`@SecretCT` labels a buffer: a pointer's bits are told apart from the contents its buffer
+    holds, a typed array's label is its payload on both sides of the formal gate, a `@SecretCT`
+    value survives a loop, and a `@SecretCT` array is indexed by a variable.** Until M6 ADDRESS
+    LABEL (2026-10-29) none of the first three
+    held, each measured on main before the change. The taint checker's `lookup` folds a pointer
+    local's region taint into its label — what makes the returned-pointer sink see a stored secret
+    (claim 53) — and CT006 and a `let`'s declared-label checks read that conflated label as the
+    pointer's ADDRESS, so the second `store8` into a buffer holding a `@SecretCT` byte was `T025`,
+    a public copy of the pointer (`let q: i64 @Public = out + 1`) was `T001`, and a fresh `alloc`
+    after any secret store was a `@SecretCT` pointer because every intrinsic result took the
+    typed-read floor. Now `address_label` reads the BITS — a scalar local's binding, an integer
+    literal, the arithmetic and bitwise operators, `ct_select` — joined with the pc, for exactly
+    CT006 and what a `let` or an assignment declares; every other consumer (a sink, a call
+    argument, an operator) keeps the conflated label, so binding the bits launders nothing (a
+    public copy still carries its buffer's contents to the sink), and the memory-free intrinsics
+    (`alloc`, `ct_eq`/`ct_select`/`ct_lt`, a width conversion, a trap) are no longer typed reads. A
+    pointer whose bits ARE `@SecretCT` — a secret-derived address, a `@SecretCT`-declared pointer,
+    a pointer chosen by a `@SecretCT` selector, a `@SecretCT` pointer parameter dereferenced — is
+    still `T025`, and the call boundary still reads the conflated label, so a raw buffer is labeled
+    within a function and a buffer that crosses functions is a typed array. The formal projection
+    selected the base of every dynamic element access for the T025 class, so the kernel read a
+    `[i64; 4] @SecretCT` array's payload label as its address and refused `a[1]` as `I013`;
+    `AirDynamicBase` now tells an aggregate base — an array or slice, payload label, an empty
+    selection window as `LoadField`/`StoreField` always had, the T024 class selecting the index —
+    from a raw `vec_load`/`vec_store` base, whose bits are the address and stay selected. A
+    `@SecretCT` slice bound is CT005 (`T024`) at the taint pass, the rule the kernel's withdrawn
+    selection used to stand in for; the kernel still refuses that shape on its own through the
+    bounds checks' trap. A `@SecretCT` local reassigned in a loop, or produced by a width conversion
+    or a borrow, was refused as a malformed record (`I013`): the kernel asks every scalar, aggregate
+    or projection into a `@SecretCT`-contracted value for the CT-source class and the projection
+    queued it for assignments only; now a phi and every such producer carry it, and a plain
+    `@Secret` source merging in is the kernel's CT016 (`I013`; the taint pass checks CT016 at
+    declarations, returns and arguments, not at an assignment — a worse message, not an accept).
+    A `@SecretCT` array indexed by a VARIABLE was refused by the same kernel, and the first round
+    pinned it open: the bounds check loaded the array's length THROUGH the array, the kernel
+    labelled that load with the payload label, and the check's trap was a secret-dependent branch
+    (`I013`). Since the second round (the same day) the check reads a `[T; N]`'s length as the
+    constant `N` its type carries — what `lower_slice_expr` always emitted for a whole-array
+    borrow; the array header still holds `N` for the for-in loop and `.len()`, so the layout is
+    unchanged — and the trap is a public branch: the read, the write and the indexed loop over
+    limbs (the constant-time shape that had to be unrolled) verify. A `@SecretCT` INDEX is still
+    CT005 (`T024`) and a for-in OVER a `@SecretCT` array is still CT003 (`T022`), both at the
+    taint pass. Output-changing: every parity row whose program indexes an array by an index the
+    type check did not prove in bounds moved in its `wasm_inner` digest alone (the header
+    `i32.load` is an `i32.const`), no verdict or diagnostic moved, and the self-hosted emitter
+    mirrors the constant (claim 54; the seed succession is the newest row of
+    `seed/PROVENANCE.md`). STILL OPEN, pinned exact: any index into a `@SecretCT` SLICE — its
+    length is dynamic, read from the fat-pointer header at the payload label, so the check's trap
+    stays a secret-dependent branch. The first round's rules are oracle-only: the shadow keeps the
+    conflated label and has no slice-bound rule (`sh-security-checkers.md`). No corpus verdict
+    changed in either round.
+    @test:second_store_through_a_buffer_holding_a_secret_ct_byte_is_clean
+    @test:public_copy_of_a_pointer_after_a_secret_ct_store_is_clean_and_stored_through
+    @test:pointer_rebound_after_a_secret_ct_store_is_clean_and_stored_through
+    @test:secret_ct_byte_read_back_through_its_buffer_is_secret_ct_and_clean
+    @test:limbs_stored_through_loop_rebound_pointers_are_clean
+    @test:vec_store_twice_into_a_buffer_holding_a_secret_ct_element_is_clean
+    @test:pointer_selected_by_a_public_condition_over_secret_ct_buffers_is_clean
+    @test:fresh_alloc_after_a_secret_ct_store_is_a_usable_address
+    @test:ct_eq_over_public_values_after_a_secret_ct_store_stays_public
+    @test:secret_ct_derived_address_is_t025
+    @test:pointer_declared_secret_ct_cannot_be_dereferenced_is_t025
+    @test:pointer_selected_by_a_secret_ct_condition_is_t025
+    @test:vec_load_at_a_secret_ct_derived_base_is_t025
+    @test:secret_ct_pointer_parameter_dereferenced_is_t025
+    @test:secret_ct_buffer_handed_to_a_public_pointer_parameter_is_the_call_boundary_is_t001
+    @test:public_copy_of_a_secret_buffers_pointer_still_carries_its_contents_to_the_sink_is_t001
+    @test:public_byte_at_a_secret_derived_address_still_floors_the_read_back_is_t001
+    @test:typed_length_read_after_a_secret_ct_raw_store_is_still_floored_is_t001
+    @test:let_binding_of_an_alloc_after_a_secret_raw_store_stays_clean
+    @test:ct005_slice_with_secret_ct_start_rejected
+    @test:ct005_slice_with_secret_ct_end_rejected
+    @test:ct005_slice_with_public_bounds_accepted
+    @test:ct006_load_from_secret_ct_pointer_rejected_without_formal_preemption
+    @test:v9_reads_and_writes_a_secret_ct_array_at_proven_indices
+    @test:v9_accepts_a_secret_ct_local_carried_around_a_loop
+    @test:v9_accepts_a_secret_ct_width_conversion
+    @test:secret_source_assigned_into_a_secret_ct_loop_local_is_refused_by_the_kernel
+    @test:v9_reads_and_writes_a_secret_ct_array_at_a_variable_index
+    @test:secret_ct_array_indexed_by_a_secret_ct_variable_is_t024
+    @test:for_in_over_a_secret_ct_array_is_t022_at_the_taint_pass
+    @test:secret_ct_slice_indexed_is_refused_by_the_kernels_bounds_trap_is_open
+56. **A tool's entry takes its two inputs and host-granted capabilities, and nothing else, and
+    declares its result `@Public`.** The entry is the one function named `tool_main`, and the
+    compiler and the runtime find it by one rule (`sigil_abi::select_tool_entry`: the export named `<module>__tool_main`); a module in which
+    no export, or more than one, is so named is `S002` from `compile_tool` and is refused by the
+    runtime. A `tool_main` the forge cannot call — fewer than two parameters, an input that is not
+    an integer, a return that is not an `i64`, a parameter after the inputs that is not a
+    capability — is `S002` from `compile_tool`, so from every executor, and from a single-file
+    `sigil check`, which lists the capability types the entry takes under `entry_caps`. Each capability parameter
+    is a grant the host makes, by type name: `sigil forge --grant-cap <Type>`, one flag per type
+    the entry takes, gated in both directions on every run whether or not a certificate is
+    supplied (`R822` names the types the entry takes that no flag grants and the flags for types it
+    does not take), and the runtime refuses on its own an entry whose parameters past the inputs
+    the types the host states for it (`entry_caps`) do not number, or whose types `IoGrants::caps`
+    does not name in both directions — so `execute_ephemeral`, which is told no type, and the
+    library executors, which grant none, refuse every entry that takes a capability. A granted
+    parameter receives an inert handle; the forge has no capability table, and the grant is the
+    host's agreement to what the capability authorizes, a declassification above all. And the
+    entry's result is declared `@Public`: one declared above it, or `@Flow`, is `S002` from
+    `compile_tool` and from a single-file `sigil check` or `sigil run`, and `R800` from
+    `sigil run --package` (the same predicate), because a host hands the result to its caller
+    with no label policy of its own; a tool holding a secret releases it with `declassify` and a
+    granted capability. The rule is about the declared result: what reaches it is the taint
+    checker's claim, with its accepted residuals (SR-025, SR-026). `sigil-mcp`'s `sigil_check`
+    applies the same rules, through `tool_entry_capabilities` (`S002`); `sigil check --package`
+    applies none of them yet, and passes an entry every host refuses (OPEN in
+    `tests/attack/KNOWN_GAPS.md`). Until
+    2026-10-29 the entry was chosen by name alone and the runtime filled every parameter past the
+    first with the input length, so a tool declaring `DeclassifyCT` and `Declassify` parameters
+    released a `@SecretCT` input byte as `@Public` output under no grant at all; until 2026-11-10
+    the compiler described the first function whose export name contained `tool_main` while the
+    runtime called the real entry and only counted the grants, so a decoy declared before the
+    entry chose the type the host granted (HB-01; both in `tests/attack/KNOWN_GAPS.md`).
+    @test:tool_entry_lists_its_capability_parameters_in_order
+    @test:tool_entry_without_capability_parameters_lists_none
+    @test:tool_entry_the_forge_cannot_call_is_s002
+    @test:tool_entry_is_the_function_named_tool_main_not_a_decoy_beside_it
+    @test:tool_entry_absent_or_ambiguous_is_s002
+    @test:every_wasm_function_export_is_an_air_export_name
+    @test:only_a_module_function_named_tool_main_is_an_entry_export
+    @test:select_tool_entry_takes_the_one_entry_and_refuses_none_or_several
+    @test:gate_forge_caps_matched_types_succeed_whatever_the_counts
+    @test:gate_forge_caps_ungranted_type_is_missing
+    @test:gate_forge_caps_flag_for_a_type_the_entry_lacks_is_extra
+    @test:entry_caps_are_matched_by_type_name_in_both_directions
+    @test:a_type_taken_twice_needs_one_grant
+    @test:entry_capability_parameters_need_grants_and_receive_inert_handles
+    @test:entry_with_one_parameter_is_refused
+    @test:the_entry_is_the_export_named_like_tool_main_never_one_containing_it
+    @test:an_absent_or_ambiguous_entry_is_refused
+    @test:a_grant_count_matching_the_capability_parameters_is_not_a_grant
+    @test:a_capability_parameter_is_granted_by_its_type_name
+    @test:forge_refuses_an_entry_capability_nobody_granted
+    @test:forge_runs_an_entry_whose_capabilities_the_host_granted
+    @test:forge_refuses_a_grant_the_entry_does_not_take
+    @test:forge_gates_the_capability_types_of_the_entry_not_of_a_decoy
+    @test:check_json_reports_the_entry_capabilities
+    @test:check_refuses_a_tool_main_the_forge_cannot_call
+    @test:a_tool_entry_declared_above_public_is_s002
+    @test:forge_refuses_an_entry_declared_above_public
+    @test:package_run_refuses_a_root_entry_declared_above_public
+
+57. **A generic free function is resolved, and its body is checked, exactly as a non-generic
+    function is** (`docs/specs/lexical-generics.md`, LG-1..LG-3, LG-5, LG-6). LG-1: a generic
+    callee resolves through the one call resolver — the caller's own module (either kind wins over
+    an import), its `use` imports (`pub` items of both kinds; two candidate modules are N008), a
+    qualified path (T155 for a private item, R004 across rings) — so a bare call to another
+    module's generic without `use` is T062 like its twin (with the defining module named), a
+    `use`'d generic in the other ring is R004, a qualified turbofish is honoured, a qualified
+    variant constructor with a turbofish gets its bare spelling's verdict (both accepted where
+    the turbofish agrees with the payload and the annotation; the turbofish itself is not read,
+    the entry "A variant call's turbofish is never read" in `tests/attack/KNOWN_GAPS.md`), and
+    the call-site region sink, `@ReadOnly` (T253) and
+    exclusivity (T255) gates hold a generic callee as they hold a non-generic one; every verdict is
+    pinned beside the non-generic twin, and the corpus fixtures
+    `tests/reject/generic_bare_call_needs_use.sigil`,
+    `tests/reject/generic_private_qualified_call.sigil` and
+    `tests/reject/generic_body_cannot_reach_instantiator_private.sigil` carry them. LG-2/LG-3: an
+    instance body — free fn, impl method or associated fn — is checked under its DEFINER's
+    function sigs, actor sigs, `use` scope, ring and its own declared row, so it cannot name its
+    instantiator's private functions (T062 bare, T155 qualified, in both module orders), it reaches
+    another module's generic only through its own `use`, a nested instantiation checks each body at
+    home, and a definer with no registered scope is an I001 — never the caller's scope. LG-5: a
+    free-fn instance is named `{definer}::{mangled}` and shared by every caller at one type (two
+    callers used to produce two instances with one export name, an I013 at certification), a
+    closure lifted inside it is named after and filed into the definer, and every instance is
+    filed into the first module of its definer's ring, so a same-ring generic call in a two-ring
+    program compiles, emits and runs in either module order. LG-6: in a single-ring program that
+    module is `modules[0]`, so the MONO-0 census, the certified byte pins (`pipeline_differential.rs`)
+    and the seed held without regeneration. Not claimed: two `pub` generics of one bare name in
+    different modules, each instantiated at one type, share an export name and fail closed as I013
+    at certification (pinned as it stands; definer-qualified export names are the follow-up); the
+    self-hosted compiler has no module-scope model and files every instance into the first module
+    (§D).
+    @test:lg1_bare_generic_call_needs_use_like_its_twin
+    @test:lg1_private_generic_qualified_is_t155_like_its_twin
+    @test:lg1_cross_ring_generic_call_is_r004_like_its_twin
+    @test:lg1_ambiguous_import_is_n008_across_kinds
+    @test:lg1_local_item_wins_over_an_import_of_either_kind
+    @test:lg1_qualified_turbofish_is_honoured
+    @test:lg1_variant_turbofish_qualified_matches_bare
+    @test:lg1_call_site_gates_hold_a_generic_callee
+    @test:lg2_generic_body_cannot_reach_its_instantiators_private_fns
+    @test:lg2_generic_body_resolves_its_definers_imports_not_the_callers
+    @test:lg2_nested_instantiation_resolves_in_each_definers_scope
+    @test:lg3_impl_method_body_resolves_only_in_its_definers_scope
+    @test:lg5_two_callers_share_one_definer_named_instance
+    @test:lg5_instance_is_filed_into_the_first_module_of_its_definers_ring
+    @test:lg5_two_pub_definers_with_one_mangle_fail_closed
+    @test:lg5_closure_lifted_in_a_cross_module_instance_is_filed_with_its_definer
+    @test:lg6_single_ring_instances_keep_their_first_module_filing
+    @test:generic_free_fn_call_obeys_use_and_r004
+    @test:generic_body_resolves_in_its_definers_scope
+    @test:generic_body_cannot_reach_an_instantiators_extern
+    @test:generic_qualified_extern_call_is_refused_by_privacy
+    @test:r004_in_a_generic_body_follows_the_definer
+    @test:a_generic_is_emitted_into_its_definers_ring_in_both_layouts
+    @test:the_generic_shape_compiles_without_panicking_in_both_layouts
+    @test:a_generic_instance_runs_in_its_callers_ring_in_both_layouts
+    @test:mono0_census_pins
 
 ---
 
@@ -1076,57 +1386,70 @@ Four further scope limits, equally load-bearing:
 * **The SIGIL checker is partial.** Refinement types absent; capabilities reduced to a bitwise
   shadow valid only on slot-free, full-mask-sink programs; ring, effect, taint and ownership all
   restricted to named code subsets. Post-AIR memory/fuel lowering is absent.
-* **HF-1 — the heap floors (claim 53) are address-blind, Rust-only, and leave three channels
-  OPEN.** Address-blind: no floor knows WHICH cell a raw store hit, so a callee that reads its own
-  fresh aggregate after the caller's secret raw store is rejected — a counted cost, pinned — and
+* **HF-1 — the heap floors (claim 53) are address-blind, Rust-only, and leave two channels
+  OPEN, and one shape of a third.** Address-blind: no floor knows WHICH cell a raw store hit,
+  so a callee that reads its own fresh aggregate after the caller's secret raw store is rejected
+  — a counted cost, pinned — and
   nothing narrower than "any non-@Public write anywhere in the function" is sound without bounds
-  proofs the checker does not have. Coarse on intrinsics too: every intrinsic result is treated as
-  a typed read, so `let b: i64 = alloc(1)` after a secret raw store is rejected although `alloc`
-  reads nothing — a counted cost, pinned, whose narrower rule (classify intrinsics by
-  `intrinsic_memory`) is an open author decision. Coarse on the returned-pointer sink too: the
+  proofs the checker does not have. Coarse on intrinsics until M6 ADDRESS LABEL (claim 55): every
+  intrinsic result was treated as a typed read, so `let b: i64 = alloc(1)` after a secret raw store
+  was rejected although `alloc` reads nothing — a counted cost then, pinned; the memory-free
+  intrinsics are out of the typed-read set now, the pin is a clean twin, and a real typed read
+  (`arr.len()`) keeps the floor. Coarse on the returned-pointer sink too: the
   label a callee's write puts on the pointer it wrote through is the callee's annotation bound,
   so a callee that MENTIONS a secret and stores a @Public byte through the caller's pointer
   taints it — a counted cost, pinned. Coarse across loop iterations: the loop fixpoint mints a
   body `alloc`'s region at the same id on every pass (all iterations' buffers from one site
   share a region — what keeps the state finite), so a pointer allocated in a loop body and sunk
   before that iteration's store reads the taint an earlier iteration stored through the same
-  site — a counted cost, pinned. Rust-only: S1–S11 are rules over the typed AST with no Lean
-  counterpart; the CSIR occurrence model has no memory cell (§D). OPEN, each pinned as an exact
-  ACCEPT so it cannot drift silently: the sink-INSIDE-callee form of the interprocedural load
-  direction — a helper or closure that raw-loads (or reads a captured aggregate) after its
-  caller's FFI or secret store and sinks the value inside its own body, the caller discarding the
-  result; S3 `HEAP_FLOOR_PROGRAM_ENTRY` closes it at a measured corpus cost and is kept off —
-  the allocation-size channel, where `alloc((s & 1) + 1)` moves the bump pointer and a later
-  `alloc` difference reads the bit back with no write carrying the secret — and the UNREGIONED
-  POINTER through the returned-pointer sink: the M6 region model regions only locals bound to
-  `alloc`, or to `+`/`-` arithmetic over `alloc` calls and regioned locals (`alloc(8)`,
-  `alloc(8) + k`, `out + i`), so a raw write through ANY other pointer expression — a parameter,
-  including `tool_main`'s own `input_ptr` (the host's buffer, the most natural tool shape:
-  `store8(input_ptr, s & 1); return input_ptr << 32 | 1`); a callee's result; arithmetic other
-  than `+`/`-`; a pointer reloaded from memory or read out of an aggregate (`let a = [out];
-  store8(a[0], s)`, a record field) or a state field — is attributed to no region, inline or
-  through a callee, and the returned buffer carries the secret unlabeled. The floors are
-  untouched (they label reads; nothing here is read). The region also bounds neither the packed
-  LENGTH the host reads — an over-long length on a clean neighbouring buffer exposes the tainted
-  region beside it, which is also how an `alloc` never bound to a local is reached — nor a
-  `+`/`-` offset that leaves its buffer, so the returned-pointer sink is open on those two shapes
-  as well (disclosed, not pinned: a bounds model, not a region model, would close them). Closing
-  the unregioned surface needs a rule total over every pointer-valued expression kind, a design
-  not made here. None is claimed closed anywhere: the three are registered as SR-025
-  (sink-inside callee), SR-026 (allocation size) and SR-027 (unregioned pointer, packed length,
-  escaping offset), tracked as #764. A
-  sink violation inside an assignment place's index is rejected as I013 rather than T001: a
-  worse message, not an accept.
+  site — a counted cost, pinned. Address-blind on the returned-pointer sink too, since round 9:
+  a raw write at an address no region can name — a bare constant, a pointer reloaded from
+  memory, an unknown-returning callee's result — taints the pseudo-region UNKNOWN, which every
+  regioned pointer folds, so `store8(2048, s)` beside an unrelated `out` taints `out`, and an
+  integer parameter (regioned at entry like every parameter, as far as the body can tell) read
+  after such a store folds the same label — two counted costs, pinned. Rust-only: S1–S11 are
+  rules over the typed AST with no Lean counterpart; the CSIR occurrence model has no memory
+  cell (§D). OPEN, each pinned as an exact ACCEPT so it cannot drift silently: the
+  sink-INSIDE-callee form of the interprocedural load direction — a helper or closure that
+  raw-loads (or reads a captured aggregate) after its caller's FFI or secret store and sinks the
+  value inside its own body, the caller discarding the result; S3 `HEAP_FLOOR_PROGRAM_ENTRY`
+  closes it at a measured corpus cost and is kept off — the allocation-size channel, where
+  `alloc((s & 1) + 1)` moves the bump pointer and a later `alloc` difference reads the bit back
+  with no write carrying the secret — and, of the UNREGIONED-POINTER channel through the
+  returned-pointer sink, the one shape round 9 left: a sink pointer that is a bare CONSTANT no
+  local ever holds (`store8(2048, s & 1); return 2048 << 32 | 1`), which has no region to fold.
+  Until round 9 that channel was the whole surface: the M6 region model regioned only locals
+  bound to `alloc`, or to `+`/`-` arithmetic over `alloc` calls and regioned locals, so a raw
+  write through any other pointer expression — a parameter, including `tool_main`'s own
+  `input_ptr` (the host's buffer: `store8(input_ptr, s & 1); return input_ptr << 32 | 1`); a
+  callee's result; arithmetic other than `+`/`-`; a pointer read out of an aggregate (`let a =
+  [out]; store8(a[0], s)`, a record field) — was attributed to no region and the returned
+  buffer carried the secret unlabeled. Now every parameter and capture is regioned at entry,
+  `regions_of` is total over the expression kinds (a callee's result over its arguments plus a
+  fresh buffer exactly when the callee can return a pointer), a pointer the function cannot
+  attribute points into UNKNOWN, and a callee carries `writes_unregioned` to its call sites;
+  each of those shapes is pinned exact `T001` with a clean twin. A host-sink floor would close
+  the constant shape — a design decision not made here. The floors are untouched by all three
+  (they label reads; nothing here is read). The region also bounds neither the packed LENGTH the
+  host reads — an over-long length on a clean neighbouring buffer exposes the tainted region
+  beside it, which is also how an `alloc` never bound to a local is reached — nor a `+`/`-`
+  offset that leaves its buffer, so the returned-pointer sink is open on those two shapes as
+  well (disclosed, not pinned: a bounds model, not a region model, would close them). None is
+  claimed closed anywhere: the open ones are registered as SR-025 (sink-inside callee), SR-026
+  (allocation size) and SR-039 (the constant sink), tracked as #764; SR-027 (the unregioned
+  pointer) is closed. A sink violation inside an assignment place's index is rejected as I013
+  rather than T001: a worse message, not an accept.
   @test:named_callee_reading_its_own_fresh_array_after_callers_secret_store_is_a_counted_false_positive
-  @test:let_binding_of_an_alloc_after_a_secret_raw_store_is_a_counted_false_positive
+  @test:let_binding_of_an_alloc_after_a_secret_raw_store_stays_clean
+  @test:typed_length_read_after_a_secret_ct_raw_store_is_still_floored_is_t001
   @test:callee_mentioning_a_secret_but_storing_public_through_the_returned_pointer_is_a_counted_false_positive
   @test:pointer_allocated_inside_a_loop_body_sunk_before_the_iterations_store_is_a_counted_false_positive
   @test:helper_sinking_a_raw_read_inside_itself_after_callers_ffi_is_the_interprocedural_boundary
   @test:closure_sinking_an_aggregate_read_inside_itself_after_a_secret_write_is_open
   @test:secret_allocation_size_observed_through_the_bump_pointer_is_open
-  @test:secret_stored_through_the_parameter_pointer_then_returned_is_open
-  @test:pointer_smuggled_through_an_array_element_then_stored_through_is_open
-  @test:secret_stored_through_a_record_field_pointer_then_returned_is_open
+  @test:secret_stored_at_a_constant_address_beside_an_unrelated_buffer_is_a_counted_false_positive
+  @test:integer_parameter_read_after_an_unattributed_secret_store_is_a_counted_false_positive
+  @test:secret_stored_at_a_constant_address_then_the_constant_returned_is_open
   @test:secret_in_an_assignment_place_index_is_an_integrity_error_not_a_taint_one
 
 ---
@@ -1135,12 +1458,27 @@ Four further scope limits, equally load-bearing:
 
 This deduplicated census accounts for 55 audit findings: **45 fixed**, **5 duplicate reports**,
 **1 stale-note correction**, and **4 open** below, plus **1 disclosed at the BUG-2 heap-floor
-landing** (5 unproven rows in all). Treat 5 as a floor, not a claim that no further gaps exist.
+landing**, **1 disclosed at the lexical-generics landing** and **1 disclosed at the FG-1 landing**
+(7 unproven rows in all). Treat 7 as a floor, not a claim that no further gaps exist.
 
 ### Self-hosting and the capstones
 
 @unproven **The 422 → 0 poison-census ratchet history is documentation only.** The narrative spine
 of the self-hosting effort lives in a doc comment; only the terminal zero is asserted.
+
+@unproven **The self-hosted compiler does not mirror lexical generics beyond the single-ring
+corpora.** Production resolves a generic call through the caller's module scope and files its
+instance into the first module of the DEFINER's ring (`docs/specs/lexical-generics.md`, claim 57);
+the seed's signature table is program-wide and keyed by bare name, it has no `use`/`pub` gate, and
+`mn_expand` appends every instance to the first module. Two shapes production now compiles are
+therefore outside what the seed can mirror until the next seed succession: a same-ring generic call
+behind a first module of the OTHER ring, which the seed places in module 0 and whose cross-ring call
+it poisons (SHP-0 Poison, never Diverge); and two modules each defining a PRIVATE generic of one
+name and instantiating it at one type, which production compiles with two bodies and the seed
+dedups to one — a Diverge if it ever entered a corpus, so no test literal may add it (`lexical_generics.rs`).
+Programs production newly rejects (a bare cross-module generic call, a body naming its
+instantiator's private function) simply leave the SHP-0 accepted set. The single-ring fences and
+floors held unchanged (`shp2_fences_hold_on_the_committed_seed`, claim 54).
 
 ### Pins and anti-erosion
 
@@ -1158,6 +1496,20 @@ code generation/runtime, Wasm emission, Wasmtime, scheduling, and hardware corre
 trusted assumptions (SR-017); this specifically includes the Rust projector's security-only SSA
 versioning, phi placement, and type-proved unreachable-edge facts. The linked verifier does not
 prove those layers.
+
+@unproven **The CSIR's semantic AIR model has no early-return edge for `?`.** `x?` lowers to one
+AIR statement (`AirStmt::OptionTry`/`ResultTry`) whose emitted code returns `x` from the function
+when it is `None`/`Err`, and `formal.rs` projects that statement as one `Project`, so the semantic
+model the kernel checks at returns, and any property it checks at function exit, never sees the
+exit. The taint pass carries the exit (its return sink and continuation, FG-1, 2026-11-10: the
+`try_*` twins in `taint_join_early_exit.rs`; past a loop's exit and into its next iteration
+since W8: the `a_function_exit_inside_a_loop_*` twins there), and the typed-AST taint graph the
+kernel also checks projects `?` as the `match` it abbreviates, a dispatch CT use and a return
+sink (`try_early_return_is_a_kernel_return_sink_like_its_match`); only the AIR model is
+unfaithful.
+Closing it needs the AIR lowering to give `?` a branch and a return block, or a change to what
+APC-1 and `ProjectionKernel.lean` check. Owner: the project owner, with the AIR lowering's lane;
+review point: the next change to how `air.rs` lowers `?`, or the next CSIR model version.
 
 ### Heap contents (taint)
 
@@ -1204,7 +1556,7 @@ file. The rows bound how far the self-hosted *projection* reaches — which is e
 | range pattern | **Poison** *(was OracleRejects; fixture was malformed)* |
 | closure capture | **Poison** *(was OracleRejects; fixture was malformed)* |
 | recursive generic enum | **ByteEqual** *(was Diverge; fixed)* |
-| u256 enum payload | **ByteEqual** *(prose said fenced — wrong)* |
+| u256 enum payload | **Poison** *(was ByteEqual; SHP-0b refuses every program that names `u256`, because the self-hosted emitter lowers `u256` values as scalars — claim 54)* |
 | `?`, `Option::map` | **OracleRejects** — the fixture never reached the
   selfhost, so these rows are **unverified coverage**, not verified fences |
 

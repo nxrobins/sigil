@@ -29,7 +29,6 @@
 //! in the workspace today, and adding one is exactly the kind of change that
 //! must extend `WRITE_SHAPES` first.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 fn workspace_root() -> PathBuf {
@@ -141,25 +140,26 @@ fn src_files() -> Vec<(String, String)> {
     out
 }
 
-/// The pinned census: exactly the two ephemeral-host writes — the shared
-/// `write_to_guest` every byte-returning shim uses, and the tool-input write in
-/// `execute_ephemeral_inner` — both with a bump-allocated destination. The actor
-/// host writes guest memory nowhere. Measured at introduction (SC-P1).
+/// Pin each write, including multiplicity within a function. The ordinary
+/// ephemeral host writes tool input and shim results. The opt-in pilot writes
+/// public input once. The actor host never writes guest memory.
 #[test]
 fn every_host_write_into_guest_memory_lands_in_a_fresh_bump_cell() {
-    let sites: BTreeSet<WriteSite> = src_files()
+    let mut sites: Vec<WriteSite> = src_files()
         .iter()
         .flat_map(|(rel, src)| guest_write_sites(rel, src))
         .collect();
-    let expected: BTreeSet<WriteSite> =
-        [("execute_ephemeral_inner", true), ("write_to_guest", true)]
-            .into_iter()
-            .map(|(function, destination_is_fresh)| WriteSite {
-                file: "crates/sigil-runtime/src/ephemeral.rs".to_owned(),
-                function: function.to_owned(),
-                destination_is_fresh,
-            })
-            .collect();
+    sites.sort();
+    let expected = [
+        ("ephemeral.rs", "execute_ephemeral_inner"),
+        ("ephemeral.rs", "write_to_guest"),
+        ("ephemeral/pilot.rs", "invoke"),
+    ]
+    .map(|(file, function)| WriteSite {
+        file: format!("crates/sigil-runtime/src/{file}"),
+        function: function.to_owned(),
+        destination_is_fresh: true,
+    });
     assert!(
         !sites.is_empty(),
         "the census saw no guest-memory write at all: the detector is broken, not the hosts clean"
@@ -173,6 +173,37 @@ fn every_host_write_into_guest_memory_lands_in_a_fresh_bump_cell() {
     assert!(
         sites.iter().all(|site| site.destination_is_fresh),
         "a host write whose destination is not bump-allocated breaks the S1 premise: {sites:?}"
+    );
+}
+
+/// The pilot ABI fixes the destination at BASE. An earlier allocation alone
+/// does not establish that BASE is the start of that exact input-sized cell.
+/// Pin the uninterrupted allocation, equality check and copy before guest entry.
+#[test]
+fn pilot_copies_only_into_the_cell_it_just_allocated() {
+    let invoke = include_str!("../src/ephemeral/pilot.rs")
+        .split_once("fn invoke(")
+        .expect("pilot entry")
+        .1
+        .split_once("\n}")
+        .expect("end of pilot entry")
+        .0;
+    let expected = "
+        let n = public_input.len();
+        let ptr = alloc_from_bump(
+            &memory, &bump, &mut store, AllocBytes::from_host_len(n as u32),
+        ).map_err(|_| Failure::Initialization)?;
+        if ptr as usize != BASE {
+            return Err(Failure::Initialization);
+        }
+        memory.write(&mut store, BASE, public_input)
+            .map_err(|_| Failure::Initialization)?;
+        let call = entry.call(&mut store, (i64::from(ptr), n as i64));
+    ";
+    let compact = |src: &str| src.split_whitespace().collect::<String>();
+    assert!(
+        compact(invoke).contains(&compact(expected)),
+        "review the public input bounds, fresh allocation and destination together (SR-024)"
     );
 }
 

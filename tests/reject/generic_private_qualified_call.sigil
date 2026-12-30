@@ -1,0 +1,11 @@
+// T155: a qualified call to another module's private generic is refused by the privacy rule, as the same call to a non-generic function is (LG-1, docs/specs/lexical-generics.md)
+// expect-error: T155
+module lib;
+fn ident<T>(x: T) -> T {
+    return x;
+}
+module app;
+pub fn run() -> i64 {
+    let v: i64 = lib::ident(42); // MUTATION_SITE
+    return 42;
+}

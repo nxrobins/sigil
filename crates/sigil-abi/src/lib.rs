@@ -11,6 +11,10 @@
 //! field semantics (PPS-4 `init_replay_safe`, AGG-2b `alloc_persistent`)
 //! carry their spec citations at the declaration site.
 //!
+//! [`select_tool_entry`] is the one rule by which the compiler and the ephemeral runtime find a
+//! forge tool's entry among a module's exports, so the function whose capability types the host
+//! is asked to grant is the function the runtime calls.
+//!
 //! [`host_contract`] defines the separately versioned, validated host-profile
 //! vocabulary for occurrence-aware security. Constructing a profile is not
 //! approval of a host implementation and does not enable private imports.
@@ -167,5 +171,124 @@ impl RuntimeModuleSpec {
             .iter()
             .map(|actor| actor.handlers.len() + usize::from(actor.init_export.is_some()))
             .sum()
+    }
+}
+
+/// The export-name ending of a forge tool's entry. A tool's entry is its `pub fn tool_main`, and
+/// every module function is exported as `<module>__<function>`, so the entry's export is
+/// `<module>__tool_main`.
+///
+/// [`select_tool_entry`] is the ONE rule by which the compiler and the ephemeral runtime find the
+/// entry: `sigil_compiler::tool_entry_capabilities` applies it to find the function whose
+/// capability types `sigil check` reports and `sigil forge` gates, and the runtime applies it to
+/// find the function it calls. Until 2026-11-10 (HB-01) the two chose by different rules — the
+/// compiler the first function whose export name CONTAINED `tool_main`, the runtime
+/// `tool__tool_main` and then the first such export — so a function declared before the entry,
+/// such as `a_tool_main`, decided which capability types the host was asked to grant to an entry
+/// that never declared them.
+pub const TOOL_ENTRY_EXPORT_SUFFIX: &str = "__tool_main";
+
+/// The entry's export name in a module built without the compiler's `<module>__` prefix, as some
+/// hand-written test modules are. The compiler never emits it.
+pub const TOOL_ENTRY_BARE_EXPORT: &str = "tool_main";
+
+/// Whether `export_name` names a forge entry: `<module>__tool_main`, or bare `tool_main`. A name
+/// that only contains `tool_main` — `tool__a_tool_main`, `tool__my_tool_main_v2` — never does.
+pub fn is_tool_entry_export(export_name: &str) -> bool {
+    export_name == TOOL_ENTRY_BARE_EXPORT || export_name.ends_with(TOOL_ENTRY_EXPORT_SUFFIX)
+}
+
+/// Which of a module's function exports is the forge entry, by [`select_tool_entry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolEntrySelection<'a> {
+    /// Exactly one export names a forge entry: this one.
+    Unique(&'a str),
+    /// No export does.
+    Absent,
+    /// More than one does, in the order given; a name given twice is listed twice.
+    Ambiguous(Vec<&'a str>),
+}
+
+/// The forge entry among a module's function export names: the one name
+/// [`is_tool_entry_export`] accepts. Fails closed: when none does there is nothing to call, and
+/// when several do the caller refuses the module instead of choosing, because a choice the
+/// compiler and the runtime each make on their own is the gap HB-01 opened.
+pub fn select_tool_entry<'a>(
+    export_names: impl IntoIterator<Item = &'a str>,
+) -> ToolEntrySelection<'a> {
+    let mut entries: Vec<&'a str> = export_names
+        .into_iter()
+        .filter(|name| is_tool_entry_export(name))
+        .collect();
+    match entries.len() {
+        0 => ToolEntrySelection::Absent,
+        1 => ToolEntrySelection::Unique(entries.remove(0)),
+        _ => ToolEntrySelection::Ambiguous(entries),
+    }
+}
+
+#[cfg(test)]
+mod tool_entry_tests {
+    use super::{ToolEntrySelection, is_tool_entry_export, select_tool_entry};
+
+    /// HB-01: a name is an entry by its ending, never because `tool_main` occurs in it.
+    #[test]
+    fn only_a_module_function_named_tool_main_is_an_entry_export() {
+        for entry in [
+            "tool__tool_main",
+            "x__tool_main",
+            "a__b__tool_main",
+            "tool_main",
+        ] {
+            assert!(is_tool_entry_export(entry), "{entry}");
+        }
+        for not_entry in [
+            "tool__a_tool_main",
+            "tool__my_tool_main_v2",
+            "tool__tool_main_v2",
+            "tool__tool_mainx",
+            "tool__xtool_main",
+            "tool_main_v2",
+            "a_tool_main",
+            "memory",
+            "",
+        ] {
+            assert!(!is_tool_entry_export(not_entry), "{not_entry}");
+        }
+    }
+
+    /// HB-01: exactly one entry export is selected; none, or more than one, is never resolved by
+    /// order. The decoy listed first is the shape the audit measured.
+    #[test]
+    fn select_tool_entry_takes_the_one_entry_and_refuses_none_or_several() {
+        assert_eq!(
+            select_tool_entry(["memory", "tool__a_tool_main", "tool__tool_main"]),
+            ToolEntrySelection::Unique("tool__tool_main")
+        );
+        assert_eq!(
+            select_tool_entry(["tool__tool_main", "tool__z_tool_main"]),
+            ToolEntrySelection::Unique("tool__tool_main")
+        );
+        assert_eq!(
+            select_tool_entry(["tool__my_tool_main_v2", "BUMP_PTR"]),
+            ToolEntrySelection::Absent
+        );
+        assert_eq!(
+            select_tool_entry(std::iter::empty()),
+            ToolEntrySelection::Absent
+        );
+        assert_eq!(
+            select_tool_entry(["first__tool_main", "x", "tool__tool_main"]),
+            ToolEntrySelection::Ambiguous(vec!["first__tool_main", "tool__tool_main"])
+        );
+        assert_eq!(
+            select_tool_entry(["tool__tool_main", "tool__tool_main"]),
+            ToolEntrySelection::Ambiguous(vec!["tool__tool_main", "tool__tool_main"]),
+            "a name given twice is two candidates, not one"
+        );
+        assert_eq!(
+            select_tool_entry(["tool_main", "tool__tool_main"]),
+            ToolEntrySelection::Ambiguous(vec!["tool_main", "tool__tool_main"])
+        );
     }
 }

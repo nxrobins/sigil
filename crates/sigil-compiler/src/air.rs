@@ -18,19 +18,27 @@
 //!   diagnostics; the hand-written `AirFunction` Debug omits the span maps
 //!   so `snap_air.rs` goldens pin structure, not raw byte offsets.
 //!
-//! No diagnostics leave this file: user-rejectable input was refused by an
-//! earlier pass (effect-handler nodes are gated with E004 before AIR), so
-//! an impossible input here panics (an `ICE:`-prefixed pass-contract
-//! violation, or an unreachable arm citing the guard that makes it dead),
-//! never silently wrong AIR. Pinned by `tests/snap_air.rs` and
-//! `sigil-runtime/tests/air_differential.rs`.
+//! Diagnostics leave this file only as lowering refusals (IR-01): a construct
+//! that no earlier pass rules out and that the lowering cannot lower (an
+//! operator or an f-string whose stdlib helper is not in scope) is recorded
+//! and returned by `lower_checked`, which the pipeline turns into a refused
+//! program, so hostile input ends in a diagnostic, not in a panic that ends
+//! `sigil-mcp`'s server. Every other impossible input here still panics (an
+//! `ICE:`-prefixed pass-contract violation, or an unreachable arm citing the
+//! guard that makes it dead), never silently wrong AIR. Pinned by
+//! `tests/snap_air.rs` and `sigil-runtime/tests/air_differential.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::{
     ast::{BinaryOp, Literal, Ring, TaintLabel},
+    diagnostics::{Diagnostic, codes},
     span::Span,
+    type_check::{
+        EqualityOperand, NominalTypes, enum_variants_are_fieldless, equality_operand,
+        incomparable_operands_diagnostic, refused_equality_diagnostic,
+    },
     type_check::{
         Type, TypeSubstitution, TypedArrayLitExpr, TypedAskExpr, TypedAssignStmt, TypedBinaryExpr,
         TypedBlock, TypedCallExpr, TypedCapDrawExpr, TypedCapRestrictExpr, TypedCapSplitExpr,
@@ -374,18 +382,19 @@ pub enum AirStmt {
         payload_len: VarId,
         timeout: VarId,
     },
+    /// `?` on a `Result<T, E>`: a `src` whose tag is not `RESULT_OK_TAG` is returned as it is
+    /// (the error propagates); otherwise `dst` takes the payload at offset 4.
     ResultTry {
         dst: VarId,
         src: VarId,
     },
-    /// PR OptTry / N9-OptTry: `?` operator on `Option<T>`. DISTINCT
-    /// variant from `ResultTry` (forbidden to type-alias per N9-OptTry)
-    /// because Option's tag-discriminated layout demands inverted-
-    /// semantics: tag=1 means None (short-circuit), tag=0 means Some
-    /// (extract payload). The wasm emission shape mirrors ResultTry's
-    /// (load-tag → If-Eqz-short-circuit → load-payload-into-dst)
-    /// but uses the Option-specific tag constants OPTION_NONE_TAG /
-    /// OPTION_SOME_TAG.
+    /// PR OptTry / N9-OptTry: `?` operator on `Option<T>`. A DISTINCT
+    /// variant from `ResultTry` (forbidden to type-alias per N9-OptTry),
+    /// so each carrier reads its own tag constants: tag=1 means None
+    /// (short-circuit), tag=0 means Some (extract payload). The wasm
+    /// emission shape mirrors ResultTry's (load-tag → short-circuit →
+    /// load-payload-into-dst) but uses the Option-specific tag constants
+    /// OPTION_NONE_TAG / OPTION_SOME_TAG.
     OptionTry {
         dst: VarId,
         src: VarId,
@@ -600,16 +609,25 @@ pub enum AirStmt {
         then_val: VarId,
         else_val: VarId,
     },
-    /// Phase 2H §3.5: branch-free signed less-than.
-    /// Emits `((a - b) >> 63) & 1`. Constant shift amount; data-independent.
+    /// Phase 2H §3.5: branch-free less-than, unsigned when `unsigned` is set
+    /// (two `u64` operands) and signed otherwise (two `i64`). Emits the sign
+    /// bit (`>> 63`, a constant shift) of an overflow-safe word, so the order
+    /// is exact on all 64 bits (`wasm.rs`). `unsigned` comes from the checked
+    /// operand types, not the operand locals': a use of an un-annotated
+    /// literal binding (`let n = 5;`) checks as `u64` beside a `u64`, while
+    /// the binding's local stays `i64`.
     IntrinsicCtLt {
         dst: VarId,
         lhs: VarId,
         rhs: VarId,
+        unsigned: bool,
     },
     LoadDynamic {
         dst: VarId,
         base_ptr: VarId,
+        /// What `base_ptr` points at — the formal projection selects the base
+        /// for the address class only when it is a raw buffer.
+        base_kind: AirDynamicBase,
         index: VarId,
         elem_size: u32,
         ty: AirType,
@@ -620,6 +638,8 @@ pub enum AirStmt {
     },
     StoreDynamic {
         base_ptr: VarId,
+        /// See [`AirStmt::LoadDynamic`]'s `base_kind`.
+        base_kind: AirDynamicBase,
         index: VarId,
         elem_size: u32,
         val: VarId,
@@ -857,6 +877,26 @@ pub enum AirFunctionKind {
     Closure,
 }
 
+/// What the base of a dynamic element access (`LoadDynamic`/`StoreDynamic`)
+/// points at. The one fact the formal projection's address class keys on
+/// (`formal.rs`, `queue_statement_policy`): which operand of the access the
+/// kernel reads as the ADDRESS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AirDynamicBase {
+    /// A typed aggregate the program holds as a value — an array or a slice.
+    /// Its label is its CONTENTS (the payload, as a record's is), never where
+    /// it lives: the allocation's identity is public-derived by construction
+    /// (a fresh allocation, a parameter, a public index or bound into a nested
+    /// aggregate — a `@SecretCT` index or slice bound is CT005, refused before
+    /// this access exists). The length header sits at offset 0 and the
+    /// elements start at 4.
+    Aggregate,
+    /// A raw buffer reached through an integer pointer — `vec_load`/`vec_store`
+    /// over a `Vec`'s header-less element buffer. The pointer has no payload
+    /// label of its own: its BITS are the address.
+    RawBuffer,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AirType {
     Unit,
@@ -1027,6 +1067,19 @@ pub const OPTION_SOME_TAG: i32 = 0;
 /// per the same positional order as OPTION_SOME_TAG.
 pub const OPTION_NONE_TAG: i32 = 1;
 
+/// LT-01: the tag of `Ok(_)`, its variant index in the stdlib `Result<T, E>`, which
+/// `stdlib/sigil/result.sigil` declares as `Ok(T), Err(E)` (N28-PRB). It is the one tag rule
+/// for every `Result`: the `Ok(..)` / `Err(..)` shortcut stores it (`lower_result_ctor`), `?`
+/// reads it (`AirStmt::ResultTry` in `wasm.rs`), and `Result::Ok(..)`, a `match` and the stdlib
+/// methods use the same index through the enum path. The shortcut stored `is_ok = 1` here, so a
+/// `match` ran the other arm on every value it built and `?` misread every enum-built one.
+/// `result_tags_are_the_variant_indices` (wasm.rs) checks both constants against the type
+/// checker's variant order.
+pub const RESULT_OK_TAG: i32 = 0;
+
+/// LT-01: the tag of `Err(_)`, the variant after `Ok` (see `RESULT_OK_TAG`).
+pub const RESULT_ERR_TAG: i32 = 1;
+
 /// PR OptTry / N11-OptTry: structural carrier classifier. Returns true
 /// iff `ty` is `Type::Named("Option", [_])`. Used by `lower_try_expr`
 /// dispatch to choose between `AirStmt::OptionTry` and
@@ -1048,6 +1101,26 @@ struct EnumInfo {
 }
 
 type EnumRegistry = LookupMap<String, EnumInfo>;
+
+/// SD-1: the lowering's answer to the two questions the checker's `equality_operand` asks
+/// about a named type, read from the layout registries this lowering builds from the
+/// program's own record and enum declarations (instances included).
+struct LoweringNominals<'a> {
+    records: &'a FieldRegistry,
+    enums: &'a EnumRegistry,
+}
+
+impl NominalTypes for LoweringNominals<'_> {
+    fn is_record(&self, name: &str) -> bool {
+        self.records.contains_key(name)
+    }
+
+    fn enum_is_fieldless(&self, name: &str) -> Option<bool> {
+        self.enums
+            .get(name)
+            .map(|info| enum_variants_are_fieldless(&info.variants))
+    }
+}
 
 /// One actor's state struct layout: `(field, byte_offset, AirType)` in
 /// declaration order, plus the total struct size aligned up to 8 bytes.
@@ -1080,7 +1153,28 @@ pub(crate) fn state_layout_offsets(captures: &[TypedParam]) -> ActorStateLayout 
     ActorStateLayout { fields, size }
 }
 
-fn build_field_registry(program: &TypedProgram) -> FieldRegistry {
+/// The generic record instances the lowering files a field layout for, by mangled name
+/// (`mangle_type`): every distinct (record, type arguments) pair a name stands for, each with the
+/// span of the first function that uses it (filled in by `build_field_registry`), so that a name
+/// two instances spell is checked where it is filed (IK-1, its fifth part, car C8).
+type RecordInstantiations = BTreeMap<String, Vec<(String, Vec<Type>, Option<Span>)>>;
+
+/// One generic record instance's field layout, its fields' names, offsets and lowered types, as
+/// `lower_field_access` reads it.
+type FieldLayout = Vec<(String, u32, AirType)>;
+
+/// A field layout for a refusal's message: each field's name, lowered type and offset.
+fn describe_layout(layout: &FieldLayout) -> String {
+    layout
+        .iter()
+        .map(|(field, offset, ty)| format!("{field}: {ty:?} at {offset}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The field registry, and the programs' record instances it refuses (IK-1, its fifth part; see
+/// the comment at the comparison).
+fn build_field_registry(program: &TypedProgram) -> (FieldRegistry, Vec<Diagnostic>) {
     let mut registry = LookupMap::new();
 
     // Bare-name entries (non-generic records use these directly; generic
@@ -1116,7 +1210,7 @@ fn build_field_registry(program: &TypedProgram) -> FieldRegistry {
     // registry for type Holder__i64" — surfaced by the N17 fixture
     // in PR D follow-up commit #1.
     // Registry insertion follows this iteration, so keep it ordered explicitly.
-    let mut instantiations: BTreeMap<String, (String, Vec<Type>)> = BTreeMap::new();
+    let mut instantiations: RecordInstantiations = BTreeMap::new();
     for module in &program.modules {
         for function in &module.functions {
             for param in &function.params {
@@ -1124,11 +1218,36 @@ fn build_field_registry(program: &TypedProgram) -> FieldRegistry {
             }
             collect_named_instantiations(&function.ret, &mut instantiations);
             collect_from_typed_block(&function.body, &mut instantiations);
+            // Each instance first used here is refused, if it is, at this function.
+            for filed in instantiations.values_mut() {
+                for (_, _, first_use) in filed.iter_mut() {
+                    first_use.get_or_insert(function.span);
+                }
+            }
         }
     }
 
-    for (mangled, (name, args)) in &instantiations {
-        if let Some((type_params, fields)) = program.records.get(name) {
+    // IK-1, its fifth part (car C8's second commit; C7's last review, its B2): one mangled name
+    // can stand for two instances of one record whose fields lie differently. `unit` spells both
+    // the unit type and a record named `unit`, so `Bx<()>` and `Bx<unit>` are both `Bx__unit`, and
+    // the first layout filed served both, reading the second's fields at the first's offsets. The
+    // name is checked where it is filed: every instance it stands for is laid out, and a layout
+    // that differs from the first refuses the program (Y003), at the first function that uses it.
+    // The comparison is of the lowered layouts (each field's offset and type), not of the type
+    // arguments: two instances whose fields lie alike share one layout harmlessly (a field at `&P`
+    // and at a record named `ref_P`, both one pointer), and neither a state marker nor a
+    // capability's deadlines reach a layout, so the one instance every state shares and a
+    // capability at two deadline lists are not refused (a comparison of the arguments refused nine
+    // accepted programs those two ways). FAIL DIRECTION: closed. A refusal fails the whole program
+    // in `lower_checked`; the first layout stays filed only so that the lowering of the refused
+    // program finishes without a missing entry, and its AIR is dropped unread.
+    let mut refusals = Vec::new();
+    for (mangled, filed) in &instantiations {
+        let mut layouts: Vec<(&String, FieldLayout, Option<Span>)> = Vec::new();
+        for (name, args, first_use) in filed {
+            let Some((type_params, fields)) = program.records.get(name) else {
+                continue;
+            };
             // N6-PRDF / N10-PRDF inheritance: only build per-instantiation
             // entries when arity matches; malformed Type::Named with
             // mismatched arity is upstream's problem (T231 / construction
@@ -1142,7 +1261,7 @@ fn build_field_registry(program: &TypedProgram) -> FieldRegistry {
                 .map(|(p, a)| (p.clone(), a.clone()))
                 .collect();
             let mut offset = 0u32;
-            let entries: Vec<(String, u32, AirType)> = fields
+            let entries: FieldLayout = fields
                 .iter()
                 .map(|(fname, fty)| {
                     let substituted = apply_subst(fty, &subst);
@@ -1153,11 +1272,29 @@ fn build_field_registry(program: &TypedProgram) -> FieldRegistry {
                     entry
                 })
                 .collect();
-            registry.insert(mangled.clone(), entries);
+            layouts.push((name, entries, *first_use));
         }
+        let Some((_, first, _)) = layouts.first() else {
+            continue;
+        };
+        if let Some((name, other, first_use)) =
+            layouts.iter().find(|(_, layout, _)| layout != first)
+        {
+            refusals.push(Diagnostic::error(
+                crate::diagnostics::codes::Y003,
+                format!(
+                    "two instances of the record `{name}` would share the name `{mangled}` with \
+                     different layouts, ({}) and ({}), and one name can serve only one layout",
+                    describe_layout(first),
+                    describe_layout(other)
+                ),
+                *first_use,
+            ));
+        }
+        registry.insert(mangled.clone(), first.clone());
     }
 
-    registry
+    (registry, refusals)
 }
 
 /// PR D follow-up: collect `(name, args)` pairs for every
@@ -1165,7 +1302,7 @@ fn build_field_registry(program: &TypedProgram) -> FieldRegistry {
 /// recursively descending through nested generic args. Used by
 /// `build_field_registry` to enumerate every monomorphized record
 /// instantiation that needs a registry entry.
-fn collect_named_instantiations(ty: &Type, out: &mut BTreeMap<String, (String, Vec<Type>)>) {
+fn collect_named_instantiations(ty: &Type, out: &mut RecordInstantiations) {
     match ty {
         Type::Named(name, args) => {
             if !args.is_empty() {
@@ -1175,8 +1312,10 @@ fn collect_named_instantiations(ty: &Type, out: &mut BTreeMap<String, (String, V
                 // cannot use a HashSet<(String, Vec<Type>)>; the
                 // ordered mangled-name map is the workaround.
                 let mangled = mangle_type(ty);
-                out.entry(mangled)
-                    .or_insert_with(|| (name.clone(), args.clone()));
+                let filed = out.entry(mangled).or_default();
+                if !filed.iter().any(|(n, a, _)| n == name && a == args) {
+                    filed.push((name.clone(), args.clone(), None));
+                }
             }
             for arg in args {
                 collect_named_instantiations(arg, out);
@@ -1208,7 +1347,7 @@ fn collect_named_instantiations(ty: &Type, out: &mut BTreeMap<String, (String, V
 /// generic-instantiation references from every `TypedExpr.ty` and
 /// every statement-level type annotation. Drives the per-instantiation
 /// registry build in `build_field_registry`.
-fn collect_from_typed_block(block: &TypedBlock, out: &mut BTreeMap<String, (String, Vec<Type>)>) {
+fn collect_from_typed_block(block: &TypedBlock, out: &mut RecordInstantiations) {
     for stmt in &block.statements {
         match stmt {
             TypedStmt::Let(s) => {
@@ -1267,10 +1406,7 @@ fn collect_from_typed_block(block: &TypedBlock, out: &mut BTreeMap<String, (Stri
     }
 }
 
-fn collect_typed_for_in(
-    s: &crate::type_check::TypedForInStmt,
-    out: &mut BTreeMap<String, (String, Vec<Type>)>,
-) {
+fn collect_typed_for_in(s: &crate::type_check::TypedForInStmt, out: &mut RecordInstantiations) {
     collect_named_instantiations(&s.elem_type, out);
     collect_from_typed_expr(&s.iterable, out);
     // TypedForInStmt.body is Vec<TypedStmt>, not TypedBlock. Reuse the
@@ -1283,7 +1419,7 @@ fn collect_typed_for_in(
 
 /// Statement-level dispatcher extracted so `collect_typed_for_in` can
 /// reuse it (its `body` is `Vec<TypedStmt>` rather than `TypedBlock`).
-fn collect_from_typed_stmt(stmt: &TypedStmt, out: &mut BTreeMap<String, (String, Vec<Type>)>) {
+fn collect_from_typed_stmt(stmt: &TypedStmt, out: &mut RecordInstantiations) {
     match stmt {
         TypedStmt::Let(s) => {
             collect_named_instantiations(&s.ty, out);
@@ -1332,7 +1468,7 @@ fn collect_from_typed_stmt(stmt: &TypedStmt, out: &mut BTreeMap<String, (String,
     }
 }
 
-fn collect_from_typed_expr(expr: &TypedExpr, out: &mut BTreeMap<String, (String, Vec<Type>)>) {
+fn collect_from_typed_expr(expr: &TypedExpr, out: &mut RecordInstantiations) {
     collect_named_instantiations(&expr.ty, out);
     match &expr.kind {
         // A state read carries no nested exprs or type-args of its own.
@@ -1596,7 +1732,27 @@ pub fn mangle_type(ty: &Type) -> String {
         // walker's eventual default. Mangled names stay deterministic
         // because every IntLit (regardless of value) maps to "i64".
         Type::IntLit(_) => "i64".into(),
-        Type::Fn(_, _, _, _) => "fn".into(),
+        // IK-1 (car C7): a function type is mangled by all that tells two of them apart -- its
+        // parameters, its result, its linearity and its latent effect row -- so two instances of
+        // one generic at two function types get two keys. It mangled to the constant `fn`
+        // before, and the first instance's body then served the second, whose argument was read
+        // at the first's layout (171798692840 for 1040). Injective by its counts: `$fn{n}` (`l`
+        // after it when linear) is followed by exactly `n` parameter mangles, the result's after
+        // `$ret__`, and `$eff{k}` by exactly `k` effect ids, each after `_`; the leading `$`
+        // keeps the key outside the identifier grammar, as `$tuple`'s does.
+        Type::Fn(params, ret, linear, effects) => {
+            let params: Vec<String> = params.iter().map(mangle_type).collect();
+            let effect_ids: String = effects.effects.iter().map(|id| format!("_{id}")).collect();
+            format!(
+                "$fn{}{}__{}$ret__{}$eff{}{}",
+                params.len(),
+                if *linear { "l" } else { "" },
+                params.join("$"),
+                mangle_type(ret),
+                effects.effects.len(),
+                effect_ids
+            )
+        }
         Type::Ptr(inner) => format!("ptr_{}", mangle_type(inner)),
         Type::MutPtr(inner) => format!("mutptr_{}", mangle_type(inner)),
         // Regions (DEF-2b): a region handle mangles to a stable name; it lowers to i64.
@@ -1605,35 +1761,74 @@ pub fn mangle_type(ty: &Type) -> String {
     }
 }
 
+/// Lower a program the production pipeline already accepted (the AIR tests and tools that
+/// re-lower a compiled program). Panics on a program `lower_checked` refuses: such a caller
+/// skipped the gate that turns the refusal into a diagnostic.
 pub fn lower(program: &TypedProgram) -> AirProgram {
+    lower_checked(program).unwrap_or_else(|refusals| {
+        panic!("ICE: AIR lowering refused a program that was not gated by `lower_checked`: {refusals:?}")
+    })
+}
+
+/// The pipeline's lowering (IR-01): the program's AIR, or every lowering refusal its functions
+/// recorded (each a diagnostic at the refused construct). Fails closed: one refusal anywhere
+/// refuses the whole program, and the partial AIR lowered around it is dropped unread.
+pub fn lower_checked(program: &TypedProgram) -> Result<AirProgram, Vec<Diagnostic>> {
     let typed_functions: Vec<(Ring, &TypedFunction)> = program
         .modules
         .iter()
         .flat_map(|module| module.functions.iter().map(move |f| (module.ring, f)))
         .collect();
+    let (field_registry, registry_refusals) = build_field_registry(program);
+    let mut refusals = registry_refusals;
     // Builtin fallback resolves suffixes with `keys().find()`, so key order is
     // part of deterministic lowering even though exact-name lookups dominate.
-    let function_ids = typed_functions
-        .iter()
-        .enumerate()
-        .map(|(index, (_, function))| (function.name.clone(), FuncId(index as u32)))
-        .collect::<BTreeMap<_, _>>();
-    let field_registry = build_field_registry(program);
+    // IK-1, its sixth part (car C8's third commit): the table files each function by its name,
+    // and a later function of one name took the earlier's place (the last filed wins), so every
+    // call by that name ran one body. Name resolution refuses two declared functions of one name
+    // (N002, a method by its mangled name); a function the source names like a lifted closure
+    // (`__closure_0`) is a name two functions can still take, refused before only by the formal
+    // check (I013). The table checks identity where it files a name: a second function of one
+    // name refuses the program (Y003), at its span. FAIL DIRECTION: closed; the table still keeps
+    // the last, as before, so the refused program's lowering finishes, and its AIR is dropped.
+    let mut function_ids = BTreeMap::new();
+    for (index, (_, function)) in typed_functions.iter().enumerate() {
+        if function_ids
+            .insert(function.name.clone(), FuncId(index as u32))
+            .is_some()
+        {
+            refusals.push(Diagnostic::error(
+                crate::diagnostics::codes::Y003,
+                format!(
+                    "two functions would share the name `{}`, and one name can call only one \
+                     body",
+                    function.name
+                ),
+                Some(function.span),
+            ));
+        }
+    }
     let enum_registry = build_enum_registry(program);
     let functions = typed_functions
         .into_iter()
         .map(|(ring, function)| {
-            lower_function(
+            let (lowered, refused) = lower_function(
                 function,
                 ring,
                 &function_ids,
                 &field_registry,
                 &enum_registry,
-            )
+            );
+            refusals.extend(refused);
+            lowered
         })
         .collect();
 
-    AirProgram { functions }
+    if refusals.is_empty() {
+        Ok(AirProgram { functions })
+    } else {
+        Err(refusals)
+    }
 }
 
 /// The monomorph-name suffix marking a state-backed `Vec<scalar>` instance: a `push`
@@ -1644,13 +1839,14 @@ pub fn lower(program: &TypedProgram) -> AirProgram {
 /// Dead across any state-free module (no `mut Vec<scalar>` state field ⇒ no such instance).
 pub(crate) const STATE_VEC_MONO_SUFFIX: &str = "$state";
 
+/// One function's AIR, with the lowering refusals it recorded (empty for a lowerable body).
 fn lower_function(
     function: &TypedFunction,
     ring: Ring,
     function_ids: &BTreeMap<String, FuncId>,
     field_registry: &FieldRegistry,
     enum_registry: &EnumRegistry,
-) -> AirFunction {
+) -> (AirFunction, Vec<Diagnostic>) {
     // M3 ABI: an actor init/handler receives a per-actor STATE POINTER as its
     // leading parameter (`VarId(0)`); the user payload/init params shift to
     // `VarId(1..)`. State fields are read/written on-demand off that pointer
@@ -1808,10 +2004,11 @@ fn lower_function(
         // `StoreField` — see the `StateField` arms.
     } else {
         // A closure's captures live in its heap `__env` struct (param 0), packed
-        // after the 4-byte table index in declaration order — the exact layout
-        // `lower_closure_construct` writes. Bind each capture to a body local AND
-        // emit the `LoadField` that reads it out of `__env` as the entry-block
-        // prologue; otherwise the local is never initialized and reads as 0.
+        // after the 4-byte table index in `function.captures` order (name order,
+        // fixed at type check) — the exact layout `lower_closure_construct`
+        // writes. Bind each capture to a body local AND emit the `LoadField` that
+        // reads it out of `__env` as the entry-block prologue; otherwise the local
+        // is never initialized and reads as 0.
         let env_ptr = VarId(0);
         let mut capture_offset = CLOSURE_TABLE_IDX_OFFSET + AirType::I32.width();
         for capture in &function.captures {
@@ -1848,7 +2045,7 @@ fn lower_function(
     normalize_logical_block(&mut normalized_body, &mut logical_temp);
     let lowerer = lowerer.lower(&normalized_body.statements, env);
 
-    AirFunction {
+    let lowered = AirFunction {
         name: function.name.clone(),
         export_name: function.export_name.clone(),
         ring,
@@ -1864,7 +2061,8 @@ fn lower_function(
         debug_spans: lowerer.debug_spans,
         block_static_multiplicity: lowerer.block_multiplicity,
         security: lowerer.security,
-    }
+    };
+    (lowered, lowerer.refusals)
 }
 
 fn synthesized_bool(value: bool, span: Span) -> TypedExpr {
@@ -2294,6 +2492,11 @@ struct FunctionLowerer<'a> {
     /// Set only while lowering a generated abortive evidence call. The enclosing Return records
     /// the block in `AirSecurityMetadata`; any non-return occurrence is an invariant violation.
     abortive_transfer_seen: bool,
+    /// IR-01: the constructs this body's lowering refused, each a diagnostic at the construct
+    /// (`refuse`). Fails closed: a construct no earlier pass rules out and the lowering cannot
+    /// lower is refused here, never lowered to plausible AIR and never a panic. `lower_checked`
+    /// returns them and drops the AIR lowered around them unread.
+    refusals: Vec<Diagnostic>,
 }
 
 impl<'a> FunctionLowerer<'a> {
@@ -2333,6 +2536,7 @@ impl<'a> FunctionLowerer<'a> {
             state_backed_alloc: false,
             in_actor_handler: false,
             abortive_transfer_seen: false,
+            refusals: Vec::new(),
         }
     }
 
@@ -2386,7 +2590,39 @@ impl<'a> FunctionLowerer<'a> {
             security: self.security,
             blocks,
             block_multiplicity: self.block_multiplicity,
+            refusals: self.refusals,
         }
+    }
+
+    /// The function a built-in construct lowers to, found by the last segment of its name
+    /// (`u256_mul`, `str_concat`); `None` when no function of that name is in scope, because the
+    /// stdlib module that defines it was not injected or a module of the user's own with its name
+    /// replaced it. (Matching the last segment alone means a same-named user function in a module
+    /// that sorts first is found instead: IR-05, recorded and not changed here.)
+    fn builtin_helper(&self, name: &str) -> Option<String> {
+        self.function_ids
+            .keys()
+            .find(|key| key.rsplit("::").next() == Some(name))
+            .cloned()
+    }
+
+    /// IR-01: refuse the construct being lowered, with `diagnostic` at the construct. The caller
+    /// returns without lowering it (fails closed): the refusal fails the whole program in
+    /// `lower_checked`, so the destination it leaves unassigned is never read.
+    fn refuse(&mut self, diagnostic: Diagnostic) {
+        self.refusals.push(diagnostic);
+    }
+
+    /// IR-01 d: refuse a construct whose stdlib helper is not in scope (Y001), at `span`.
+    fn refuse_missing_helper(&mut self, helper: &str, construct: &str, module: &str, span: Span) {
+        self.refuse(Diagnostic::error(
+            codes::Y001,
+            format!(
+                "{construct} lowers to a call to `{helper}`, which stdlib `{module}` defines, \
+                 and no function `{helper}` is in scope"
+            ),
+            Some(span),
+        ));
     }
 
     /// Product of the enclosing loops' static bounds (clamped), `None` once any
@@ -2537,7 +2773,7 @@ impl<'a> FunctionLowerer<'a> {
                     let exit_block = self.fresh_block();
                     self.lower_match_arms(
                         &stmt.arms,
-                        scrutinee,
+                        (scrutinee, lower_type(&stmt.scrutinee.ty)),
                         env.clone(),
                         block_id,
                         stmts,
@@ -2710,6 +2946,7 @@ impl<'a> FunctionLowerer<'a> {
                     let body_preamble = vec![AirStmt::LoadDynamic {
                         dst: loop_var,
                         base_ptr: arr,
+                        base_kind: AirDynamicBase::Aggregate,
                         index: idx,
                         elem_size,
                         ty: elem_air_type,
@@ -3326,26 +3563,49 @@ impl<'a> FunctionLowerer<'a> {
         match &expr.kind {
             // PR-E3: an `f"…{e}…"` lowers HERE (Option 2b) — the typed FString node
             // survives type-check (so the no-stdlib typecheck_differential compares it
-            // as `str` → parity) and is folded into a left-associative `str_concat`
-            // chain of synthetic typed `Call`s, then lowered via the existing Call
-            // machinery. `str_concat` is in `function_ids` because the `FStrBegin`
-            // ambient trigger injected `string.sigil`. Chunks are str literals; holes
-            // are their already-typed exprs (str — PR-E3a). ≥1 part always (ET-E3).
+            // as `str` → parity) and its parts are folded left over `str_concat` in a
+            // loop (IR-01 g): each part is lowered, then concatenated onto the string so
+            // far. `str_concat` is in `function_ids` because the `FStrBegin` ambient
+            // trigger injected `string.sigil` (a user `module string` that replaced it
+            // is refused, Y001). Chunks are str literals; holes are their already-typed
+            // exprs, an i64 or bool hole wrapped in its conversion call (PR-E3b). ≥1
+            // part always (ET-E3).
             TypedExprKind::FString(fs) => {
                 use crate::typed_ast::{TypedCallExpr, TypedFStringPart};
-                let find_fn = |suffix: &str| -> Option<String> {
-                    self.function_ids
-                        .keys()
-                        .find(|k| k.rsplit("::").next() == Some(suffix))
-                        .cloned()
-                };
-                let concat_name = find_fn("str_concat")
-                    .expect("ICE: f-string lowering requires str_concat (string.sigil) in scope");
                 // PR-E3b: i64/bool holes auto-convert — an i64 hole wraps in `str_itoa`,
                 // a bool hole in `str_of_bool` (both in the ambient-injected string.sigil).
                 // A str hole passes through. Type-check already T262'd any other hole type.
-                let itoa_name = find_fn("str_itoa");
-                let bool_name = find_fn("str_of_bool");
+                let concat_name = self.builtin_helper("str_concat");
+                let itoa_name = self.builtin_helper("str_itoa");
+                let bool_name = self.builtin_helper("str_of_bool");
+                // IR-01 d: fails closed. A module of the user's own named `string`
+                // replaces stdlib string.sigil, so a helper this f-string needs can be
+                // missing; the first one it needs and lacks is refused (Y001), where
+                // this used to panic.
+                let hole_of = |ty: fn(&Type) -> bool| {
+                    fs.parts
+                        .iter()
+                        .any(|part| matches!(part, TypedFStringPart::Hole(e) if ty(&e.ty)))
+                };
+                let missing = [
+                    (fs.parts.len() >= 2, "str_concat", concat_name.is_none()),
+                    (
+                        hole_of(|t| matches!(t, Type::I64)),
+                        "str_itoa",
+                        itoa_name.is_none(),
+                    ),
+                    (
+                        hole_of(|t| matches!(t, Type::Bool)),
+                        "str_of_bool",
+                        bool_name.is_none(),
+                    ),
+                ]
+                .into_iter()
+                .find(|(needed, _, absent)| *needed && *absent);
+                if let Some((_, helper, _)) = missing {
+                    self.refuse_missing_helper(helper, "an f-string", "string.sigil", expr.span);
+                    return;
+                }
                 let mk_lit = |s: &str| TypedExpr {
                     ty: Type::Str,
                     kind: TypedExprKind::Literal(Literal::Str(s.to_string())),
@@ -3361,23 +3621,24 @@ impl<'a> FunctionLowerer<'a> {
                     span: expr.span,
                     refinement: None,
                 };
-                let mut acc: Option<TypedExpr> = None;
-                for part in &fs.parts {
-                    let part_expr = match part {
+                let parts: Vec<TypedExpr> = fs
+                    .parts
+                    .iter()
+                    .map(|part| match part {
                         TypedFStringPart::Literal(s) => mk_lit(s),
                         TypedFStringPart::Hole(e) => {
                             let h = (**e).clone();
                             if matches!(h.ty, Type::I64) {
                                 wrap_call(
-                                    itoa_name.clone().expect(
-                                        "ICE: i64 f-string hole requires str_itoa in scope",
-                                    ),
+                                    itoa_name
+                                        .clone()
+                                        .expect("an i64 hole with no str_itoa was refused above"),
                                     h,
                                 )
                             } else if matches!(h.ty, Type::Bool) {
                                 wrap_call(
                                     bool_name.clone().expect(
-                                        "ICE: bool f-string hole requires str_of_bool in scope",
+                                        "a bool hole with no str_of_bool was refused above",
                                     ),
                                     h,
                                 )
@@ -3385,22 +3646,53 @@ impl<'a> FunctionLowerer<'a> {
                                 h
                             }
                         }
-                    };
-                    acc = Some(match acc {
-                        None => part_expr,
-                        Some(left) => TypedExpr {
-                            ty: Type::Str,
-                            kind: TypedExprKind::Call(TypedCallExpr {
-                                callee: concat_name.clone(),
-                                args: vec![left, part_expr],
-                            }),
-                            span: expr.span,
-                            refinement: None,
-                        },
-                    });
+                    })
+                    .collect();
+                let [first, rest @ ..] = parts.as_slice() else {
+                    self.lower_expr_into(dst, &mk_lit(""), env, stmts);
+                    return;
+                };
+                if rest.is_empty() {
+                    self.lower_expr_into(dst, first, env, stmts);
+                    return;
                 }
-                let chain = acc.unwrap_or_else(|| mk_lit(""));
-                self.lower_expr_into(dst, &chain, env, stmts);
+                // IR-01 g: the parts fold left, `str_concat(str_concat(p1, p2), p3)…`, as a
+                // loop. The fold used to be built as that nested call chain and lowered
+                // recursively, a few frames per part, so a few hundred holes overflowed the
+                // stack. The loop emits the statements the recursion did, over the same
+                // VarIds: the recursion allocated each inner concat's result before lowering
+                // its operands, outermost first, so those are allocated up front in that order
+                // and taken back innermost first; then each part is lowered, left to right,
+                // and followed by its concat into the next result (the last into `dst`).
+                let concat = *self
+                    .function_ids
+                    .get(
+                        concat_name
+                            .as_ref()
+                            .expect("two parts with no str_concat were refused above"),
+                    )
+                    .expect("builtin_helper returns a key of function_ids");
+                let mut inner_results: Vec<VarId> = (1..rest.len())
+                    .map(|_| {
+                        self.fresh_local(
+                            lower_type(&Type::Str),
+                            classify_value_kind(&Type::Str),
+                            String::new(),
+                        )
+                    })
+                    .collect();
+                let mut left = self.lower_expr_to_var(first, env, stmts);
+                for part in rest {
+                    let result = inner_results.pop().unwrap_or(dst);
+                    self.debug_spans.insert(result, expr.span);
+                    let right = self.lower_expr_to_var(part, env, stmts);
+                    stmts.push(AirStmt::Call {
+                        dst: self.call_dst(result),
+                        func: concat,
+                        args: vec![left, right],
+                    });
+                    left = result;
+                }
             }
             TypedExprKind::Literal(Literal::Int(value)) => {
                 // u256 PR-U2 (E9): a small integer literal in u256 context (e.g.
@@ -3818,6 +4110,47 @@ impl<'a> FunctionLowerer<'a> {
         }
     }
 
+    /// The U32 form of an index for a bounds check (`byte_at`, an array or
+    /// slice element, a slice range). The emitter picks a compare's signedness
+    /// from its left operand, and only an unsigned compare traps a negative
+    /// index, so every width reaches the check as U32: a 64-bit index is
+    /// wrapped (`wrap_label`); a 32-bit SIGNED one is reinterpreted, a typed
+    /// copy with its bits unchanged (`copy_label`, the `.as_u32()` lowering),
+    /// so a negative index is >= 2^31 and fails the check. Compared as I32 it
+    /// was the signed `i32.ge_s` / `i32.gt_s`, which a negative index passed:
+    /// the access then read or wrote before the buffer. Every other type is
+    /// used as it is: `u32` is already unsigned, and an index of any other type
+    /// exists only in a program whose type check failed, which never reaches
+    /// emission.
+    fn index_for_bounds_check(
+        &mut self,
+        index: VarId,
+        index_ty: AirType,
+        wrap_label: &str,
+        copy_label: &str,
+        stmts: &mut StatementBuffer,
+    ) -> VarId {
+        match index_ty {
+            AirType::I64 | AirType::U64 => {
+                let wrapped = self.fresh_local(AirType::U32, AirValueKind::Copy, wrap_label);
+                stmts.push(AirStmt::WrapI64 {
+                    dst: wrapped,
+                    src: index,
+                });
+                wrapped
+            }
+            AirType::I32 => {
+                let copied = self.fresh_local(AirType::U32, AirValueKind::Copy, copy_label);
+                stmts.push(AirStmt::Assign {
+                    dst: copied,
+                    val: AirValue::Var(index),
+                });
+                copied
+            }
+            _ => index,
+        }
+    }
+
     /// NC1/CM1 — bounds trap for the `Vec<T>` element intrinsics: wrap
     /// `index` and `bound` to u32 and `TrapIf(index >= bound)`. A negative
     /// `index` wraps to a huge u32 and trips the same trap, so no separate
@@ -4057,6 +4390,7 @@ impl<'a> FunctionLowerer<'a> {
                 // bytes inside its 8-byte slot).
                 stmts.push(AirStmt::StoreDynamic {
                     base_ptr,
+                    base_kind: AirDynamicBase::RawBuffer,
                     index,
                     elem_size: 8,
                     val,
@@ -4083,6 +4417,7 @@ impl<'a> FunctionLowerer<'a> {
                 stmts.push(AirStmt::LoadDynamic {
                     dst,
                     base_ptr,
+                    base_kind: AirDynamicBase::RawBuffer,
                     index,
                     elem_size: 8,
                     ty: *elem,
@@ -4382,18 +4717,15 @@ impl<'a> FunctionLowerer<'a> {
                 let idx_raw = args[1];
                 // Index width is the type-check stamp `idx_air_type` — no locals
                 // scan, no params-miss; type info flows DOWN from type-check.
-                // Wrap a 64-bit index down to U32 for arithmetic +
-                // bounds-check parity with U32 len.
-                let idx = if matches!(idx_air_type, AirType::I64 | AirType::U64) {
-                    let w = self.fresh_local(AirType::U32, AirValueKind::Copy, "__byte_at_idx32");
-                    stmts.push(AirStmt::WrapI64 {
-                        dst: w,
-                        src: idx_raw,
-                    });
-                    w
-                } else {
-                    idx_raw
-                };
+                // The index reaches the bounds check as U32 at every width
+                // (`index_for_bounds_check`), so the compare is unsigned.
+                let idx = self.index_for_bounds_check(
+                    idx_raw,
+                    *idx_air_type,
+                    "__byte_at_idx32",
+                    "__byte_at_idx_u32",
+                    stmts,
+                );
                 // Load `len` from header (offset 4).
                 let len = self.fresh_local(AirType::U32, AirValueKind::Copy, "__byte_at_len");
                 stmts.push(AirStmt::LoadField {
@@ -4436,8 +4768,9 @@ impl<'a> FunctionLowerer<'a> {
                 });
                 // `byte_at` now yields i64; the byte is 0-255 (high bits zero),
                 // so `IntrinsicLoad8` (which produces i64) writes straight into
-                // the i64 `dst` — no wrap. The bounds check above stays u32, so a
-                // negative index still wraps to a huge value and traps (ST-2).
+                // the i64 `dst` — no wrap. The bounds check above is u32 for every
+                // index width, so a negative index reads as a huge value and
+                // traps (ST-2).
                 stmts.push(AirStmt::IntrinsicLoad8 {
                     dst,
                     ptr: byte_addr,
@@ -4795,7 +5128,25 @@ impl<'a> FunctionLowerer<'a> {
             TypedIntrinsicKind::CtLt => {
                 let lhs = *args.first().expect("ICE: ct_lt missing lhs");
                 let rhs = *args.get(1).expect("ICE: ct_lt missing rhs");
-                stmts.push(AirStmt::IntrinsicCtLt { dst, lhs, rhs });
+                // The order comes from the checked operand types (see
+                // `AirStmt::IntrinsicCtLt`). The type checker gives both
+                // operands one signedness (`unify_ct_lt_operands`), so any
+                // other pair is a broken pass contract: an ICE, never a
+                // guessed order.
+                let unsigned = match (&intrinsic.args[0].ty, &intrinsic.args[1].ty) {
+                    (Type::I64, Type::I64) => false,
+                    (Type::U64, Type::U64) => true,
+                    (lhs_ty, rhs_ty) => panic!(
+                        "ICE: ct_lt operands reached AIR as {lhs_ty:?} and {rhs_ty:?}; the type \
+                         checker gives both one signedness (unify_ct_lt_operands)"
+                    ),
+                };
+                stmts.push(AirStmt::IntrinsicCtLt {
+                    dst,
+                    lhs,
+                    rhs,
+                    unsigned,
+                });
             }
         }
     }
@@ -4955,14 +5306,13 @@ impl<'a> FunctionLowerer<'a> {
                 } // All BinaryOp variants are covered above (every u256 operator is
                   // backed); a future new operator becomes a compile error here.
             };
-            let callee = self
-                .function_ids
-                .keys()
-                .find(|k| k.rsplit("::").next() == Some(suffix))
-                .cloned()
-                .unwrap_or_else(|| {
-                    panic!("ICE: u256 op lowering requires {suffix} (u256.sigil) in scope")
-                });
+            // IR-01 d: fails closed. With no `u256_*` helper in scope the operator is
+            // refused (Y001) at its expression, where this used to panic.
+            let Some(callee) = self.builtin_helper(suffix) else {
+                let span = self.debug_spans.get(&dst).copied().unwrap_or(expr.lhs.span);
+                self.refuse_missing_helper(suffix, "a `u256` operator", "u256.sigil", span);
+                return;
+            };
             let call = TypedExpr {
                 ty: ret,
                 kind: TypedExprKind::Call(TypedCallExpr {
@@ -4974,6 +5324,119 @@ impl<'a> FunctionLowerer<'a> {
             };
             self.lower_expr_into(dst, &call, env, stmts);
             return;
+        }
+        // SD-1 (owner decision b, 2026-11-10, and its 2026-11-11 follow-up): `==` / `!=`
+        // classify their operands with the type checker's own `equality_operand`, read through
+        // this lowering's registries, so the pass that admits a comparison and the pass that
+        // lowers it cannot disagree about which types compare how.
+        if matches!(expr.op, BinaryOp::Eq | BinaryOp::NotEq) {
+            let nominals = LoweringNominals {
+                records: self.field_registry,
+                enums: self.enum_registry,
+            };
+            let lhs_class = equality_operand(&expr.lhs.ty, &nominals);
+            let rhs_class = equality_operand(&expr.rhs.ty, &nominals);
+            // Only a `Type::Named` is classified `EnumTag`, so for two of them this asks
+            // whether both name the same enum. The name is the enum's identity: a fieldless
+            // enum's type arguments choose no payload, so they do not change its tags.
+            let one_enum = matches!(
+                (&expr.lhs.ty, &expr.rhs.ty),
+                (Type::Named(lhs_name, _), Type::Named(rhs_name, _)) if lhs_name == rhs_name
+            );
+            let span = self.debug_spans.get(&dst).copied().unwrap_or(expr.lhs.span);
+            match (lhs_class, rhs_class) {
+                // An enum whose every variant is fieldless compares TAGS, with a value of the
+                // same enum only: equal tags mean the same variant only within one enum. Each
+                // value is a heap cell with its tag at offset 0 (`lower_enum_construct`), so the
+                // default arm below compared the two cells' addresses and made
+                // `Color::Red == Color::Red` false. Two `i32` loads and one compare: no
+                // data-dependent exit, unlike the `str` byte scan, so the constant-time gate
+                // tied to that scan does not apply. Admits only this one shape; every other
+                // pairing with a fieldless enum is refused below.
+                (EqualityOperand::EnumTag, EqualityOperand::EnumTag) if one_enum => {
+                    let lhs = self.lower_expr_to_var(&expr.lhs, env, stmts);
+                    let rhs = self.lower_expr_to_var(&expr.rhs, env, stmts);
+                    let lhs_tag =
+                        self.fresh_local(AirType::I32, AirValueKind::Copy, "__eq_lhs_tag");
+                    stmts.push(AirStmt::LoadField {
+                        dst: lhs_tag,
+                        base_ptr: lhs,
+                        offset: 0,
+                        ty: AirType::I32,
+                    });
+                    let rhs_tag =
+                        self.fresh_local(AirType::I32, AirValueKind::Copy, "__eq_rhs_tag");
+                    stmts.push(AirStmt::LoadField {
+                        dst: rhs_tag,
+                        base_ptr: rhs,
+                        offset: 0,
+                        ty: AirType::I32,
+                    });
+                    stmts.push(AirStmt::Assign {
+                        dst,
+                        val: AirValue::Binary {
+                            lhs: lhs_tag,
+                            op: expr.op,
+                            rhs: rhs_tag,
+                        },
+                    });
+                    return;
+                }
+                // A record, a tuple, an array, an enum with a payload variant, a reference, a
+                // slice or a closure has no comparison here but of addresses, which is not what
+                // `==` means for it. Fails CLOSED: refused, with the checker's T055 diagnostic,
+                // where this compared addresses. The type checker refuses each of these first,
+                // so this arm stands guard against a checker path that would admit one.
+                (EqualityOperand::Refused(kind), _) | (_, EqualityOperand::Refused(kind)) => {
+                    let ty = if matches!(lhs_class, EqualityOperand::Refused(_)) {
+                        &expr.lhs.ty
+                    } else {
+                        &expr.rhs.ty
+                    };
+                    self.refuse(refused_equality_diagnostic(expr.op, ty, kind, span));
+                    return;
+                }
+                // A fieldless enum against a value of another type: another enum, whose equal
+                // tag would name a different variant, a scalar, a handle, or a name that
+                // declares nothing. Fails CLOSED: refused with the T055 the checker reports for
+                // incomparable operands, which it reports for every such source program first.
+                (EqualityOperand::EnumTag, _) | (_, EqualityOperand::EnumTag) => {
+                    self.refuse(incomparable_operands_diagnostic(
+                        expr.op,
+                        &expr.lhs.ty,
+                        &expr.rhs.ty,
+                        span,
+                    ));
+                    return;
+                }
+                // A name that declares nothing (`EqualityOperand::UnknownNominal`): this lowering
+                // cannot tell what the value holds. Fails CLOSED: refused (T055), where it fell
+                // through to the address compare below; the checker refused the program at the
+                // name first (T066).
+                (EqualityOperand::UnknownNominal, _) | (_, EqualityOperand::UnknownNominal) => {
+                    self.refuse(incomparable_operands_diagnostic(
+                        expr.op,
+                        &expr.lhs.ty,
+                        &expr.rhs.ty,
+                        span,
+                    ));
+                    return;
+                }
+                // What SD-1 leaves as it was: scalars and `str` by value, the five handle types
+                // by identity, and `NotCovered` (an uninstantiated type parameter never reaches
+                // the lowering; an `i256` operand is refused by the checker's wide-integer arm).
+                // No failure direction is added here: the comparison lowers below exactly as it
+                // did, and every class SD-1 refuses is matched above, so a new refused class
+                // must fail closed in one of those arms, never here.
+                (
+                    EqualityOperand::Value
+                    | EqualityOperand::Identity
+                    | EqualityOperand::NotCovered,
+                    EqualityOperand::Value
+                    | EqualityOperand::Identity
+                    | EqualityOperand::NotCovered,
+                ) => {}
+            }
         }
         let lhs = self.lower_expr_to_var(&expr.lhs, env, stmts);
         let rhs = self.lower_expr_to_var(&expr.rhs, env, stmts);
@@ -5483,6 +5946,7 @@ impl<'a> FunctionLowerer<'a> {
         stmts.push(AirStmt::LoadDynamic {
             dst,
             base_ptr: load_base,
+            base_kind: AirDynamicBase::Aggregate,
             index,
             elem_size,
             ty: elem_air_type,
@@ -5502,9 +5966,12 @@ impl<'a> FunctionLowerer<'a> {
     /// PR P16 commit #2: dispatch on receiver type. The bounds-check
     /// length-source and the dynamic base_ptr differ per receiver:
     ///
-    /// - Array: length is at the array's header (offset 0); the base is
-    ///   the array pointer — the wasm layer bakes a `+4` header skip into
-    ///   the mem_arg so `index=0` lands at the first element.
+    /// - Array: the length is the type's compile-time `N` (since M6 ADDRESS
+    ///   LABEL round 11; the header at offset 0 still holds it, and the
+    ///   for-in loop and `.len()` read it there — only the CHECK's source
+    ///   moved, never the layout); the base is the array pointer — the wasm
+    ///   layer bakes a `+4` header skip into the mem_arg so `index=0` lands
+    ///   at the first element.
     ///
     /// - Slice (N20-P16): length is at `SLICE_LEN_OFFSET` (offset 4) of
     ///   the fat-pointer header; data_ptr is at `SLICE_DATA_PTR_OFFSET`
@@ -5526,7 +5993,7 @@ impl<'a> FunctionLowerer<'a> {
 
         // Refinement-typed array bounds (v1): a constant index proven
         // in-bounds at type-check (`bounds_proven`, SC-2) elides the runtime
-        // bounds check — the length `LoadField`, the index wrap, the `oob`
+        // bounds check — the length constant, the index wrap, the `oob`
         // compare, and the `TrapIf` are ALL skipped. Only ever set for an
         // Array receiver (a Slice has no static `N`), so the load base is the
         // array pointer; the element load keeps its `+4` header skip, so the
@@ -5542,10 +6009,32 @@ impl<'a> FunctionLowerer<'a> {
                 let data_ptr = self.slice_data_ptr_var(receiver, stmts);
                 (len, data_ptr)
             }
+            Type::Array { size, .. } => {
+                // M6 ADDRESS LABEL round 11: an array's length is the
+                // compile-time `N` of its type, so the check reads it as a
+                // constant — as `lower_slice_expr` does for a whole-array
+                // borrow — and never THROUGH the array. The header at offset
+                // 0 still holds `N` (the for-in loop and `.len()` read it
+                // there; the layout is unchanged, SC-6), but a load through
+                // the array carries the array's PAYLOAD label in the formal
+                // kernel: on a `[i64; N] @SecretCT` the length came out
+                // `@SecretCT` and the `TrapIf` below was a secret-dependent
+                // branch (I013, the raw-`@SecretCT` trap rule), so no
+                // `@SecretCT` array could be indexed by a variable. A
+                // constant is `@Public`. The self-hosted emitter mirrors
+                // this byte for byte (`cv_index_check`, claim 54).
+                let arr_len = self.fresh_local(AirType::U32, AirValueKind::Copy, "__bounds_len");
+                stmts.push(AirStmt::Assign {
+                    dst: arr_len,
+                    val: AirValue::IntLit(*size as i64),
+                });
+                (arr_len, receiver)
+            }
             _ => {
-                // Array (or Type::Error fallthrough — the type-check
-                // already fired a diagnostic; produce something
-                // well-defined to avoid panics during lowering).
+                // Type::Error fallthrough — the type-check already fired a
+                // diagnostic, so nothing lowered here is ever emitted;
+                // produce something well-defined (the header load) to
+                // avoid panics during lowering.
                 let arr_len = self.fresh_local(AirType::U32, AirValueKind::Copy, "__bounds_len");
                 stmts.push(AirStmt::LoadField {
                     dst: arr_len,
@@ -5557,20 +6046,13 @@ impl<'a> FunctionLowerer<'a> {
             }
         };
 
-        // If index is 64-bit, wrap to U32 for the bounds comparison.
-        // (Inherits PR AF's bounds-check shape; identical wasm output
-        // for Array fixtures pre-PR-P16.)
+        // The index reaches the bounds comparison as U32 at every width
+        // (`index_for_bounds_check`): a 64-bit index wraps, a 32-bit signed
+        // one is reinterpreted. (Inherits PR AF's bounds-check shape;
+        // identical wasm output for Array fixtures pre-PR-P16.)
         let index_air_type = lower_type(&index_expr.index.ty);
-        let bounds_index = if matches!(index_air_type, AirType::I64 | AirType::U64) {
-            let wrapped = self.fresh_local(AirType::U32, AirValueKind::Copy, "__idx32");
-            stmts.push(AirStmt::WrapI64 {
-                dst: wrapped,
-                src: index,
-            });
-            wrapped
-        } else {
-            index
-        };
+        let bounds_index =
+            self.index_for_bounds_check(index, index_air_type, "__idx32", "__idx_u32", stmts);
         let oob_cond = self.fresh_local(AirType::Bool, AirValueKind::Copy, "__oob");
         stmts.push(AirStmt::Assign {
             dst: oob_cond,
@@ -5661,6 +6143,7 @@ impl<'a> FunctionLowerer<'a> {
                         stmts.push(AirStmt::LoadDynamic {
                             dst: cur,
                             base_ptr: load_base,
+                            base_kind: AirDynamicBase::Aggregate,
                             index,
                             elem_size,
                             ty: elem_ty,
@@ -5677,6 +6160,7 @@ impl<'a> FunctionLowerer<'a> {
                 };
                 stmts.push(AirStmt::StoreDynamic {
                     base_ptr: load_base,
+                    base_kind: AirDynamicBase::Aggregate,
                     index,
                     elem_size,
                     val,
@@ -5728,18 +6212,15 @@ impl<'a> FunctionLowerer<'a> {
         // Materialize start. Default to 0 if omitted.
         let start = if let Some(start_expr) = &slice.start {
             let raw = self.lower_expr_to_var(start_expr, env, stmts);
-            // Coerce 64-bit indices to U32 for the bounds-check
-            // comparison. Same pattern as `lower_index_expr`.
-            if matches!(lower_type(&start_expr.ty), AirType::I64 | AirType::U64) {
-                let wrapped = self.fresh_local(AirType::U32, AirValueKind::Copy, "__slice_start32");
-                stmts.push(AirStmt::WrapI64 {
-                    dst: wrapped,
-                    src: raw,
-                });
-                wrapped
-            } else {
-                raw
-            }
+            // Coerce to U32 for the bounds-check comparisons, at every
+            // width. Same pattern as `lower_index_expr`.
+            self.index_for_bounds_check(
+                raw,
+                lower_type(&start_expr.ty),
+                "__slice_start32",
+                "__slice_start_u32",
+                stmts,
+            )
         } else {
             let z = self.fresh_local(AirType::U32, AirValueKind::Copy, "__slice_start_default");
             stmts.push(AirStmt::Assign {
@@ -5776,16 +6257,13 @@ impl<'a> FunctionLowerer<'a> {
         // Materialize end. Default to receiver_len if omitted.
         let end = if let Some(end_expr) = &slice.end {
             let raw = self.lower_expr_to_var(end_expr, env, stmts);
-            if matches!(lower_type(&end_expr.ty), AirType::I64 | AirType::U64) {
-                let wrapped = self.fresh_local(AirType::U32, AirValueKind::Copy, "__slice_end32");
-                stmts.push(AirStmt::WrapI64 {
-                    dst: wrapped,
-                    src: raw,
-                });
-                wrapped
-            } else {
-                raw
-            }
+            self.index_for_bounds_check(
+                raw,
+                lower_type(&end_expr.ty),
+                "__slice_end32",
+                "__slice_end_u32",
+                stmts,
+            )
         } else {
             receiver_len
         };
@@ -5886,6 +6364,10 @@ impl<'a> FunctionLowerer<'a> {
         let _ = slice_expr;
     }
 
+    /// The `Ok(..)` / `Err(..)` shortcut: a `{ tag, value }` record, laid out as the stdlib
+    /// `Result` enum is (an `i32` tag at offset 0, the payload at offset 4), whose tag is the
+    /// variant's index (`RESULT_OK_TAG` / `RESULT_ERR_TAG`). So a `match`, `?` and the stdlib
+    /// methods read it exactly as they read a `Result::Ok(..)` / `Result::Err(..)` construct.
     fn lower_result_ctor(
         &mut self,
         dst: VarId,
@@ -5894,15 +6376,20 @@ impl<'a> FunctionLowerer<'a> {
         stmts: &mut StatementBuffer,
     ) {
         let value = self.lower_expr_to_var(&result.value, env, stmts);
-        let tag = self.fresh_local(AirType::Bool, AirValueKind::Copy, "result_tag");
+        let tag = self.fresh_local(AirType::I32, AirValueKind::Copy, "result_tag");
+        let variant_index = if result.is_ok {
+            RESULT_OK_TAG
+        } else {
+            RESULT_ERR_TAG
+        };
         stmts.push(AirStmt::Assign {
             dst: tag,
-            val: AirValue::BoolLit(result.is_ok),
+            val: AirValue::IntLit(i64::from(variant_index)),
         });
         stmts.push(AirStmt::Assign {
             dst,
             val: AirValue::RecordConstruct {
-                fields: vec![("is_ok".to_owned(), tag), ("value".to_owned(), value)],
+                fields: vec![("tag".to_owned(), tag), ("value".to_owned(), value)],
             },
         });
     }
@@ -6138,15 +6625,18 @@ impl<'a> FunctionLowerer<'a> {
         (payload_buf, payload_len)
     }
 
+    /// `scrutinee` is the scrutinee's local and its AIR type, which an integer pattern literal is
+    /// lowered at (`int_pattern_type`).
     fn lower_match_arms(
         &mut self,
         arms: &[TypedMatchArm],
-        scrutinee: VarId,
+        scrutinee: (VarId, AirType),
         env: LookupMap<String, VarId>,
         block_id: BlockId,
         stmts: StatementBuffer,
         exit_block: BlockId,
     ) {
+        let (scrutinee, scrutinee_ty) = scrutinee;
         // Empty match: nothing to dispatch — fall straight through to the join.
         if arms.is_empty() {
             self.blocks.push(LoweringBlock {
@@ -6293,7 +6783,12 @@ impl<'a> FunctionLowerer<'a> {
                 }
                 TypedPattern::Literal(literal) => {
                     let mut test_stmts = StatementBuffer::at(arm.span);
-                    let cond = self.lower_match_condition(scrutinee, literal, &mut test_stmts);
+                    let cond = self.lower_match_condition(
+                        scrutinee,
+                        scrutinee_ty,
+                        literal,
+                        &mut test_stmts,
+                    );
                     let next = self.fresh_block();
                     self.security
                         .control_policy
@@ -6352,7 +6847,11 @@ impl<'a> FunctionLowerer<'a> {
                     };
 
                     let mut lo_stmts = StatementBuffer::at(arm.span);
-                    let lo_var = self.fresh_local(AirType::I64, AirValueKind::Copy, "range_lo");
+                    let lo_var = self.fresh_local(
+                        int_pattern_type(scrutinee_ty, lo_val),
+                        AirValueKind::Copy,
+                        "range_lo",
+                    );
                     lo_stmts.push(AirStmt::Assign {
                         dst: lo_var,
                         val: AirValue::IntLit(lo_val),
@@ -6385,7 +6884,11 @@ impl<'a> FunctionLowerer<'a> {
                     });
 
                     let mut hi_stmts = StatementBuffer::at(arm.span);
-                    let hi_var = self.fresh_local(AirType::I64, AirValueKind::Copy, "range_hi");
+                    let hi_var = self.fresh_local(
+                        int_pattern_type(scrutinee_ty, hi_val),
+                        AirValueKind::Copy,
+                        "range_hi",
+                    );
                     hi_stmts.push(AirStmt::Assign {
                         dst: hi_var,
                         val: AirValue::IntLit(hi_val),
@@ -6621,6 +7124,7 @@ impl<'a> FunctionLowerer<'a> {
                             preamble.push(AirStmt::LoadDynamic {
                                 dst,
                                 base_ptr: load_base,
+                                base_kind: AirDynamicBase::Aggregate,
                                 index: idx_var,
                                 elem_size,
                                 ty: elem_air_type,
@@ -6831,6 +7335,7 @@ impl<'a> FunctionLowerer<'a> {
     fn lower_match_condition(
         &mut self,
         scrutinee: VarId,
+        scrutinee_ty: AirType,
         literal: &Literal,
         stmts: &mut StatementBuffer,
     ) -> VarId {
@@ -6879,7 +7384,7 @@ impl<'a> FunctionLowerer<'a> {
 
         let literal_var = self.fresh_local(
             match literal {
-                Literal::Int(_) => AirType::I64,
+                Literal::Int(value) => int_pattern_type(scrutinee_ty, *value),
                 Literal::Float(_) => AirType::F64,
                 Literal::Bool(_) => AirType::Bool,
                 Literal::Str(_) => unreachable!("Str handled above"),
@@ -7053,6 +7558,7 @@ struct LoweredFunctionBody {
     security: AirSecurityMetadata,
     blocks: Vec<AirBlock>,
     block_multiplicity: Vec<Option<u64>>,
+    refusals: Vec<Diagnostic>,
 }
 
 /// HOF / N14-HOF: build the AIR signature for a CallIndirect against
@@ -7080,6 +7586,24 @@ fn build_indirect_call_signature(callee_ty: &Type) -> (Vec<AirType>, AirType) {
     air_params.extend(params.iter().map(lower_type));
     let air_ret = lower_type(ret);
     (air_params, air_ret)
+}
+
+/// The AIR type an integer pattern literal is lowered at for a `match` on a scrutinee of AIR
+/// type `scrutinee`: the scrutinee's own width when it is a 4-byte integer that holds the
+/// literal, so the arm test's two operands share a value type, and `I64` otherwise. The literal
+/// was always `I64`, so on an `i32` or `u32` scrutinee the test compared an i32 with an i64 and the
+/// module failed wasm validation (L1 review 1). The type checker refuses a pattern literal its
+/// scrutinee's type cannot hold (T081); as a backstop, such a literal stays `I64` here (fails
+/// closed: its test is then refused by the backend's operand rule, Y002, never wrapped into a
+/// value of the scrutinee's type). A `u256` scrutinee's literal stays `I64` too, though the
+/// checker admits it: its test compares the scrutinee's pointer with an `i64`, which the operand
+/// rule refuses the same way (L1 review 2; the checker's side is recorded in KNOWN_GAPS.md).
+fn int_pattern_type(scrutinee: AirType, value: i64) -> AirType {
+    match scrutinee {
+        AirType::I32 if i32::try_from(value).is_ok() => AirType::I32,
+        AirType::U32 if u32::try_from(value).is_ok() => AirType::U32,
+        _ => AirType::I64,
+    }
 }
 
 pub(crate) fn lower_type(ty: &Type) -> AirType {

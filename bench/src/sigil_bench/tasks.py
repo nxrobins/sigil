@@ -48,6 +48,10 @@ class Grants(BaseModel):
     kv: list[str] = Field(default_factory=list)
     kv_write: list[str] = Field(default_factory=list)
     secret: list[str] = Field(default_factory=list)
+    # Capability TYPES the host grants to the tool's entry (`sigil forge --grant-cap <Type>`),
+    # e.g. ["Declassify"] for a tool that releases a secret result. sigil-mcp grants no entry
+    # capability, so `SigilMCP.forge` runs a forge that carries one through the `sigil` CLI.
+    caps: list[str] = Field(default_factory=list)
 
     def to_mcp(self) -> dict[str, list[str]]:
         out: dict[str, list[str]] = {}
@@ -67,6 +71,8 @@ class Grants(BaseModel):
             out["kv_write"] = self.kv_write
         if self.secret:
             out["secret"] = self.secret
+        if self.caps:
+            out["caps"] = self.caps
         return out
 
 

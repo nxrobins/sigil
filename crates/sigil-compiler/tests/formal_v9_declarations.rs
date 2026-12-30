@@ -472,44 +472,72 @@ fn committed_wire_fixtures_match_the_explicit_generator_and_inventory() {
     );
 }
 
-fn declaration_jobs_are_gated(workflow: &str) -> bool {
-    ["checks", "portability"].into_iter().all(|job| {
-        let marker = format!("\n  {job}:\n");
-        let Some((_, body)) = workflow.split_once(&marker) else {
-            return false;
-        };
-        let commands: Vec<_> = body
-            .lines()
-            .take_while(|line| {
-                !line.starts_with("  ") || line.starts_with("   ") || line.trim().starts_with('#')
-            })
-            .map(str::trim)
-            .filter(|line| line.starts_with("cargo test "))
-            .collect();
-        ["v9_declaration_parity", "formal_v9_declarations"]
-            .into_iter()
-            .all(|target| {
-                let target = format!("--test {target}");
-                commands.iter().any(|command| command.contains(&target))
-            })
-    })
+/// `test` (ci.yml) is the required lane that names these suites; `portability` runs them
+/// per host, and lives in its own workflow file (portability.yml) since the per-push path
+/// stopped carrying it -- so each job is looked up in the file that defines it.
+fn declaration_jobs_are_gated(ci: &str, portability: &str) -> bool {
+    job_names_declaration_suites(ci, "test")
+        && job_names_declaration_suites(portability, "portability")
+}
+
+fn job_names_declaration_suites(workflow: &str, job: &str) -> bool {
+    let marker = format!("\n  {job}:\n");
+    let Some((_, body)) = workflow.split_once(&marker) else {
+        return false;
+    };
+    // A folded `run: >-` command continues on lines that begin with a flag, so a `--test`
+    // on a continuation line belongs to the `cargo test` above it; any other line ends it.
+    let mut commands: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in body
+        .lines()
+        .take_while(|line| {
+            !line.starts_with("  ") || line.starts_with("   ") || line.trim().starts_with('#')
+        })
+        .map(str::trim)
+    {
+        if line.starts_with("cargo test ") {
+            commands.push(line.to_string());
+            open = true;
+        } else if open && line.starts_with("--") {
+            let command = commands.last_mut().expect("an open command was pushed");
+            command.push(' ');
+            command.push_str(line);
+        } else {
+            open = false;
+        }
+    }
+    ["v9_declaration_parity", "formal_v9_declarations"]
+        .into_iter()
+        .all(|target| {
+            let target = format!("--test {target}");
+            commands.iter().any(|command| command.contains(&target))
+        })
 }
 
 #[test]
 fn declaration_parity_cannot_disappear_from_required_or_portability_ci() {
-    let workflow = include_str!("../../../.github/workflows/ci.yml");
-    assert!(declaration_jobs_are_gated(workflow));
-    assert!(!declaration_jobs_are_gated(""));
+    let ci = include_str!("../../../.github/workflows/ci.yml");
+    let portability = include_str!("../../../.github/workflows/portability.yml");
+    assert!(declaration_jobs_are_gated(ci, portability));
+    assert!(!declaration_jobs_are_gated("", portability));
+    assert!(!declaration_jobs_are_gated(ci, ""));
     for target in ["v9_declaration_parity", "formal_v9_declarations"] {
-        let changed = workflow.replacen(&format!("--test {target}"), "--test planted_missing", 1);
+        let planted = format!("--test {target}");
+        let changed = ci.replacen(&planted, "--test planted_missing", 1);
         assert!(
-            !declaration_jobs_are_gated(&changed),
+            !declaration_jobs_are_gated(&changed, portability),
             "removed required {target}"
         );
-        let changed = workflow.replace(&format!("--test {target}"), "--test planted_missing");
+        let changed = ci.replace(&planted, "--test planted_missing");
         assert!(
-            !declaration_jobs_are_gated(&changed),
+            !declaration_jobs_are_gated(&changed, portability),
             "comments cannot replace {target}"
+        );
+        let changed = portability.replacen(&planted, "--test planted_missing", 1);
+        assert!(
+            !declaration_jobs_are_gated(ci, &changed),
+            "removed portability {target}"
         );
     }
 }

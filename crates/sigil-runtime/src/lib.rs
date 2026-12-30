@@ -16,6 +16,7 @@ pub mod fuel;
 pub mod grants;
 pub mod host_contract;
 pub mod message;
+mod module_cache;
 pub mod runtime;
 pub mod serve;
 pub mod supervisor;
@@ -25,12 +26,14 @@ pub use actor::{ActorId, ActorInstance};
 pub use audit::{AuditEvent, AuditEventKind, AuditLog};
 pub use capability::{Capability, CapabilityError, CapabilityId, CapabilityTable, FuelCapability};
 pub use ephemeral::{
-    ToolError, ToolResult, execute_ephemeral, execute_ephemeral_with_memory_budget,
+    ToolError, ToolResult, execute_ephemeral, execute_ephemeral_with_budgets,
+    execute_ephemeral_with_entry_caps, execute_ephemeral_with_memory_budget,
 };
 pub use fuel::{FuelBudget, FuelExhausted};
 pub use grants::{
-    FsGrant, FsWriteGrant, GrantValidationError, HttpMethod, IoGrants, KvGrant, KvWriteGrant,
-    MAX_GRANTS_PER_CATEGORY, NetGrant, RandomGrant, SecretGrant, TimeGrant, Z3Grant,
+    CapGrant, EntryCapsMismatch, FsGrant, FsWriteGrant, GrantValidationError, HttpMethod, IoGrants,
+    KvGrant, KvWriteGrant, MAX_GRANTS_PER_CATEGORY, NetGrant, RandomGrant, SecretGrant, TimeGrant,
+    Z3Grant,
 };
 pub use message::{Message, MessageQueue};
 pub use runtime::{RuntimeBootReport, RuntimeError, RuntimeHost, WasmParamKind};

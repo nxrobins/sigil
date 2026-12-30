@@ -603,6 +603,14 @@ impl Mirror {
             .map_err(|e| e.to_string())?;
         let func = find_tool_main(&instance, &mut store).ok_or("no tool_main export")?;
         let ty = func.ty(&store);
+        // As the shipped `execute_ephemeral`, which states no capability type: an entry
+        // with a parameter past its two inputs is refused, never filled in.
+        if ty.params().len() != 2 {
+            return Err(format!(
+                "the entry takes {} parameter(s); the mirror runs a two-input entry only",
+                ty.params().len()
+            ));
+        }
         let params: Vec<Val> = ty
             .params()
             .enumerate()
@@ -674,21 +682,24 @@ fn alloc_from_bump(
     Ok(ptr)
 }
 
+/// The entry by the shipped rule (`sigil_abi::select_tool_entry`, as `ephemeral.rs`'s
+/// `find_tool_main`): the one function export named `<module>__tool_main`; none, or more
+/// than one, is no entry.
 fn find_tool_main(
     instance: &wasmtime::Instance,
     store: &mut Store<MirrorData>,
 ) -> Option<wasmtime::Func> {
-    if let Some(f) = instance.get_func(&mut *store, "tool__tool_main") {
-        return Some(f);
+    let function_exports: Vec<String> = instance
+        .exports(&mut *store)
+        .filter_map(|export| {
+            let name = export.name().to_owned();
+            export.into_func().map(|_| name)
+        })
+        .collect();
+    match sigil_abi::select_tool_entry(function_exports.iter().map(String::as_str)) {
+        sigil_abi::ToolEntrySelection::Unique(name) => instance.get_func(&mut *store, name),
+        sigil_abi::ToolEntrySelection::Absent | sigil_abi::ToolEntrySelection::Ambiguous(_) => None,
     }
-    for export in instance.exports(&mut *store) {
-        if export.name().contains("tool_main")
-            && let Some(f) = export.into_func()
-        {
-            return Some(f);
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------

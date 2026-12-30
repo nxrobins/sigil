@@ -151,9 +151,11 @@ during it or drop the idea permanently.
   (function names) instead of line numbers, per the STYLE.md convention that quoted
   text, not line numbers, is the anchor.
 
-Also noted, not new debt: on no-solver builds ordinary refinement obligations are
-accepted undischarged (a documented decision in `type_check_v2/mod.rs`; T215
-construction subsumption stays fail-closed) — bounded by the `solver_verified = false`
+Also noted, not new debt: until DBC-1b (2026-10-14) a no-solver build accepted ordinary
+refinement obligations undischarged (T215 construction subsumption stayed fail-closed);
+since then the native decider (`refinement_decide.rs`) decides every obligation in both
+builds and a solver build cross-checks it against Z3 (design-by-contract spec, DBC-1), so
+what a no-solver build leaves unproved is capability flow — bounded by the `solver_verified = false`
 cert witness (ET-M3, single false-biased assignment site pinned by
 `z3_guard_fences.rs`) and the CLI execution gate (R817) that refuses to run unverified
 artifacts.

@@ -20,7 +20,11 @@ SIGIL's production guarantees apply only when all of the following are true:
 5. A command that requires a verification certificate validates source, module, schema-v9 formal
    evidence, effects, current solver status, and, when the authenticated-release profile is
    requested, Ed25519 certificate provenance before execution.
-6. Runtime grants are no broader than the policy supplied by the host.
+6. Runtime grants are no broader than the policy supplied by the host. A tool's entry takes its
+   two inputs and capability parameters only; each capability parameter is a grant the host makes
+   (`sigil forge --grant-cap <Type>`, gated in both directions, `R822`), never a handle the runtime
+   fills in — so a declassification inside a tool is the host's decision, made where the tool is
+   run.
 
 The combined CSIR Lean kernel is production enforcement. Its shipped-checker composition boundary
 is the [`PLC-2026-09-07` production Lean composition profile](specs/production-lean-composition.md);
@@ -61,7 +65,16 @@ SIGIL uses `Public < Internal < Secret < SecretCT`.
 - Nested handler, effect-clause, closure, and region blocks use the same complete statement
   analysis as function bodies; their tail expression supplies only the enclosing expression value.
 - Declassification is explicit and capability-gated. `SecretCT` requires the two-step
-  `declassify_ct` then `declassify` path.
+  `declassify_ct` then `declassify` path. In a tool the capabilities are entry parameters the host
+  grants (`--grant-cap`); a `tool_main` taking one that nobody granted does not run, and neither
+  does one whose result is declared above `@Public` (`S002` from `compile_tool`, so from `forge`,
+  `sigil-mcp` and `sigil-serve`, and from a single-file `sigil check` and `sigil-mcp`'s
+  `sigil_check`; `R800` from `run --package`; `sigil check --package` does not check the entry
+  yet). That rule
+  is about the declared result: the taint checker refuses a secret reaching a `@Public` result
+  except through such a release, with the accepted residuals SR-025 (a callee that sinks a raw
+  load inside its own body) and SR-026 (the allocation-size channel) in `RESIDUAL_RISKS.md`, and
+  the termination and timing exclusion stated below.
 - A free non-generic function may declare parameters and its return `@Flow` — taint-POLYMORPHIC,
   quantifying over `Public`, `Internal` and `Secret`. The result's label is the least upper bound
   of the arguments, so a `@Flow` codec handed `Internal` bytes returns `Internal` bytes. This is
@@ -166,7 +179,7 @@ to acceptance, or treating `Unknown` as proof is not.
 | `sigil-runtime` | Wasm isolation, import validation, grants, actor/capability tables, memory and fuel traps | Always at execution | Runtime differential census, state-machine property tests |
 | `sigil-cli` and `sigil-mcp` | Certificate loading, re-derivation, policy comparison, fail-closed execution gate | Corresponding command surface | Tamper and unverified-certificate canaries |
 | Wasmtime 43.0.2 | WebAssembly validation, isolation, execution semantics | Runtime execution | Lockfile pin, runtime adversarial tests |
-| Z3 crate 0.12.1 / native Z3 4.12.2 | Capability and refinement query verdicts | Solver-enabled verification | Pinned native artifact, fragment guard, deterministic resource limits, corpus order tests |
+| Z3 crate 0.25.2 (z3-sys 0.14.4, bindings generated from the pinned header) / native Z3 4.16.0 | Capability and refinement query verdicts | Solver-enabled verification | Pinned native artifact, fragment guard, deterministic resource limits, corpus order tests |
 | SHA-256 implementation | Source/module fingerprint binding | Certificate paths | Known-answer and same-length mutation tests |
 | Rust and native dependencies | Memory safety and library semantics of the trusted host | Build and execution | Locked dependencies, CI, advisory review |
 | OS and hardware | Process, filesystem, networking, clocks, and machine isolation | Deployment | Outside the in-repo proof boundary |

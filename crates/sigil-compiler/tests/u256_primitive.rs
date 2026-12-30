@@ -11,6 +11,7 @@
 //! and wide (>64-bit) literals are DEFERRED to U1/U2 and must fail-closed here.
 
 use sigil_compiler::compile_named_module;
+use sigil_test_utils::pipeline::typecheck_or_panic;
 
 fn assert_compiles_clean(source: &str, label: &str) {
     let result = compile_named_module(format!("u256_{label}.sigil"), source);
@@ -245,6 +246,114 @@ fn wide_literal_in_i64_context_is_rejected() {
         !assert_rejected(src, "wide_in_i64").is_empty(),
         "a wide literal in i64 context must be rejected"
     );
+}
+
+#[test]
+fn u256_value_without_a_u256_type_name_compiles() {
+    // IR-01 d: a wide literal types as u256 (PR-U2), but `u256.sigil` was injected
+    // only for a `u256` / `i256` type name, so an operator on a value that never
+    // names the type found no `u256_*` function and AIR lowering panicked (the
+    // audit's FNV-1a program first; through `sigil-mcp`, the server). Each spelling
+    // gives a value the type u256 without naming it: a wide decimal or hex literal,
+    // `i64::MIN` written as a literal (a wide literal negated), and the two
+    // constructors. Each now compiles.
+    for (label, body) in [
+        (
+            "fnv",
+            "let mut h = 14695981039346656037;\n    h = h * 1099511628211;\n    return 0;",
+        ),
+        (
+            "eq",
+            "let d = 9223372036854775808;\n    if d == 0 { return 1; }\n    return 0;",
+        ),
+        (
+            "hex",
+            "if 0xffffffffffffffff > 1 { return 1; }\n    return 0;",
+        ),
+        ("min", "let d = -9223372036854775808;\n    return 0;"),
+        (
+            "from_i64",
+            "let a = u256_from_i64(1);\n    let b = u256_from_i64(2);\n    \
+             if a < b { return 1; }\n    return 0;",
+        ),
+        (
+            "make",
+            "let a = u256_make(1, 0, 0, 0);\n    if a == a { return 1; }\n    return 0;",
+        ),
+    ] {
+        let source = format!("module main;\nfn f() -> i64 {{\n    {body}\n}}\n");
+        assert_compiles_clean(&source, &format!("untyped_{label}"));
+    }
+}
+
+#[test]
+fn u256_operator_without_its_helper_in_scope_is_refused() {
+    // IR-01 d, failing closed: a u256 operator lowers to a call to its `u256_*`
+    // helper, and when no function of that name is in scope the lowering refuses
+    // the program with Y001 at the operator instead of panicking. Through the
+    // pipeline every u256 value now injects `u256.sigil`, so this types the program
+    // with no ambient stdlib at all and runs the lowering on its own.
+    let typed = typecheck_or_panic(
+        "module main;\nfn less(a: u256, b: u256) -> bool {\n    return a < b;\n}\n",
+    );
+    let refused = sigil_compiler::air::lower_checked(&typed)
+        .expect_err("a u256 operator with no `u256_lt` in scope must be refused");
+    let codes: Vec<&str> = refused.iter().map(|d| d.code().as_str()).collect();
+    assert_eq!(codes, ["Y001"]);
+    assert!(
+        refused[0].message().contains("u256_lt"),
+        "the refusal names the missing helper: {}",
+        refused[0].message()
+    );
+}
+
+#[test]
+fn operator_the_backend_cannot_encode_is_refused() {
+    // IR-01 e: in a u256 slot, `1000 * -1` narrows `1000` to u256 but leaves `-1`,
+    // which no u256 holds, at its i64 default, so the multiplication reached the
+    // backend as a pointer times an i64. No instruction encodes that, and the
+    // emitter's catch-all panicked (wasm.rs:2820 on main). The backend's own table
+    // now refuses it with Y002 at the operation, in a return and in an annotated let.
+    // `+` and `-` did not panic: the table has the pointer-width add and subtract the
+    // slice lowering uses, so they emitted an `i32.add` of an i32 and an i64, which
+    // passed `check` and failed wasm validation when run. Operands of two value types
+    // are refused too (L1 review 1).
+    for (label, body) in [
+        ("mul_neg_return", "return (1000 * -1);"),
+        ("mul_neg_let", "let x: u256 = 1000 * -1;\n    return x;"),
+        ("add_neg_return", "return (1000 + -1);"),
+        ("sub_neg_return", "return (1000 - -1);"),
+    ] {
+        let source = format!("module m;\nfn c() -> u256 {{\n    {body}\n}}\n");
+        assert_eq!(assert_rejected(&source, label), ["Y002"]);
+    }
+}
+
+#[test]
+fn literal_or_range_arm_on_a_u256_scrutinee_is_refused() {
+    // Y002's third source (L1 review 2): the type checker admits an integer literal
+    // pattern on a u256 scrutinee, and the lowering tests the arm by comparing the
+    // scrutinee, a pointer to its 32-byte cell, with the literal at its i64 default
+    // (`int_pattern_type` narrows a literal only to a 4-byte scrutinee). On f401e30a
+    // the literal arm passed `check` and its module failed validation when run, and
+    // the range arm panicked in the emitter's catch-all (wasm.rs:2820). The backend's
+    // table refuses each comparison the arm's test makes: the literal's `==`, and the
+    // range's two bounds (`>=`, `<=`). The checker's admission is lane C's
+    // (tests/attack/KNOWN_GAPS.md).
+    for (label, arm, codes) in [
+        ("literal_arm", "5 => { return 1; },", &["Y002"][..]),
+        (
+            "range_arm",
+            "0..=9 => { return 1; },",
+            &["Y002", "Y002"][..],
+        ),
+    ] {
+        let source = format!(
+            "module m;\nfn c(b: u256) -> i64 {{\n    match b {{\n        {arm}\n        \
+             _ => {{ return 0; }},\n    }}\n}}\n"
+        );
+        assert_eq!(assert_rejected(&source, label), codes, "{label}");
+    }
 }
 
 #[test]

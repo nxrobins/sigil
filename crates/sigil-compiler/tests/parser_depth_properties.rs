@@ -25,9 +25,10 @@ use proptest::prelude::*;
 use sigil_compiler::compile_named_module;
 
 /// Compile on a generous-stack thread — `cargo test`/proptest worker threads
-/// get a ~2 MB stack, far under the 8 MB main-thread stack the CLI/MCP parse
-/// on (where the cap was tuned). A regression that removed a guard must raise
-/// S007; if it instead overflowed, THIS thread aborts the whole test process,
+/// get a ~2 MB stack, far under the 8 MB main-thread stack the CLI compiles
+/// on. The parser descends on a stack of its own, but the passes after it
+/// walk the tree on the caller's. A regression that removed a guard must raise
+/// S007; if it instead overflowed, a thread aborts the whole test process,
 /// which is itself the (loud) failure signal. Mirrors `parser_depth_cap.rs`.
 fn emitted_codes(source: String) -> Vec<String> {
     std::thread::Builder::new()
@@ -114,6 +115,43 @@ const SHAPES: &[Shape] = &[
         // distinct borrow prefixes — the recursion this shape is meant to
         // exercise — while `1` is unchanged.
         render: |n| wrap_expr(&format!("{}1", "& ".repeat(n))),
+    },
+    // IR-01 classes h and k (audit 2026-11-10): the two expression shapes the
+    // first shape table missed. A hole nests through the LEXER before the
+    // parser sees it, and a constructor call is the costliest descent per
+    // level (the debug build ran out of an 8 MB stack at 121 of them).
+    // These three shapes PASS on the base too: at this file's depths, on its
+    // 32 MB thread, neither fault shows. They guard the rewrites from here on;
+    // the tests that failed on the base are in `parser_depth_cap.rs`.
+    Shape {
+        name: "nested-fstring-hole",
+        chokepoint: "parse_prefix_expr",
+        render: |n| wrap_expr(&format!("{}1{}", "f\"{".repeat(n), "}\"".repeat(n))),
+    },
+    Shape {
+        name: "nested-enum-constructor",
+        chokepoint: "parse_prefix_expr",
+        render: |n| wrap_expr(&format!("{}1{}", "E::V(".repeat(n), ")".repeat(n))),
+    },
+    Shape {
+        name: "nested-call-argument",
+        chokepoint: "parse_prefix_expr",
+        render: |n| wrap_expr(&format!("{}1{}", "g(".repeat(n), ")".repeat(n))),
+    },
+    // ── item chokepoint (the misplaced-item branch of `parse_actor`) ──
+    // F1 review 1, B1: the one recursion the first three chokepoints did not
+    // cover. A nested actor is always an error (P011), and it is still a
+    // descent: `parse_actor` -> `parse_item` -> `parse_actor`.
+    Shape {
+        name: "nested-actor-item",
+        chokepoint: "parse_actor",
+        render: |n| {
+            format!(
+                "module sigil;\n{}{}",
+                "actor A {\n".repeat(n),
+                "}\n".repeat(n)
+            )
+        },
     },
     // ── type chokepoint (parse_type_expr) ──
     Shape {

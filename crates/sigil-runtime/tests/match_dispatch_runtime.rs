@@ -13,6 +13,9 @@
 //! negative-sentinel trap convention (`return 0 - v`), mirroring
 //! `array_contains.rs`; tested values are >= 1 so 0 is never ambiguous with a
 //! packed-pointer return.
+//!
+//! `==` / `!=` on a fieldless enum read the same tag the dispatch tests (SD-1), so
+//! their runtime rows live here too.
 
 mod common;
 
@@ -94,6 +97,46 @@ fn range_match() {
     );
 }
 
+/// A literal or range arm on a 4-byte scrutinee. The pattern's literal was lowered as an `i64`
+/// whatever the scrutinee's width, so each arm test compared an `i32` with an `i64`: the module
+/// passed `check` and failed wasm validation when run (on f401e30a's binary), and the Y002
+/// operand rule then refused it at compile time (L1 review 1). The literal is lowered at the
+/// scrutinee's width now. The `u32` rows above `i32::MAX` check the unsigned compares.
+#[test]
+fn literal_and_range_arms_on_a_four_byte_scrutinee() {
+    let arms = "        2 => { r = 22; },\n        48..=57 => { r = 77; },\n        \
+                3000000000..=4100000000 => { r = 55; },\n        _ => { r = 99; }";
+    let rows: [(&str, &str, i64); 9] = [
+        ("i32", "2", 22),
+        ("i32", "50", 77),
+        ("i32", "-50", 99),
+        ("u32", "2", 22),
+        ("u32", "57", 77),
+        ("u32", "58", 99),
+        ("u32", "3000000000", 55),
+        ("u32", "4100000000", 55),
+        ("u32", "4200000000", 99),
+    ];
+    for (ty, a, want) in rows {
+        // The `u32` range does not fit an `i32`, and the type checker refuses it there; drop it.
+        let arms = if ty == "i32" {
+            arms.replace("        3000000000..=4100000000 => { r = 55; },\n", "")
+        } else {
+            arms.to_string()
+        };
+        let src = format!(
+            "module tool;\n\
+             pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {{\n\
+             \x20   let a: {ty} = {a};\n\
+             \x20   let mut r: i64 = 0;\n\
+             \x20   match a {{\n{arms}\n    }}\n\
+             \x20   return 0 - r;\n\
+             }}\n"
+        );
+        assert_eq!(run_neg(&src), want, "`{a}` as {ty}");
+    }
+}
+
 /// A chain of sibling `match` statements — each must dispatch independently and
 /// the cumulative effect must be correct (exercises the flat block-per-match
 /// emission back-to-back).
@@ -131,6 +174,84 @@ fn enum_match_binds_payload() {
         \x20   return 0 - r;\n\
         }\n";
     assert_eq!(run_neg(src), 140, "B(40) → 40 + 100");
+}
+
+// SD-1 (owner decision b, 2026-11-10): `==` / `!=` on an enum whose every variant is
+// fieldless compare the TAG that the dispatch above tests. They compared the two values' heap
+// cells by ADDRESS, so two separately built `Color::Red` were unequal and a value compared
+// equal only to itself (the audit's e01 printed `0 0 1 1 1 0 0 0`). One decimal digit per
+// comparison below, 1 for true.
+
+#[test]
+fn fieldless_enum_equality_compares_tags() {
+    let src = "module tool;\n\
+        enum Color { Red, Green }\n\
+        fn mk(k: i64) -> Color { if k == 0 { return Color::Red; } else { return Color::Green; } }\n\
+        fn b(c: bool) -> i64 { if c { return 1; } else { return 0; } }\n\
+        pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {\n\
+        \x20   let z = input_len;\n\
+        \x20   let c = Color::Green;\n\
+        \x20   let d = c;\n\
+        \x20   let mut r: i64 = 0;\n\
+        \x20   r = r * 10 + b(c == Color::Green);\n\
+        \x20   r = r * 10 + b(c == Color::Red);\n\
+        \x20   r = r * 10 + b(c != Color::Green);\n\
+        \x20   r = r * 10 + b(c == c);\n\
+        \x20   r = r * 10 + b(c == d);\n\
+        \x20   r = r * 10 + b(mk(1 + z) == mk(1 + z));\n\
+        \x20   r = r * 10 + b(mk(z) == mk(1 + z));\n\
+        \x20   r = r * 10 + b(Color::Red == Color::Red);\n\
+        \x20   return 0 - r;\n\
+        }\n";
+    assert_eq!(run_neg(src), 10011101, "the audit's e01, as one number");
+}
+
+/// Tags past 1, a field read, a call's result on both sides, and a generic enum whose
+/// variants carry nothing (`Tag<T>`, fieldless whatever `T` is).
+#[test]
+fn fieldless_enum_equality_reads_every_tag() {
+    let src = "module tool;\n\
+        enum Dir { N, E, S, W }\n\
+        record Cell { d: Dir, v: i64 }\n\
+        fn turn(d: Dir) -> Dir {\n\
+        \x20   match d {\n\
+        \x20       Dir::N => { return Dir::E; },\n\
+        \x20       Dir::E => { return Dir::S; },\n\
+        \x20       Dir::S => { return Dir::W; },\n\
+        \x20       Dir::W => { return Dir::N; },\n\
+        \x20   }\n\
+        }\n\
+        fn b(c: bool) -> i64 { if c { return 1; } else { return 0; } }\n\
+        pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {\n\
+        \x20   let c: Cell = Cell { d: Dir::W, v: 7 };\n\
+        \x20   let mut r: i64 = 0;\n\
+        \x20   r = r * 10 + b(c.d == Dir::W);\n\
+        \x20   r = r * 10 + b(turn(c.d) == Dir::N);\n\
+        \x20   r = r * 10 + b(turn(Dir::N) != Dir::E);\n\
+        \x20   r = r * 10 + b(turn(turn(Dir::N)) == Dir::S);\n\
+        \x20   r = r * 10 + b(Dir::S == Dir::W);\n\
+        \x20   r = r * 10 + b(turn(Dir::S) != turn(Dir::E));\n\
+        \x20   return 0 - r;\n\
+        }\n";
+    assert_eq!(run_neg(src), 110101, "four tags");
+    let src = "module tool;\n\
+        enum Tag<T> { On, Off }\n\
+        fn b(c: bool) -> i64 { if c { return 1; } else { return 0; } }\n\
+        fn flip(t: Tag<i64>) -> Tag<i64> {\n\
+        \x20   match t {\n\
+        \x20       Tag::On => { return Tag::Off; },\n\
+        \x20       Tag::Off => { return Tag::On; },\n\
+        \x20   }\n\
+        }\n\
+        pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {\n\
+        \x20   let t: Tag<i64> = Tag::On;\n\
+        \x20   let mut r: i64 = 0;\n\
+        \x20   r = r * 10 + b(t == Tag::On);\n\
+        \x20   r = r * 10 + b(flip(t) == Tag::On);\n\
+        \x20   r = r * 10 + b(flip(flip(t)) == t);\n\
+        \x20   return 0 - (r + 1000);\n\
+        }\n";
+    assert_eq!(run_neg(src), 1101, "a generic fieldless enum");
 }
 
 /// Nested match (a match inside another match's arm). The inner dispatch opens

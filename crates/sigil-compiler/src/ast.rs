@@ -1511,6 +1511,14 @@ pub struct MethodCallExpr {
     /// call resolve to a local whose type services the method. Synthetic
     /// (compiler-built) method calls set `false`.
     pub colon_spelled: bool,
+    /// The turbofish the source wrote on the method segment (`m::f::<i64>(x)`,
+    /// `Option::Some::<i64>(x)`): the parser folds every multi-segment call into
+    /// this shape, so a qualified generic call reaches the checker as a method
+    /// call, and the type arguments must ride along or be silently lost (LG-1).
+    /// The module-qualified and enum-variant reroutes (`methods.rs`) hand them to
+    /// the synthetic `Call` they build; a `.`-spelled chained call and every
+    /// synthetic (compiler-built) method call carry none.
+    pub type_args: Vec<TypeExpr>,
     pub span: Span,
 }
 

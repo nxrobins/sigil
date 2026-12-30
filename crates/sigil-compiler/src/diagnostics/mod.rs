@@ -258,9 +258,9 @@ impl Diagnostic {
         match self.span {
             Some(span) => {
                 let (line, col) = source.line_col(span.start);
-                let line_text = source.line_text(line);
+                let shown = LineWindow::around(source.text(), span.start);
                 let caret_width = span.len().clamp(1, 32);
-                let padding = " ".repeat(col.saturating_sub(1));
+                let padding = " ".repeat(shown.caret_column);
                 let carets = "^".repeat(caret_width);
 
                 format!(
@@ -270,7 +270,7 @@ impl Diagnostic {
                     line,
                     col,
                     line,
-                    line_text,
+                    shown.text,
                     padding,
                     carets,
                 )
@@ -311,6 +311,98 @@ impl Diagnostic {
                     ),
                 },
             },
+        }
+    }
+}
+
+/// A source line of at most this many bytes is printed whole under its
+/// diagnostic. A longer one is printed as a window around the reported column
+/// ([`LineWindow`]). What that bounds is the echo of the line under each
+/// diagnostic: the whole line when it fits, else at most 160 characters and
+/// two cut marks, whatever the line.
+///
+/// It does not bound a rendering. A diagnostic's message can quote source
+/// text (a name, a type) at any length, and nothing here shortens it: a 30 KB
+/// record name named by 2,000 T041 diagnostics printed 60.3 MB of text and
+/// 61 MB of JSON, measured by F2's first review; the shape predates this
+/// change. Nor is the number of diagnostics capped. The text is the messages,
+/// plus a bounded echo for each diagnostic.
+///
+/// Until 2026-11-11 every rendering printed the whole line and padded the
+/// caret row to the column, so N diagnostics on one line of N bytes cost N^2
+/// bytes: a 20 KB line of `;` rendered to 606 MB and took 1.9 GB to build
+/// (IR-02, audit 2026-11-10), through `check` and through `forge`.
+///
+/// Failure direction: nothing is dropped. Every diagnostic is still rendered,
+/// with its message and its true line and column; only the echo of an
+/// over-long line is cut, and each cut end is marked `...`. Neither the
+/// count of diagnostics nor the length of a message is capped here.
+const LINE_BYTES_SHOWN_WHOLE: usize = 240;
+/// Characters of an over-long line shown before the reported column.
+const WINDOW_LEAD_CHARS: usize = 60;
+/// Characters of an over-long line shown from the reported column on.
+const WINDOW_TRAIL_CHARS: usize = 100;
+
+/// The part of a source line a rendering echoes, and where the caret row
+/// starts under it.
+struct LineWindow<'a> {
+    /// The whole line, or a window of it with each cut end marked `...`.
+    text: std::borrow::Cow<'a, str>,
+    /// Characters between the start of `text` and the reported offset.
+    caret_column: usize,
+}
+
+impl<'a> LineWindow<'a> {
+    /// The line of `text` that holds byte `offset`: whole when it is at most
+    /// [`LINE_BYTES_SHOWN_WHOLE`] bytes, else [`WINDOW_LEAD_CHARS`] characters
+    /// before the offset and [`WINDOW_TRAIL_CHARS`] from it on. The line is
+    /// the one [`SourceFile::line_col`] and [`SourceFile::line_text`] agree on
+    /// (ended by `\n` or `\r\n`). It is found from the offset by two byte
+    /// searches, back to the line's start and on to its end, which between
+    /// them read the whole line once for every diagnostic: N diagnostics on a
+    /// line of L bytes search N times L bytes. Characters are counted only
+    /// inside the window, and only the window is copied.
+    fn around(text: &'a str, offset: usize) -> Self {
+        let mut at = offset.min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        let line_start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let newline = text[at..].find('\n').map(|found| at + found);
+        let mut line_end = newline.unwrap_or(text.len());
+        if newline.is_some() && text[line_start..line_end].ends_with('\r') {
+            line_end -= 1;
+        }
+        let line = &text[line_start..line_end];
+        // An offset on the line's own `\r` sits one column past its text.
+        let past_end = usize::from(at > line_end);
+        let at = at.min(line_end);
+
+        if line.len() <= LINE_BYTES_SHOWN_WHOLE {
+            return Self {
+                text: std::borrow::Cow::Borrowed(line),
+                caret_column: text[line_start..at].chars().count() + past_end,
+            };
+        }
+
+        let mut start = at;
+        let mut lead = 0;
+        while start > line_start && lead < WINDOW_LEAD_CHARS {
+            start -= 1;
+            while !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            lead += 1;
+        }
+        let end = text[at..line_end]
+            .char_indices()
+            .nth(WINDOW_TRAIL_CHARS)
+            .map_or(line_end, |(index, _)| at + index);
+        let cut_before = if start > line_start { "..." } else { "" };
+        let cut_after = if end < line_end { "..." } else { "" };
+        Self {
+            text: std::borrow::Cow::Owned(format!("{cut_before}{}{cut_after}", &text[start..end])),
+            caret_column: cut_before.len() + lead + past_end,
         }
     }
 }
@@ -543,5 +635,142 @@ mod tests {
             rendered.contains("0..3"),
             "fallback must include span offsets: {rendered}"
         );
+    }
+
+    // ── a diagnostic's echo of its line is bounded, whatever the line (IR-02)
+
+    /// A source with one line of `width` copies of `unit` between two short
+    /// lines, and the byte offset at which that line starts.
+    fn one_long_line(unit: &str, width: usize) -> (SourceFile, usize) {
+        let head = "module m;\nfn f(x: i64, b: bool) -> i64 {\n";
+        let text = format!("{head}{}\nreturn 0;\n}}\n", unit.repeat(width));
+        (SourceFile::new("long.sigil", text), head.len())
+    }
+
+    fn at(offset: usize, len: usize) -> Diagnostic {
+        Diagnostic::error(
+            codes::P015,
+            "unexpected token",
+            Some(crate::span::Span::new(offset, offset + len)),
+        )
+    }
+
+    /// The audit's input (2026-11-10): 20,000 `;` on one line, one diagnostic
+    /// each. Every rendering printed the whole line and padded to the column,
+    /// so the text grew with the SQUARE of the line: 606 MB for a 20 KB
+    /// source, 1.9 GB of memory to build it. The campaign's bound for this
+    /// input is 20 MB; a bounded window per diagnostic gives about 7.
+    #[test]
+    fn rendering_a_diagnostic_per_byte_of_one_long_line_is_linear() {
+        let (source, line_start) = one_long_line(";", 20_000);
+        let diagnostics: Vec<Diagnostic> = (0..20_000).map(|i| at(line_start + i, 1)).collect();
+        let rendered = CompileError::new(diagnostics).render(&source);
+        assert!(
+            rendered.len() < 20 * 1024 * 1024,
+            "20,000 diagnostics on one 20 KB line rendered to {} bytes",
+            rendered.len()
+        );
+    }
+
+    /// The bound itself, for every column of lines on both sides of the
+    /// threshold and for multi-byte text: one rendering is the message, the
+    /// position, and at most a window of the line with its caret row. The
+    /// message here is short and fixed; a message that quotes source text is
+    /// as long as what it quotes, and this bound does not cover it.
+    #[test]
+    fn one_rendering_is_bounded_whatever_the_line_and_column() {
+        // Header + window + caret row, in bytes: generous, and far below a line.
+        const BOUND: usize = 1_200;
+        for unit in [";", "é", "日本"] {
+            for width in [0usize, 1, 60, 239, 240, 241, 1_000, 20_000] {
+                let (source, line_start) = one_long_line(unit, width);
+                let line_bytes = unit.len() * width;
+                for offset in [
+                    0,
+                    1,
+                    line_bytes / 2,
+                    line_bytes.saturating_sub(1),
+                    line_bytes,
+                ] {
+                    let rendered = at(line_start + offset, unit.len()).render(&source);
+                    assert!(
+                        rendered.len() <= BOUND,
+                        "{width} x {unit:?} at byte {offset}: {} bytes",
+                        rendered.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A line that fits is printed whole, exactly as before: the window is
+    /// for lines no terminal would show anyway.
+    #[test]
+    fn a_line_that_fits_is_rendered_whole() {
+        let source = SourceFile::new("main.sigil", "let a = 1;\nlet b = oops;\n");
+        let rendered = at(19, 4).render(&source);
+        assert_eq!(
+            rendered,
+            "error: unexpected token\n --> main.sigil:2:9\n  |\n 2 | let b = oops;\n  |         ^^^^"
+        );
+        // The longest line still printed whole, CRLF-terminated like any other.
+        let widest = "x".repeat(LINE_BYTES_SHOWN_WHOLE);
+        let source = SourceFile::new("wide.sigil", format!("{widest}\r\nnext\n"));
+        let rendered = at(LINE_BYTES_SHOWN_WHOLE - 1, 1).render(&source);
+        let rows: Vec<&str> = rendered.lines().collect();
+        assert_eq!(rows[3], format!(" 1 | {widest}"));
+        assert_eq!(rows[4].len(), "  | ".len() + LINE_BYTES_SHOWN_WHOLE);
+    }
+
+    /// The window keeps the one thing the line was printed for: the caret row
+    /// points at the reported text. Checked for the start, the middle and the
+    /// end of a long line, in single- and multi-byte text, and the cut ends
+    /// are marked.
+    #[test]
+    fn a_window_keeps_the_caret_under_the_reported_text() {
+        for (unit, width) in [("ab", 400usize), ("é", 700), ("日本", 300)] {
+            let (source, line_start) = one_long_line(unit, width);
+            let chars: Vec<char> = unit.repeat(width).chars().collect();
+            for target in [
+                0,
+                1,
+                59,
+                60,
+                61,
+                chars.len() / 2,
+                chars.len() - 101,
+                chars.len() - 1,
+            ] {
+                let byte: usize = chars[..target].iter().map(|c| c.len_utf8()).sum();
+                let rendered = at(line_start + byte, chars[target].len_utf8()).render(&source);
+                let rows: Vec<&str> = rendered.lines().collect();
+                assert_eq!(
+                    rows[1],
+                    format!(" --> long.sigil:3:{}", target + 1),
+                    "the position is the line's own, not the window's"
+                );
+                // The text row's gutter (` 3 | `) is one column wider than the
+                // caret row's (`  | `), as it always was: compare text columns.
+                let shown: Vec<char> = rows[3].chars().skip(" 3 | ".len()).collect();
+                let caret =
+                    rows[4].chars().position(|c| c == '^').expect("a caret row") - "  | ".len();
+                assert_eq!(
+                    shown[caret], chars[target],
+                    "{unit:?} x {width}, char {target}: the caret is under {:?}",
+                    shown[caret]
+                );
+                let text = rows[3].strip_prefix(" 3 | ").expect("the gutter");
+                assert_eq!(
+                    text.starts_with("..."),
+                    target > WINDOW_LEAD_CHARS,
+                    "left cut mark"
+                );
+                assert_eq!(
+                    text.ends_with("..."),
+                    target + WINDOW_TRAIL_CHARS < chars.len(),
+                    "right cut mark"
+                );
+            }
+        }
     }
 }

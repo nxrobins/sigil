@@ -1,0 +1,117 @@
+// Emit an import-free Wasm module with one exported function eval : () -> i64.
+// Validate only arity and structure. Never evaluate the expression here.
+module tool;
+
+pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! { Alloc } {
+    let buf = alloc(input_len * 3 + 37);
+    store8(buf, 1);
+    let bad = buf * 4294967296 + 1;
+    let mut i = 0;
+    let mut height = 0;
+    let mut pc = buf + 36;
+    while i < input_len {
+        let tag = load8(input_ptr + i);
+        i = i + 1;
+        if tag == 0 {
+            if i + 8 > input_len {
+                return bad;
+            } else {
+            }
+            // Read a little-endian constant and sign-extend its final LEB group.
+            let mut n = 0;
+            let mut j = i + 8;
+            while j > i {
+                j = j - 1;
+                n = n * 256 + load8(input_ptr + j);
+            }
+            i = i + 8;
+            store8(pc, 66);
+            pc = pc + 1;
+            let end = pc + 9;
+            while pc < end {
+                store8(pc, 128 + (n & 127));
+                n = n >> 7;
+                pc = pc + 1;
+            }
+            store8(pc, n & 127);
+            pc = pc + 1;
+            height = height + 1;
+        } else {
+            if height == 0 {
+                return bad;
+            } else {
+            }
+            if tag < 3 {
+                store8(pc, 66);
+                store8(pc + 1, 127);
+                if tag == 1 {
+                    store8(pc + 2, 126);
+                } else {
+                    store8(pc + 2, 133);
+                }
+                pc = pc + 3;
+            } else {
+                if height < 2 {
+                    return bad;
+                } else {
+                }
+                if tag < 6 {
+                    store8(pc, tag + 121);
+                } else {
+                    if tag > 8 {
+                        return bad;
+                    } else {
+                        store8(pc, tag + 125);
+                    }
+                }
+                height = height - 1;
+                pc = pc + 1;
+            }
+        }
+    }
+    if height == 1 {
+        // Fixed-width two-byte section and function lengths.
+        store8(buf + 0, 0);
+        store8(buf + 1, 97);
+        store8(buf + 2, 115);
+        store8(buf + 3, 109);
+        store8(buf + 4, 1);
+        store8(buf + 5, 0);
+        store8(buf + 6, 0);
+        store8(buf + 7, 0);
+        store8(buf + 8, 1);
+        store8(buf + 9, 5);
+        store8(buf + 10, 1);
+        store8(buf + 11, 96);
+        store8(buf + 12, 0);
+        store8(buf + 13, 1);
+        store8(buf + 14, 126);
+        store8(buf + 15, 3);
+        store8(buf + 16, 2);
+        store8(buf + 17, 1);
+        store8(buf + 18, 0);
+        store8(buf + 19, 7);
+        store8(buf + 20, 8);
+        store8(buf + 21, 1);
+        store8(buf + 22, 4);
+        store8(buf + 23, 101);
+        store8(buf + 24, 118);
+        store8(buf + 25, 97);
+        store8(buf + 26, 108);
+        store8(buf + 27, 0);
+        store8(buf + 28, 0);
+        store8(buf + 29, 10);
+        let body = pc - buf - 34;
+        let size = body + 3;
+        store8(buf + 30, 128 + (size & 127));
+        store8(buf + 31, size >> 7);
+        store8(buf + 32, 1);
+        store8(buf + 33, 128 + (body & 127));
+        store8(buf + 34, body >> 7);
+        store8(buf + 35, 0);
+        store8(pc, 11);
+        return buf * 4294967296 + (pc + 1 - buf);
+    } else {
+        return bad;
+    }
+}

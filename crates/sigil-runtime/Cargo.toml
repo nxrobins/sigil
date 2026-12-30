@@ -14,7 +14,19 @@ trace = ["dep:tracing"]
 # compiled SIGIL program drive the SMT solver across the WASM boundary. Pulls
 # in the native z3 crate; OFF by default so the deployed runtime's TCB carries
 # no solver unless explicitly built with it. Mirrors sigil-compiler's `solver`.
-solver = ["dep:z3"]
+solver = ["dep:z3", "dep:z3-sys"]
+# Opt-in, solver-backed, grantless research profile for three fixed images.
+functional-pilot = [
+    "solver",
+    "dep:sigil-compiler",
+    "sigil-compiler/solver",
+    "sigil-compiler/functional-capture",
+    "sigil-compiler/json",
+    "dep:rustix",
+    "dep:serde_json",
+    "dep:tempfile",
+    "dep:ring",
+]
 # The DDC comparison (docs/CLAIMS.md claim 40): executing the whole certified source under the
 # independent Python interpreter takes ~8 min under CPython (~2 min under PyPy, which the lane
 # uses), which pushed the `test` lane past its 30-minute timeout when it ran inside it.
@@ -28,6 +40,7 @@ solver = ["dep:z3"]
 ddc = []
 
 [dependencies]
+sigil-compiler = { path = "../sigil-compiler", default-features = false, optional = true }
 sigil-abi = { workspace = true }
 # ureq 3.x: the HTTP shim's blocking client. `platform-verifier` trusts the
 # OS/platform certificate store (public web + private/enterprise CAs) via
@@ -37,11 +50,72 @@ sigil-abi = { workspace = true }
 # and `gzip` stay on. Redirects are disabled at the agent and followed manually
 # in `http_fetch` so every hop is re-validated against the grants (finding P1).
 ureq = { version = "3", features = ["platform-verifier"] }
-url = "2.5"
-# 43.0.1 fixes a cluster of RUSTSEC-2026 wasmtime advisories, including the
-# critical Cranelift/Winch sandbox-escape ones (RUSTSEC-2026-0095/0096) that are
-# directly load-bearing for this project's wasm sandbox. Do not float below it.
-wasmtime = "47.0.4"
+# 2.5.9 fixes RUSTSEC-2026-0592: `Url::origin()` recursed once per nested
+# `blob:` prefix, so one long URL overflowed the stack and aborted the process.
+# The HTTP shim hands guest-supplied URLs to `Url::parse` and `Url::join`, reads
+# the scheme and host, and refuses every scheme but http and https; it never
+# calls `origin()`. Do not float below it.
+url = "2.5.9"
+# 48.0.12 includes the 48.0.11 security fixes and RUSTSEC-2026-0691
+# through RUSTSEC-2026-0693. Keep the private judge and both standalone
+# locks aligned with this security floor.
+#
+# 48.0.7 fixes RUSTSEC-2026-0378 (lowering a host-created component stream into
+# a guest expecting another payload type panics) and the critical
+# RUSTSEC-2026-0379 (Cranelift on aarch64 can jump to the wrong target on a
+# large `br_table`: a miscompile of guest code); 48.0.8 was the newest 48.x
+# when that floor was set.
+#
+# Default features minus `cache`. `cache` is wasmtime's on-disk compilation
+# cache (wasmtime-internal-cache), which this runtime never configures (its
+# Module cache is the in-memory `module_cache`), and it is the only path to
+# zstd 0.13. RUSTSEC-2026-0391, 0395..0406 and 0410 are fixed only in zstd
+# 0.14.3 / zstd-safe 8.2.0 / zstd-sys 2.1.2, while every wasmtime-internal-cache
+# release through 50.0.1 still requires zstd ^0.13. Fails closed: re-enabling
+# `cache` (here or in any crate that unifies wasmtime's features) re-admits
+# zstd 0.13 and the supply-chain lane goes red on it.
+#
+# 48.0.6 fixes RUSTSEC-2026-0353..0359 and 0361..0364 (component lifecycle,
+# resource accounting, recursive types and exception-tag alignment).
+# 48.0.5 is 48.0.4 re-released (it only repairs that release's publishing), and
+# 48.0.4 fixes RUSTSEC-2026-0325 (a mis-typed tag import can corrupt the GC
+# heap), RUSTSEC-2026-0326 (GC values live across `try_call` can go unrooted)
+# and the critical RUSTSEC-2026-0327 (an unvalidated component async-lifted
+# callback result count overflows a native stack buffer). 48.0.3 fixed
+# RUSTSEC-2026-0315: `call_ref` and exception `catch` could drop fuel
+# accounting, and fuel is how this runtime bounds untrusted code (pinned by
+# `work_behind_call_ref_is_charged_fuel`); the same release cleared
+# RUSTSEC-2026-0316, which concerns the component model's hostcall fuel. This
+# runtime runs core modules only. 47.0.4 and 43.0.1 were earlier floors (see the
+# supply-chain job in ci.yml), the latter for the critical Cranelift/Winch
+# sandbox-escape advisories (RUSTSEC-2026-0095/0096). Do not float below it.
+wasmtime = { version = "48.0.12", default-features = false, features = [
+    "addr2line",
+    "anyhow",
+    "async",
+    "backtrace",
+    "compile-time-builtins",
+    "component-model",
+    "component-model-async",
+    "coredump",
+    "cranelift",
+    "debug",
+    "debug-builtins",
+    "demangle",
+    "gc",
+    "gc-copying",
+    "gc-drc",
+    "gc-null",
+    "parallel-compilation",
+    "pooling-allocator",
+    "profiling",
+    "runtime",
+    "stack-switching",
+    "std",
+    "threads",
+    "wat",
+    "wit-parser",
+] }
 sha2 = "0.10"
 wasmparser = "0.246"
 # Match Module::new's binary-or-text input support before inspecting security
@@ -51,13 +125,21 @@ getrandom = "0.2"
 tracing = { version = "0.1", optional = true }
 # Optional: only compiled under `--features solver` (see [features]). Version
 # pinned to match sigil-compiler for cross-build verdict reproducibility.
-z3 = { version = "0.12", optional = true }
+z3 = { version = "0.25.2", optional = true }
+# Never used directly; turns on z3-sys's `bindgen` so enum values come from the
+# pinned Z3 header rather than a pre-generated snapshot. Same rationale as the
+# identical entry in sigil-compiler's Cargo.toml.
+z3-sys = { version = "0.14.4", optional = true, features = ["bindgen"] }
 
 # Unix-only: `O_NOFOLLOW` / `ELOOP` constants for the no-follow FsWrite open
 # (fs grant-escape hardening). Only constants are referenced — no unsafe
 # libc calls, so the crate's `#![forbid(unsafe_code)]` still holds.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1", features = ["process"], optional = true }
+ring = { version = "0.17.14", optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 sigil-compiler = { path = "../sigil-compiler", default-features = false }
@@ -76,6 +158,11 @@ sigil-test-utils = { workspace = true }
 # copies the rest byte-for-byte; the reencoder must match the wasmparser
 # generation above or the two crates' operator enums disagree.
 wasm-encoder = { version = "0.246.2", features = ["wasmparser"] }
+# The SHP-0 gate's X corpus (`tests/selfhost_backend_parity.rs`): Rust's own tokenizer and
+# literal decoder find the SIGIL programs in the test sources, so the gate carries no
+# hand-written Rust lexer to get wrong. Test-only; never on the runtime path.
+proc-macro2 = "1"
+syn = "2"
 
 # Solver-only integration test (mirrors sigil-compiler's gating): a whole-file
 # `#![cfg(feature = "solver")]` binary that would otherwise compile and link to
@@ -89,3 +176,25 @@ required-features = ["solver"]
 [[test]]
 name = "interp_ddc"
 required-features = ["ddc"]
+
+[[example]]
+name = "functional_invocation"
+required-features = ["functional-pilot"]
+
+[[bin]]
+name = "sigil-functional-worker"
+path = "src/bin/functional_worker.rs"
+required-features = ["functional-pilot"]
+test = false
+
+[[test]]
+name = "functional_worker"
+required-features = ["functional-pilot"]
+
+[[example]]
+name = "functional_approval"
+required-features = ["functional-pilot"]
+
+[[example]]
+name = "functional_review"
+required-features = ["functional-pilot"]

@@ -9,7 +9,28 @@ edition = "2024"
 # per-user local store created on first use by `sigil registry`, and a
 # missing or mismatched system libsqlite3 on the host must not be able to
 # break the CLI. The cost is build time, paid once per cold cache.
-rusqlite = { version = "0.32", features = ["bundled"] }
+#
+# 0.41 is the first rusqlite on libsqlite3-sys 0.39, the first to bundle
+# SQLite 3.54: RUSTSEC-2026-0459 (CVE-2026-119375, a query can read
+# uninitialized page-cache memory through a `-wal` file of another page size)
+# covers every bundled SQLite before 3.54.0. The supply-chain lane checks the
+# locked version; the linked-SQLite test in src/lib.rs checks the library the
+# binary actually carries. Do not float below it.
+#
+# The features are 0.32's compiled surface, spelled out. `default-features =
+# false` drops only 0.41's new default `ffi-sqlite-wasm-rs`: two
+# wasm32-unknown-only crates (sqlite-wasm-rs, rsqlite-vfs) that this native-only
+# crate never compiles, but that Cargo.lock would record and the supply-chain
+# lane would audit. `cache` is the statement cache 0.32 always built.
+# `fallible_uint` is the `u64` ToSql the store binds ids and fuel through
+# (`params![id]`), which 0.41 moved behind it with 0.32's body unchanged. Fails
+# closed: a u64 above i64::MAX is refused (ToSqlConversionFailure), never
+# wrapped, and dropping the feature is a compile error, not a silent cast.
+rusqlite = { version = "0.41", default-features = false, features = [
+    "bundled",
+    "cache",
+    "fallible_uint",
+] }
 # Tags round-trip through a JSON array in a TEXT column (src/lib.rs); this
 # is the only (de)serializer that touches it.
 serde_json = "1"

@@ -548,8 +548,24 @@ impl<'a> Lexer<'a> {
     /// by `lex_one_token` up to the first `}` (no nested braces / no string literals
     /// in a hole — AG-E7/E10). Cursor ends past the closing `"` (ET-E2); an EOF
     /// before the closing `"` or a hole's `}` is an L003 (ET-E8), never a panic.
+    ///
+    /// A hole may hold another f-string, to any depth, and this function does
+    /// NOT recurse for it: the enclosing f-strings wait on an explicit stack
+    /// (`outer`), so the native stack stays flat however deeply the source nests.
+    /// IR-01 class h: 2,281 levels overflowed the debug build's stack through
+    /// `lex_fstring` -> `lex_one_token` -> `lex_fstring`, before the parser's
+    /// S007 nesting cap ever saw a token. The tokens and diagnostics are those
+    /// of the recursive definition (which `selfhost/lexer.sigil` still is, and
+    /// `lexer_differential.rs` compares the two on nested inputs).
+    ///
+    /// Failure direction: the lexer refuses nothing here. Nesting depth is the
+    /// parser's verdict (S007, `MAX_EXPR_DEPTH`); this function only guarantees
+    /// that the verdict is reached.
     fn lex_fstring(&mut self) {
-        let begin_start = self.cursor;
+        // The enclosing f-strings, each paused inside one of its holes:
+        // (its `f"` start, that hole's `{` start). Innermost last.
+        let mut outer: Vec<(usize, usize)> = Vec::new();
+        let mut begin_start = self.cursor;
         self.cursor += 2; // consume `f"`
         self.push(TokenKind::FStrBegin, self.span(begin_start, self.cursor));
         loop {
@@ -571,6 +587,7 @@ impl<'a> Lexer<'a> {
                             "unterminated f-string literal",
                             Some(self.span(begin_start, self.cursor)),
                         ));
+                        self.unterminated_holes(&mut outer);
                         return;
                     }
                     Some(b'"') => break,
@@ -618,37 +635,69 @@ impl<'a> Lexer<'a> {
                 TokenKind::FStrChunk(text),
                 self.span(chunk_start, self.cursor),
             );
-            if at_hole {
+            // The chunk ended at a hole of this f-string, or at its closing `"`
+            // -- which hands control back to the hole it was nested in, if any.
+            let hole_start = if at_hole {
                 let hole_start = self.cursor;
                 self.cursor += 1; // consume `{`
                 self.push(TokenKind::FStrHoleStart, self.span(hole_start, self.cursor));
-                loop {
-                    match self.peek() {
-                        None => {
-                            self.diagnostics.push(Diagnostic::error(
-                                codes::L003,
-                                "unterminated interpolation hole",
-                                Some(self.span(hole_start, self.cursor)),
-                            ));
-                            return;
-                        }
-                        Some(b'}') => {
-                            let hole_end = self.cursor;
-                            self.cursor += 1; // consume `}`
-                            self.push(TokenKind::FStrHoleEnd, self.span(hole_end, self.cursor));
-                            break;
-                        }
-                        Some(_) => self.lex_one_token(),
-                    }
-                }
-                // loop back to scan the next literal chunk
+                hole_start
             } else {
-                // at the closing `"`
                 let end_start = self.cursor;
                 self.cursor += 1; // consume `"`
                 self.push(TokenKind::FStrEnd, self.span(end_start, self.cursor));
-                return;
+                match outer.pop() {
+                    None => return,
+                    Some((enclosing_begin, enclosing_hole)) => {
+                        begin_start = enclosing_begin;
+                        enclosing_hole
+                    }
+                }
+            };
+            loop {
+                match self.peek() {
+                    None => {
+                        self.diagnostics.push(Diagnostic::error(
+                            codes::L003,
+                            "unterminated interpolation hole",
+                            Some(self.span(hole_start, self.cursor)),
+                        ));
+                        self.unterminated_holes(&mut outer);
+                        return;
+                    }
+                    Some(b'}') => {
+                        let hole_end = self.cursor;
+                        self.cursor += 1; // consume `}`
+                        self.push(TokenKind::FStrHoleEnd, self.span(hole_end, self.cursor));
+                        break;
+                    }
+                    // A nested f-string: park this one and scan the inner one's
+                    // chunks. The guard is `lex_one_token`'s own `f"` arm, taken
+                    // here first so that arm is only ever reached from `lex`.
+                    Some(b'f') if self.peek_next() == Some(b'"') => {
+                        outer.push((begin_start, hole_start));
+                        begin_start = self.cursor;
+                        self.cursor += 2; // consume `f"`
+                        self.push(TokenKind::FStrBegin, self.span(begin_start, self.cursor));
+                        break;
+                    }
+                    Some(_) => self.lex_one_token(),
+                }
             }
+            // loop back to scan the next literal chunk
+        }
+    }
+
+    /// End of input inside a nested f-string: every enclosing hole is
+    /// unterminated too. One L003 each, innermost first -- the order the
+    /// recursive definition reports them in as it unwinds.
+    fn unterminated_holes(&mut self, outer: &mut Vec<(usize, usize)>) {
+        while let Some((_, hole_start)) = outer.pop() {
+            self.diagnostics.push(Diagnostic::error(
+                codes::L003,
+                "unterminated interpolation hole",
+                Some(self.span(hole_start, self.cursor)),
+            ));
         }
     }
 

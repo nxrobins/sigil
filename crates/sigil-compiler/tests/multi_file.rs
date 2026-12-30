@@ -320,6 +320,28 @@ fn m004_resolved_by_entry_flag() {
     assert!(compilation.module_names.contains(&"b".to_string()));
 }
 
+/// HB-01 (2026-11-10): `--entry a` resolves M004 for the project build above, but the compiled
+/// module still exports both `a__tool_main` and `b__tool_main`, and the runtime never sees the
+/// flag. So the one tool-entry rule (`sigil_abi::select_tool_entry`) refuses the pair as
+/// ambiguous (S002) wherever a tool's entry is selected — `sigil check`, which reports
+/// `entry_caps`, and `compile_tool` — whatever `--entry` says: neither side chooses.
+#[test]
+fn two_tool_modules_are_ambiguous_to_the_tool_entry_rule_whatever_entry_says() {
+    let a = sf(
+        "a.sigil",
+        "module a;\npub fn tool_main(input_ptr: i64, input_len: i64) -> i64 { return 1; }\n",
+    );
+    let b = sf(
+        "b.sigil",
+        "module b;\npub fn tool_main(input_ptr: i64, input_len: i64) -> i64 { return 2; }\n",
+    );
+    let compilation = compile_project(vec![a, b], Some("a"), CompileOptions::default())
+        .expect("--entry a resolves M004 for the build");
+    let diagnostic = sigil_compiler::tool_entry_capabilities(&compilation)
+        .expect_err("two exports named like an entry are no single entry");
+    assert_eq!(diagnostic.code().as_str(), "S002");
+}
+
 // ── M005: intra-module tool + actor ────────────────────────────────────
 
 #[test]

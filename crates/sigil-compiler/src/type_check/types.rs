@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::TaintLabel;
 use crate::registries::{AuthorityRegistry, EffectRegistry, EffectSet};
-use crate::typed_ast::{InstanceHome, TypedFunction};
+use crate::typed_ast::TypedFunction;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
@@ -84,8 +84,11 @@ pub enum Type {
     /// context and applied in a `{}` context was caught only by a RUNTIME effect check
     /// (the AG-HOF-A gap).
     ///
-    /// ERASED before AIR — `mangle_type` maps every `Type::Fn` to the constant `"fn"`, so
-    /// this field causes no wasm byte drift and no symbol-mangling change.
+    /// ERASED before AIR as a value: a function value lowers to the same bytes whatever its row.
+    /// It is part of an instance's KEY: `mangle_type` spells a function type by its parameters,
+    /// result, linearity and this row (IK-1, car C7), so two instances of one generic at two
+    /// function types, rows included, are two instances. It mapped every `Type::Fn` to the
+    /// constant `"fn"` before, and two such instances shared one body.
     ///
     /// The field is POSITIONAL (not behind a `..`) on purpose: every construction site is
     /// compiler-forced to state a row, which is this repo's standing defense against the
@@ -441,12 +444,18 @@ pub(super) struct TypeUniverse {
     /// construction time (N9-S6 — the i-th binding maps to the i-th
     /// declared field).
     pub(super) enum_variant_field_names: HashMap<(String, String), Vec<Option<String>>>,
-    /// Generic function definitions: fn_name → (defining module name, AST FnDef)
-    /// for monomorphization. The module is recorded because an instance's
-    /// NAME is prefixed with the CALLING module (`calls.rs`), so the definer —
-    /// one of the modules whose MEET the instance is effect/ring-checked under —
-    /// is not recoverable from the name (BUG-5b; see `instance_homes`).
-    pub(super) generic_fns: HashMap<String, (String, crate::ast::FnDef)>,
+    /// Generic function definitions for monomorphization, keyed by DEFINING
+    /// module and then by bare name (LG-1, `docs/specs/lexical-generics.md`).
+    /// The call resolver (`call_resolve.rs`) looks a generic up exactly where it
+    /// looks a non-generic up — the caller's own module, then its `use`'d
+    /// modules, then a qualified path — so a generic is visible under the same
+    /// `use`, visibility and ring rules as its non-generic twin. The table was
+    /// keyed by bare name program-wide before, which made every generic callable
+    /// from every module (and let a later module's generic silently replace an
+    /// earlier one of the same name); SR-019 records the escape that closed.
+    /// BTreeMap for deterministic iteration (I29).
+    pub(super) generic_fns:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::ast::FnDef>>,
     /// PR D: generic impl-method ASTs + impl-block type-params + owning
     /// module name, keyed by MODULE-QUALIFIED method name (per N8-PRD:
     /// `"{module}::{TypeName}::{method_name}"`). Populated for every
@@ -470,13 +479,45 @@ pub(super) struct TypeUniverse {
     /// effect) and checks its argument count (E007). BTreeMap for deterministic
     /// diagnostic order.
     pub(super) effect_ops: std::collections::BTreeMap<String, Vec<EffectOpInfo>>,
-    /// Extern function names (for routing Call → ExternCall)
-    pub(super) extern_fns: HashSet<String>,
+    /// Every extern declaration, keyed by QUALIFIED name (`module::name`) and mapped to its
+    /// DECLARED name (`name`), for routing a call that RESOLVED to one into `ExternCall`.
+    /// Never test a bare callee name against the keys: a same-named local function must stay
+    /// an ordinary call. The value, never the callee's spelling, names the `ExternCall`: it is
+    /// the host import's name, and a qualified self-call spells the callee as a path.
+    pub(super) extern_fns: HashMap<String, String>,
     /// PR-3a (trait Wall): trait name → its resolved contract. Populated in
     /// pass 2 of `collect_type_universe`. The satisfaction check (PR-3b) verifies
     /// a concrete type provides every required method with a matching signature.
     /// BTreeMap for deterministic iteration (diagnostic order).
     pub(super) traits: std::collections::BTreeMap<String, TraitContract>,
+}
+
+impl TypeUniverse {
+    /// The generic free fn `name` DEFINED in `module`, with the module's name as the
+    /// registry spells it (LG-1). `None` when `module` defines no such generic — a
+    /// generic of that name in some other module is not a match here; the resolver
+    /// reaches other modules only through the caller's `use` scope or a qualified path.
+    pub(super) fn generic_fn(
+        &self,
+        module: &str,
+        name: &str,
+    ) -> Option<(&str, &crate::ast::FnDef)> {
+        self.generic_fns
+            .get_key_value(module)
+            .and_then(|(definer, fns)| fns.get(name).map(|def| (definer.as_str(), def)))
+    }
+
+    /// Every module that defines a generic free fn called `name`, with that definition's
+    /// visibility, in name order. Read only to word the T062 hint for a bare call that no
+    /// longer resolves: the generic exists, just not in the caller's scope, and the hint
+    /// recommends an import only for a `pub` definer (a private one would be T155).
+    /// Empty for a name no module defines.
+    pub(super) fn generic_definers_of(&self, name: &str) -> Vec<(&str, crate::ast::Visibility)> {
+        self.generic_fns
+            .iter()
+            .filter_map(|(module, fns)| fns.get(name).map(|def| (module.as_str(), def.visibility)))
+            .collect()
+    }
 }
 
 /// A trait's resolved contract: required methods (name → (param types incl.
@@ -508,35 +549,78 @@ pub(super) struct RangeLoopFact {
 
 pub(crate) struct MonomorphTracker {
     pub(super) functions: Vec<TypedFunction>,
-    /// BUG-5b: monomorphized instance name → the modules that GOVERN its
-    /// security walks (`InstanceHome`: the generic's definer plus every module
-    /// whose scope resolved names in the re-checked body). Carried onto
+    /// LG-4: monomorphized instance name → the module that DEFINES its generic,
+    /// which is the one module its body resolved names in (LG-2/LG-3) and so the
+    /// one whose ring and trust GOVERN its security walks. Carried onto
     /// `TypedProgram::instance_homes`, where `check_effects` (inner-ring
-    /// exemption, E002 trust) and `check_rings` (R001-R003) take the MEET over
-    /// them — never `modules[0]`'s ring and trust (where instances stay FILED),
-    /// and, since round 3, never the definer's alone. Recorded at every
-    /// `functions.push` of an instance, and — round 2 — at every lambda-lift
-    /// performed while an instance body is being re-checked
-    /// (`current_instance_home`): such a closure is named after the CALLING
-    /// module, and its body resolves names exactly as the enclosing instance's
-    /// does. A closure lifted outside any instance has no entry: its prefix
-    /// module IS its source module and the scope its names resolved in.
-    pub(super) instance_homes: HashMap<String, InstanceHome>,
-    /// BUG-5b round 2: the governing modules of the instance body being
-    /// re-checked right now, or `None` outside any instance body. Set (and
-    /// restored) around every monomorphized re-check in `calls.rs` /
-    /// `methods.rs`, and read at the lambda-lift site so a closure lifted inside
-    /// an instance records the SAME home as the instance. `None` means "the
-    /// enclosing body is where it was written and resolves in its own module",
-    /// which is exactly the pre-existing prefix rule.
-    pub(super) current_instance_home: Option<InstanceHome>,
+    /// exemption, E002 trust) and `check_rings` (R001-R003, R008) read it through
+    /// `governing_context` — never the module an instance is FILED in, which
+    /// decides emission order and ring only (the drain in `mod.rs`). Recorded at
+    /// every `functions.push` of an instance and at every lambda-lift performed
+    /// while an instance body is being re-checked (`current_instance_definer`):
+    /// such a closure is named after the definer and its body resolves names
+    /// exactly as the enclosing instance's does. A closure lifted outside any
+    /// instance has no entry: its prefix module IS its source module. (BUG-5b
+    /// rounds 1-3 recorded the MEET of the definer and every module whose scope
+    /// the body resolved names in; with the body checked in the definer's scope
+    /// alone that set is the definer, and the over-rejections SR-019 recorded are
+    /// gone.)
+    pub(super) instance_homes: HashMap<String, String>,
+    /// The definer of the instance body being re-checked right now, or `None`
+    /// outside any instance body. Set (and restored) around every monomorphized
+    /// re-check in `calls.rs` / `methods.rs`, and read at the lambda-lift site so
+    /// a closure lifted inside an instance records the SAME definer as the
+    /// instance. `None` means "the enclosing body is where it was written and
+    /// resolves in its own module", which is exactly the prefix rule.
+    pub(super) current_instance_definer: Option<String>,
+    /// The type substitution of the instance body being re-checked right now (its
+    /// type parameters to the instance's types), or empty outside any instance body.
+    /// Set (and restored) beside `current_instance_definer` around every
+    /// monomorphized re-check in `calls.rs` / `methods.rs`, and read by
+    /// `resolve_written_type` wherever the body writes a type (a `let` or a
+    /// destructuring `let` annotation, a closure's parameter or return, a turbofish),
+    /// so a written `Vec<T>` takes the substitution the signature took. Empty means
+    /// "no type parameter is bound here", which resolves every written type exactly as
+    /// before.
+    pub(super) current_instance_subst: HashMap<String, Type>,
     pub(super) records: HashMap<String, Vec<(String, Type)>>,
     pub(super) enums: HashMap<String, Vec<(String, Vec<Type>)>>,
     pub(super) cache: HashSet<String>,
+    /// IK-1 (car C7's backstop; car C8's first commit): each reserved instance key, with the
+    /// generic it was first reserved for (`generic_function_label`, `impl_function_label`,
+    /// `generic_enum_label`) and the type arguments it was first bound to (`instance_key_args`).
+    /// One key is one instance: `reserve_specialization` refuses (T285) a key already reserved
+    /// for another generic, or bound to other type arguments.
+    instance_keys: HashMap<String, (String, Vec<Type>)>,
+    /// IK-1 (car C7, round 2): the names the program's own functions and methods are emitted
+    /// under (a non-generic function's, and a method's of an impl with no type parameters and none
+    /// of its own); an instance key equal to one is refused (T285). Set once every module's
+    /// signatures are collected (`check_collecting`), before any body is checked.
+    pub(super) declared_function_names: HashSet<String>,
     pub(super) depth: usize,
+    /// SO-1 (car C7): where the stack the checker provisions for itself begins
+    /// (`check_collecting`), the address `stack_reserve_low` measures from. `None` on any other
+    /// stack, where the measure cannot be taken and every instance entry refuses.
+    stack_base: Option<usize>,
     /// Monotone across the entire check, including failed/cache-removed attempts.
     specialization_attempts: usize,
     pub(super) work_exhausted: bool,
+    /// The running speculations and the instance creations inside them,
+    /// innermost last (`begin_speculation`, `begin_creation`).
+    frames: Vec<SpeculationFrame>,
+    /// How many `SpeculationFrame::Speculation` entries `frames` holds.
+    speculations: usize,
+    /// What each creation attempt inside a speculation reported, with the
+    /// attempts its body used, by attempt; `None` while its creation is open
+    /// and once claimed (`claim`). A `used` list can name an open attempt (a
+    /// recursion back edge): claims run only with no frame open, when every
+    /// attempt has ended.
+    attempts: Vec<Option<PendingInstance>>,
+    /// The attempt whose creation of each instance name stands (still cached).
+    standing: HashMap<String, usize>,
+    /// The work limit's T151, reported while a speculation ran (`exhaust_work`)
+    /// and delivered when the outermost speculation ends.
+    held: Vec<crate::diagnostics::Diagnostic>,
     /// Current enclosing function's effects — closures inherit this.
     pub(super) current_effects: EffectSet,
     /// Wall 4 Step 7 / N15-S7, N25-S7: declared return refinement for
@@ -571,14 +655,16 @@ pub(crate) struct MonomorphTracker {
     /// HashMap with typically 0–6 entries — cheap. Revisit when
     /// measurement justifies the refactor.
     pub(super) current_use_scope: crate::name_resolution::UseScope,
-    /// Ring of the currently checking module.
+    /// Ring of the currently checking module. Inside a monomorphized instance body this
+    /// and `current_use_scope` are the generic's DEFINER's, installed by
+    /// `enter_instance_scope` (LG-2/LG-3) and restored by `leave_instance_scope`.
     pub(super) current_module_ring: crate::ast::Ring,
-    /// BUG-5b round 3: NAME of the currently checking module — the owner of
-    /// `current_use_scope` and `current_module_ring`, which the call resolver
-    /// consults inside every monomorphized re-check, including an impl-method
-    /// body whose function sigs come from its definer. Recorded as a resolving
-    /// scope in every `InstanceHome`, so the meet covers it.
-    pub(super) current_scope_module: String,
+    /// Every module's `use` scope, keyed by module name (LG-2/LG-3): an instance
+    /// body is re-checked in its DEFINER's scope whichever module is being checked
+    /// when the instance is created, so the definer's scope must be at hand.
+    /// Populated once in `check_collecting` (phase 5a) from the resolved modules.
+    pub(super) module_use_scopes:
+        std::collections::BTreeMap<String, crate::name_resolution::UseScope>,
     /// Wall 4 Step 6: stack of per-match-arm refinement attachments.
     /// Each entry maps a pattern-bound identifier name to the variant
     /// refinement clauses applicable to that binding (filtered per
@@ -590,7 +676,12 @@ pub(crate) struct MonomorphTracker {
     /// correctly. `infer_path_expr` walks the stack top-down on
     /// single-segment local-variable lookups to attach the refinement
     /// to the returned `TypedExpr.refinement`.
-    pub(super) pattern_refinement_stack: Vec<HashMap<String, Vec<crate::ast::RefinementClause>>>,
+    /// DBC-0a: a frame holds one `RefinementEntry` per binding the scope
+    /// introduced (`check_block` pushes a frame per block; parameters, loop
+    /// variables, match bindings, closure parameters and handle binders get
+    /// frames or entries of their own), so a lookup stops at the innermost
+    /// binding of a name and a `mut` binding carries no fact.
+    pub(super) pattern_refinement_stack: Vec<super::refinement::RefinementFrame>,
     /// RANGE-FOR (RF-M2): the MUTATION/SHADOW-PROOF bounds-fact channel - one
     /// entry per lexically-enclosing `for v in 0..K` whose fact survived the
     /// gates (literal-`0` start; `K` resolved Z3-FREE from a literal or an
@@ -601,7 +692,10 @@ pub(crate) struct MonomorphTracker {
     /// `[lo, hi_exclusive)` at every body program point. Closure and
     /// handle-clause bodies are BARRIERED (the channel is `mem::take`n around
     /// their `check_block`) - they are lambda-lifted into DIFFERENT functions
-    /// whose binders may shadow the name. Sole writer: the `check_block`
+    /// whose binders may shadow the name - and so is every function body
+    /// (`check_function_block`), an instance body included: one first created
+    /// inside a range loop had its `a[i]` checks elided for every caller.
+    /// Sole writer: the `check_block`
     /// ForRange arm; sole consumer: `infer_index_expr`. Z3 is never consulted
     /// - the elision this feeds stays out of the memory-safety TCB (SC-6).
     pub(super) range_loop_facts: Vec<RangeLoopFact>,
@@ -630,8 +724,12 @@ pub(crate) struct MonomorphTracker {
     /// CRITICAL: let-annotations, return-type annotations, and
     /// function-arg expected-type DO NOT write this flag.
     /// "Immediate" means EXACTLY the parent `Expr::Borrow` AST
-    /// node; any wrapping (a let-binding's value, a return
-    /// expression, etc.) clears the flag before recursion.
+    /// node: `infer_expr` clears the flag for everything beneath any
+    /// expression but a slice, and a function body starts with it
+    /// clear (`check_function_block`). Left set beneath other
+    /// expressions, it admitted a bare slice in a borrowed call's
+    /// argument (`&g(arr[1..3])`), in a closure under a borrowed call,
+    /// and in an instance body first created under `&g(..)`.
     pub(super) parent_is_immediate_borrow: bool,
     /// Mutation-as-capability (PR-1, NC-1): names of `@ReadOnly` parameters AND
     /// locals that inherit readonly via propagation (`let b = p` makes `b`
@@ -654,6 +752,9 @@ pub(crate) struct MonomorphTracker {
     pub(super) current_region_depth: u32,
     /// break/continue: current loop nesting depth (0 outside any loop; `+1` per
     /// `while`/`for-in` body entered). `break`/`continue` are valid iff this is `> 0`.
+    /// It starts at 0 in every function body (`check_function_block`) and in
+    /// every closure or handle-clause body, since a loop of the body that
+    /// encloses one is a loop of a different function.
     pub(super) loop_depth: u32,
     /// Regions (DEF-2b, LD-2/LD-6): the param→region-slot map for the function body
     /// currently being checked. A `Region` parameter maps to its OWN position; an
@@ -763,41 +864,150 @@ impl RegionId {
     }
 }
 
+/// An entry of `MonomorphTracker::frames`.
+enum SpeculationFrame {
+    /// A running speculation (`begin_speculation`).
+    Speculation,
+    /// An instance creation attempt inside a speculation (`begin_creation`),
+    /// with the attempts its own body has used so far.
+    Creation { attempt: usize, used: Vec<usize> },
+}
+
+/// What one creation attempt inside a speculation reported, and the attempts
+/// its body used (`MonomorphTracker::end_creation`).
+struct PendingInstance {
+    diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    used: Vec<usize>,
+}
+
+/// The module-scoped state of the body checker, saved by
+/// `MonomorphTracker::enter_instance_scope` and restored by `leave_instance_scope`
+/// around a monomorphized instance body (LG-2/LG-3). Everything the call resolver
+/// and the closure-inference fallback read as "the module being checked" lives
+/// here, so an instance body sees its DEFINER's scope and nothing of its caller's.
+pub(super) struct ScopeFrame {
+    use_scope: crate::name_resolution::UseScope,
+    ring: crate::ast::Ring,
+    effects: EffectSet,
+    expected_type: Option<Type>,
+}
+
 impl MonomorphTracker {
-    /// BUG-5b round 3: the governing home of an instance of a generic written in
-    /// `definer` whose body is re-checked with `sigs_module`'s function sigs.
-    /// The checked module (`current_scope_module`) is always added: its `use`
-    /// scope and ring feed the call resolver in every re-check, so a name the
-    /// definer lacks can resolve through it. Over-approximating the resolving
-    /// scopes fails CLOSED (the meet can only lose privileges); omitting one is
-    /// the fail-open this records.
-    pub(super) fn instance_home(&self, definer: &str, sigs_module: &str) -> InstanceHome {
-        InstanceHome {
-            definer: definer.to_owned(),
-            scopes: [sigs_module.to_owned(), self.current_scope_module.clone()]
-                .into_iter()
-                .collect(),
+    /// The function sigs of `definer`, for the `TypeCheckContext` an instance body
+    /// is re-checked under (LG-2/LG-3). Every AST module registers its sigs
+    /// (`check_collecting`, phase 5a), so a miss is a broken invariant: it is an
+    /// I001, and the body is checked against NO sigs — never the caller's, which
+    /// was the fallback that let a name the definer lacks resolve in whichever
+    /// module instantiated the generic (SR-019). FAIL DIRECTION: closed.
+    pub(super) fn definer_sigs(
+        &self,
+        definer: &str,
+        span: crate::span::Span,
+        diagnostics: &mut Vec<crate::diagnostics::Diagnostic>,
+    ) -> std::collections::BTreeMap<String, FunctionSig> {
+        match self.workspace_sigs.get(definer) {
+            Some(sigs) => sigs.clone(),
+            None => {
+                diagnostics.push(crate::diagnostics::Diagnostic::error(
+                    crate::diagnostics::codes::I001,
+                    format!(
+                        "internal compiler error: module `{definer}` defines a generic but \
+                         registered no function signatures"
+                    ),
+                    Some(span),
+                ));
+                std::collections::BTreeMap::new()
+            }
         }
     }
 
-    pub(super) fn new() -> Self {
+    /// Enter `definer`'s scope for an instance body (LG-2/LG-3): the call resolver
+    /// reads the definer's `use` scope and ring, the closure-inference fallback
+    /// reads the instance's own declared row (`mono_row`), and no expected type is
+    /// carried in from the call site (SR-035's rule: per-position state is emptied
+    /// at body entry). Returns the frame `leave_instance_scope` restores; nests, so
+    /// an instance built inside another instance's body swaps and restores its own
+    /// frame. A definer with no recorded scope or ring is an I001 and gets an EMPTY
+    /// `use` scope in the default ring — fail closed: the body then resolves only
+    /// its own module's names, never the caller's, and the I001 fails the compile.
+    pub(super) fn enter_instance_scope(
+        &mut self,
+        definer: &str,
+        mono_row: EffectSet,
+        span: crate::span::Span,
+        diagnostics: &mut Vec<crate::diagnostics::Diagnostic>,
+    ) -> ScopeFrame {
+        let use_scope = match self.module_use_scopes.get(definer) {
+            Some(scope) => scope.clone(),
+            None => {
+                diagnostics.push(crate::diagnostics::Diagnostic::error(
+                    crate::diagnostics::codes::I001,
+                    format!(
+                        "internal compiler error: module `{definer}` defines a generic but \
+                         registered no `use` scope"
+                    ),
+                    Some(span),
+                ));
+                crate::name_resolution::UseScope::default()
+            }
+        };
+        let ring = match self.module_rings.get(definer) {
+            Some(ring) => *ring,
+            None => {
+                diagnostics.push(crate::diagnostics::Diagnostic::error(
+                    crate::diagnostics::codes::I001,
+                    format!(
+                        "internal compiler error: module `{definer}` defines a generic but \
+                         registered no ring"
+                    ),
+                    Some(span),
+                ));
+                crate::ast::Ring::Inner
+            }
+        };
+        ScopeFrame {
+            use_scope: std::mem::replace(&mut self.current_use_scope, use_scope),
+            ring: std::mem::replace(&mut self.current_module_ring, ring),
+            effects: std::mem::replace(&mut self.current_effects, mono_row),
+            expected_type: self.current_expected_type.take(),
+        }
+    }
+
+    /// Restore the scope `enter_instance_scope` replaced.
+    pub(super) fn leave_instance_scope(&mut self, frame: ScopeFrame) {
+        self.current_use_scope = frame.use_scope;
+        self.current_module_ring = frame.ring;
+        self.current_effects = frame.effects;
+        self.current_expected_type = frame.expected_type;
+    }
+
+    pub(super) fn new(stack_base: Option<usize>) -> Self {
         Self {
             functions: Vec::new(),
             instance_homes: HashMap::new(),
-            current_instance_home: None,
+            current_instance_definer: None,
+            current_instance_subst: HashMap::new(),
             records: HashMap::new(),
             enums: HashMap::new(),
             cache: HashSet::new(),
+            instance_keys: HashMap::new(),
+            declared_function_names: HashSet::new(),
             depth: 0,
+            stack_base,
             specialization_attempts: 0,
             work_exhausted: false,
+            frames: Vec::new(),
+            speculations: 0,
+            attempts: Vec::new(),
+            standing: HashMap::new(),
+            held: Vec::new(),
             current_effects: EffectSet::empty(),
             current_return_refinement: None,
             workspace_sigs: std::collections::BTreeMap::new(),
             module_rings: std::collections::BTreeMap::new(),
+            module_use_scopes: std::collections::BTreeMap::new(),
             current_use_scope: crate::name_resolution::UseScope::default(),
             current_module_ring: crate::ast::Ring::Inner,
-            current_scope_module: String::new(),
             pattern_refinement_stack: Vec::new(),
             range_loop_facts: Vec::new(),
             current_expected_type: None,
@@ -816,15 +1026,120 @@ impl MonomorphTracker {
         }
     }
 
+    /// SO-1 (car C7): whether the checker's stack has less than `CHECK_STACK_RESERVE` left, so
+    /// an instance entry must refuse (T151) rather than check one more instance body inside the
+    /// one it is in. A generic that calls itself at a growing instance nests each instance's
+    /// body inside its caller's; the depth limit (`MAX_MONOMORPH_DEPTH`) counts instances, not
+    /// the frames between them, and with the call a few blocks deep the stack ran out first:
+    /// the process ended by a signal where T151 was meant.
+    /// FAIL DIRECTION: closed. Where the stack cannot be measured -- no base (a tracker built
+    /// off the provisioned stack) or an address above the base (a stack that grows up) -- the
+    /// answer is "low", and the entry refuses.
+    pub(super) fn stack_reserve_low(&self) -> bool {
+        let Some(base) = self.stack_base else {
+            return true;
+        };
+        match base.checked_sub(stack_address()) {
+            Some(used) => used > CHECK_STACK_BYTES - CHECK_STACK_RESERVE,
+            None => true,
+        }
+    }
+
+    /// IK-1 (car C7's backstop; its generic since car C8's first commit): one key, one instance.
+    /// An instance's body is checked once, the first time its key is reserved, and every later
+    /// reservation of that key reuses it; so two instances that spell one key share one body, and
+    /// the second's argument is read at the first's layout. Distinct spellings separate the
+    /// instances car C7 named (a function type, an associated function's own type arguments);
+    /// this is the backstop for any spelling that still coincides: a record named `ref_P` beside
+    /// `&P`, a record named `error` beside a type nothing determined, a function named `ap__i64`
+    /// beside `ap<T>` at `i64` (car C7), and two generics whose instances spell one key at the same
+    /// type arguments, a free generic `Bx__rd<T>` beside the method `Bx<T>::rd` (car C8). The key
+    /// is bound to the generic that reserved it as well as to its arguments, which are compared as
+    /// the key spells them (`instance_key_args`): a literal's type as `i64`, state markers
+    /// dropped; a capability's deadlines are compared. FAIL DIRECTION: closed. A key reserved for
+    /// another generic, already bound to other type arguments, or equal to the name of a function
+    /// or method the program declares is refused (T285), and the call reuses no instance: the
+    /// program is refused, never run with one instance's body serving another.
+    fn instance_key_holds(
+        &mut self,
+        name: &str,
+        generic: &str,
+        args: &[Type],
+        span: crate::span::Span,
+        diagnostics: &mut Vec<crate::diagnostics::Diagnostic>,
+    ) -> bool {
+        if self.declared_function_names.contains(name) {
+            diagnostics.push(crate::diagnostics::Diagnostic::error(
+                crate::diagnostics::codes::T285,
+                format!(
+                    "the instance `{name}` would take the name of a function or method this \
+                     program declares, and one name can serve only one function"
+                ),
+                Some(span),
+            ));
+            return false;
+        }
+        let these = instance_key_args(args);
+        match self.instance_keys.get(name) {
+            Some((first, _)) if first != generic => {
+                diagnostics.push(crate::diagnostics::Diagnostic::error(
+                    crate::diagnostics::codes::T285,
+                    format!(
+                        "two generics would share the instance name `{name}`: {first} reserved \
+                         it and {generic} asks for it, and one name can serve only one instance"
+                    ),
+                    Some(span),
+                ));
+                false
+            }
+            Some((_, bound)) if *bound != these => {
+                let spell = |types: &[Type]| {
+                    types
+                        .iter()
+                        .map(super::resolve::render_type)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                diagnostics.push(crate::diagnostics::Diagnostic::error(
+                    crate::diagnostics::codes::T285,
+                    format!(
+                        "two instances would share the name `{name}`: it is bound to type \
+                         arguments ({}) and asked for ({}), and one name can serve only one \
+                         instance",
+                        spell(bound),
+                        spell(&these)
+                    ),
+                    Some(span),
+                ));
+                false
+            }
+            Some(_) => true,
+            None => {
+                self.instance_keys
+                    .insert(name.to_owned(), (generic.to_owned(), these));
+                true
+            }
+        }
+    }
+
     /// Reserve work before expanding a new specialization. Cache hits retain
     /// the existing recursive-call behavior; failed attempts never refund work.
     pub(super) fn reserve_specialization(
         &mut self,
         name: &str,
+        generic: &str,
+        args: &[Type],
         span: crate::span::Span,
         diagnostics: &mut Vec<crate::diagnostics::Diagnostic>,
     ) -> bool {
-        if self.work_exhausted || self.cache.contains(name) {
+        if !self.instance_key_holds(name, generic, args, span, diagnostics) {
+            return false;
+        }
+        if self.cache.contains(name) {
+            self.note_use(name, diagnostics);
+            return false;
+        }
+        if self.work_exhausted {
             return false;
         }
         if self.specialization_attempts >= MAX_MONOMORPH_INSTANTIATIONS {
@@ -836,6 +1151,157 @@ impl MonomorphTracker {
         true
     }
 
+    /// Begin a speculative inference: a typing whose diagnostics are discarded,
+    /// such as a generic method's arguments typed into a sink only to bind the
+    /// method's own type parameters. Pair it with `end_speculation`.
+    ///
+    /// Some work is done once and then remembered: an instance's body is checked
+    /// when the cache first takes its name (cache-before-check), and the work
+    /// limit reports T151 once and then makes every later expression `Error`
+    /// with no diagnostic. Done inside a speculation, that work reported into the
+    /// discarded buffer, and the real inference after it found the work done and
+    /// reported nothing: a type error in a generic body first reached through a
+    /// method's argument was never reported (`compile_tool` returned a module the
+    /// engine refused, or one that ran), and neither was the limit. So an
+    /// instance a speculation creates keeps its report (`begin_creation`) until
+    /// a real inference uses it (`claim`), and the limit's T151 is held until
+    /// the outermost speculation ends (`exhaust_work`). An instance that no real
+    /// inference reaches, directly or through the bodies of the instances it
+    /// reaches (the speculation typed its call against a type parameter not yet
+    /// bound, and the real inference reaches another instance), is the
+    /// speculation's artifact: its report is dropped, as it was. Nothing is
+    /// checked twice.
+    pub(super) fn begin_speculation(&mut self) {
+        self.frames.push(SpeculationFrame::Speculation);
+        self.speculations += 1;
+    }
+
+    /// End a speculative inference. The outermost one delivers the work
+    /// limit's T151, if a speculation hit it, into `diagnostics`, its caller's
+    /// buffer; an inner one leaves it held, since its caller's buffer may be
+    /// the outer speculation's sink.
+    pub(super) fn end_speculation(
+        &mut self,
+        diagnostics: &mut Vec<crate::diagnostics::Diagnostic>,
+    ) {
+        let frame = self.frames.pop();
+        debug_assert!(
+            matches!(frame, Some(SpeculationFrame::Speculation)),
+            "end_speculation pairs with begin_speculation"
+        );
+        self.speculations -= 1;
+        if self.speculations == 0 {
+            diagnostics.append(&mut self.held);
+        }
+    }
+
+    /// Begin the creation of the instance `name`, just after its reservation.
+    /// Inside a speculation it is an attempt that reports into a buffer of its
+    /// own, handed to `end_creation`, and its number is returned: whether its
+    /// report counts is known only when a real inference uses it (`claim`). The
+    /// enclosing attempt, if any, records it as used by its body, failed or
+    /// not; a speculation's own typing records nothing, since it is discarded.
+    /// The attempt stands under `name` from here, while its body is checked, so
+    /// a use that recursion reaches before the body ends is recorded too:
+    /// recorded only once the body ended, such a back edge was lost, and with
+    /// it the report of an instance the program calls (`f<i64>` calling back
+    /// into `g<i64>`, whose own creation was still open).
+    pub(super) fn begin_creation(&mut self, name: &str) -> Option<usize> {
+        if self.speculations == 0 {
+            return None;
+        }
+        let attempt = self.attempts.len();
+        self.attempts.push(None);
+        if let Some(SpeculationFrame::Creation { used, .. }) = self.frames.last_mut() {
+            used.push(attempt);
+        }
+        self.frames.push(SpeculationFrame::Creation {
+            attempt,
+            used: Vec::new(),
+        });
+        self.standing.insert(name.to_owned(), attempt);
+        Some(attempt)
+    }
+
+    /// End the creation of the instance `name`. An attempt (`begin_creation`)
+    /// keeps its buffer, with the attempts its body used, until a real
+    /// inference uses it. A creation that took its name back out of the cache
+    /// (an impl method or associated function at the depth limit, or an
+    /// internal failure) checked no body, and stops standing under the name: it
+    /// is reached only through the attempt that used it, or else tried again by
+    /// the real inference, which reports for itself. Fails closed: if the work
+    /// limit stops that retry, the T151 is reported. A free function at the
+    /// depth limit keeps its name and checks no body, so its attempt stands,
+    /// with that limit's T151 as its report.
+    pub(super) fn end_creation(
+        &mut self,
+        attempt: Option<usize>,
+        name: &str,
+        diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    ) {
+        let Some(attempt) = attempt else {
+            return;
+        };
+        let used = match self.frames.pop() {
+            Some(SpeculationFrame::Creation {
+                attempt: open,
+                used,
+            }) if open == attempt => used,
+            _ => panic!("ICE: end_creation of `{name}` pairs with its begin_creation"),
+        };
+        self.attempts[attempt] = Some(PendingInstance { diagnostics, used });
+        if !self.cache.contains(name) && self.standing.get(name) == Some(&attempt) {
+            self.standing.remove(name);
+        }
+    }
+
+    /// A cache hit on the instance `name`. If a speculation created it, or is
+    /// creating it, and its report is pending: inside an attempt's own body the
+    /// hit is one of that attempt's uses; in a speculation's own typing it is
+    /// no use at all, since that typing is discarded; outside every speculation
+    /// it is a real use, which claims the report.
+    fn note_use(&mut self, name: &str, diagnostics: &mut Vec<crate::diagnostics::Diagnostic>) {
+        let Some(&attempt) = self.standing.get(name) else {
+            return;
+        };
+        match self.frames.last_mut() {
+            Some(SpeculationFrame::Creation { used, .. }) => used.push(attempt),
+            Some(SpeculationFrame::Speculation) => {}
+            None => self.claim(attempt, diagnostics),
+        }
+    }
+
+    /// Deliver into `diagnostics` what `attempt` reported and, transitively,
+    /// what every attempt its body used reported: a real inference uses the
+    /// instance, so those bodies are part of the program. Each report goes
+    /// through `report_once`, so a span already reported is not reported again,
+    /// as when two instances of one generic body are checked into one buffer.
+    fn claim(&mut self, attempt: usize, diagnostics: &mut Vec<crate::diagnostics::Diagnostic>) {
+        let mut attempts = vec![attempt];
+        while let Some(attempt) = attempts.pop() {
+            if let Some(pending) = self.attempts[attempt].take() {
+                for diagnostic in pending.diagnostics {
+                    super::resolve::report_once(diagnostics, diagnostic);
+                }
+                attempts.extend(pending.used.into_iter().rev());
+            }
+        }
+    }
+
+    /// Close the speculation bookkeeping at the end of the check. Fails closed:
+    /// the work limit's T151 is delivered when the outermost speculation ends,
+    /// so `held` is empty here unless a speculation was left open, and then it
+    /// is reported rather than dropped. What attempts still hold is the report
+    /// of instances no real inference used, the speculations' artifacts, and is
+    /// dropped (`begin_speculation`).
+    pub(super) fn finish_speculations(
+        &mut self,
+        diagnostics: &mut Vec<crate::diagnostics::Diagnostic>,
+    ) {
+        debug_assert!(self.frames.is_empty(), "a speculation was left open");
+        diagnostics.append(&mut self.held);
+    }
+
     fn exhaust_work(
         &mut self,
         reason: &str,
@@ -843,13 +1309,20 @@ impl MonomorphTracker {
         diagnostics: &mut Vec<crate::diagnostics::Diagnostic>,
     ) {
         if !self.work_exhausted {
-            diagnostics.push(crate::diagnostics::Diagnostic::error(
+            let limit = crate::diagnostics::Diagnostic::error(
                 crate::diagnostics::codes::T151,
                 format!(
                     "type expansion work limit exceeded ({reason}); simplify generic expansion"
                 ),
                 Some(span),
-            ));
+            );
+            // Reported once, then every later expression is `Error` with no
+            // diagnostic: inside a speculation it is held (`begin_speculation`).
+            if self.speculations > 0 {
+                self.held.push(limit);
+            } else {
+                diagnostics.push(limit);
+            }
             self.work_exhausted = true;
         }
     }
@@ -951,10 +1424,13 @@ impl Drop for ExpectedTypeGuard<'_> {
 /// into its inner expression; the guard's `Drop` restores the prior
 /// flag value when the inner inference returns.
 ///
-/// Per N22-AF, this struct is the SOLE writer of
-/// `MonomorphTracker.parent_is_immediate_borrow`. Two writer sites
-/// total: `enter()` (set true) and `Drop::drop` (restore prior).
-/// CI grep-lint in commit #6 enforces this canonicality.
+/// Per N22-AF, this struct is the SOLE writer that SETS
+/// `MonomorphTracker.parent_is_immediate_borrow`: `enter()` sets it
+/// and `Drop::drop` restores the prior value. Three other sites only
+/// CLEAR it, each restoring it after: `infer_expr` for everything
+/// beneath any expression but a slice, `infer_slice_expr` for a
+/// slice's own children, and `check_function_block` for a function
+/// body. So only the borrow's direct child ever sees it set.
 ///
 /// Critical correctness note: ANY recursion into a non-Borrow
 /// child of a Borrow expression must clear the flag first. The
@@ -989,6 +1465,88 @@ impl Drop for BorrowContextGuard<'_> {
 }
 
 pub(super) const MAX_MONOMORPH_DEPTH: usize = 64;
+
+/// SO-1 (car C7): the stack the type checker provisions for itself (`check_collecting`), as the
+/// parser provisions its own (`PARSER_STACK_BYTES`): 64 MiB, its pages committed only as they
+/// are touched. It is the checker's on every host: the CLI's main thread (8 MiB on Linux and
+/// macOS, 1 MiB on Windows), a test's thread (2 MiB) or a request worker's.
+pub(super) const CHECK_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// SO-1: the stack an instance entry keeps in hand before it checks one more instance body. The
+/// costliest legal body measured (nested method calls, at the parser's deepest legal nesting)
+/// fits 6,656 KB on the debug build (`parser.rs`, `PARSER_STACK_BYTES`), so 16 MiB holds one more
+/// body of any legal nesting, with room to spare.
+pub(super) const CHECK_STACK_RESERVE: usize = 16 * 1024 * 1024;
+
+/// SO-1: an address in the caller's stack frame, to measure how far the stack has grown from
+/// the base `check_collecting` takes on the provisioned thread. `black_box` keeps the local in
+/// memory, so its address is a real stack address.
+pub(super) fn stack_address() -> usize {
+    let marker = 0u8;
+    std::ptr::from_ref(std::hint::black_box(&marker)).addr()
+}
+
+/// IK-1 (car C8): the generic a free generic function's instance key is reserved for, as T285
+/// names it: its definer and its own name. Two free generics of one definer cannot share a name
+/// (N002), so the label is the generic's identity.
+pub(super) fn generic_function_label(definer: &str, name: &str) -> String {
+    format!("the generic function `{definer}::{name}`")
+}
+
+/// IK-1 (car C8): the generic an impl function's instance key is reserved for, from the
+/// function's qualified name (`module::Type__method`). A receiver call and an associated call
+/// reach one function through its one signature, so both name it alike and stay one generic. A
+/// declared type name holds no `__` (T271), so the first `__` after the module separates the type
+/// from the function's name.
+pub(super) fn impl_function_label(qualified: &str) -> String {
+    let (module, rest) = qualified.rsplit_once("::").unwrap_or(("", qualified));
+    match rest.split_once("__") {
+        Some((ty, method)) => format!("the impl function `{module}::{ty}::{method}`"),
+        None => format!("the impl function `{qualified}`"),
+    }
+}
+
+/// IK-1 (car C8): the generic an enum's instance key is reserved for, its name: a declared enum's
+/// name holds no `__` (T271), so the key's first `__` ends it.
+pub(super) fn generic_enum_label(key: &str) -> String {
+    let name = key.split_once("__").map_or(key, |(name, _)| name);
+    format!("the generic enum `{name}`")
+}
+
+/// IK-1 (car C7, round 2): an instance key's type arguments as the key spells them, for
+/// `MonomorphTracker::instance_key_holds` to compare: a literal's type is `i64` (its default, and
+/// how `mangle_type` spells it), and state markers are dropped (they are erased, and
+/// `mangle_type` and the method key leave them out: one instance serves every state). Everything
+/// else is kept as it is, a capability's deadlines and a function type's row included.
+pub(super) fn instance_key_args(args: &[Type]) -> Vec<Type> {
+    args.iter()
+        .filter(|arg| !matches!(arg, Type::StateMarker(_)))
+        .map(instance_key_arg)
+        .collect()
+}
+
+fn instance_key_arg(ty: &Type) -> Type {
+    match ty {
+        Type::IntLit(_) => Type::I64,
+        Type::Named(name, args) => Type::Named(name.clone(), instance_key_args(args)),
+        Type::Tuple(elems) => Type::Tuple(elems.iter().map(instance_key_arg).collect()),
+        Type::Array { elem, size } => Type::Array {
+            elem: Box::new(instance_key_arg(elem)),
+            size: *size,
+        },
+        Type::Ref(inner, mutable) => Type::Ref(Box::new(instance_key_arg(inner)), *mutable),
+        Type::Slice(inner) => Type::Slice(Box::new(instance_key_arg(inner))),
+        Type::Ptr(inner) => Type::Ptr(Box::new(instance_key_arg(inner))),
+        Type::MutPtr(inner) => Type::MutPtr(Box::new(instance_key_arg(inner))),
+        Type::Fn(params, ret, linear, effects) => Type::Fn(
+            params.iter().map(instance_key_arg).collect(),
+            Box::new(instance_key_arg(ret)),
+            *linear,
+            effects.clone(),
+        ),
+        other => other.clone(),
+    }
+}
 pub(super) const MAX_MONOMORPH_INSTANTIATIONS: usize = 1024;
 pub(super) const MAX_EXPANDED_TYPE_NODES: usize = 4096;
 pub(super) const MAX_EXPANDED_TYPE_DEPTH: usize = 128;

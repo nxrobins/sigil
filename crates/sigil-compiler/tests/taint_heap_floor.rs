@@ -87,11 +87,26 @@
 //! `let q: i64 = alloc(8) + 0; store8(q, s & 1); return q << 32 | 1` was
 //! accepted on main and on round 7 (`forge` printed the bit) although every
 //! disclosure called such a `q` "derived from `alloc` by `+`/`-`". The binding
-//! is now total over the chain (`regions_of_bound_value`: every `alloc` leaf
-//! mints, every local leaf contributes, a mixed chain is attributed to both),
+//! was made total over the chain (then `regions_of_bound_value`, since round 9
+//! `regions_of`: every `alloc` leaf mints, every local leaf contributes, a
+//! mixed chain is attributed to both),
 //! so the model regions exactly the locals bound to `alloc`, or to `+`/`-`
 //! arithmetic over `alloc` calls and regioned locals — and the sentence at
 //! every disclosure site says that.
+//!
+//! Round 9 closed that surface (SR-027). Every parameter and capture is
+//! regioned at entry; the regions of an expression are the union over every
+//! operand of every kind (`regions_of`, total over `TypedExprKind` — `out |
+//! 0`, an array element or record field read, a pattern's bindings, and a
+//! callee's result exactly when the callee can return a pointer); and a
+//! pointer the function cannot attribute — a raw read, a state field, an
+//! unnamed or unknown-returning callee, a bare constant — points into UNKNOWN,
+//! whose taint every regioned pointer folds, address-blind as the floors are,
+//! with the callee side carried by `writes_unregioned`. The three accepts are
+//! flipped to exact `T001`, the arithmetic / callee-result / constant-address
+//! shapes join them, the two address-blind costs are pinned as counted false
+//! positives, and the one shape still open — a sink pointer that is a bare
+//! constant — is pinned as an exact accept.
 //!
 //! Every test asserts the EXACT diagnostic code set. The clean twins are the
 //! over-taint fences, the anti-stubs prove S5 keys on the WRITE and not on a
@@ -795,18 +810,18 @@ fn public_value_stored_at_a_secret_address_is_t001() {
     );
 }
 
-/// COUNTED COST of "every intrinsic result is a typed read": after a
-/// non-@Public raw store, `let b: i64 = alloc(1)` in the same function is
-/// rejected — `alloc` returns a fresh pointer and reads no memory, but
-/// `reads_typed_memory` treats every intrinsic as a read of floored memory and
-/// the unannotated binding is a @Public sink. main at ae026aec accepts this
-/// program (`check` clean, both binaries measured at landing). Found by the
-/// precision-corpus fixtures, which count T001 per sink where this file's
-/// code SETS could not: a narrower rule would classify intrinsics by
-/// `intrinsic_memory` (an allocation is not a read) — an author decision
-/// recorded in the landing decision record, not taken here.
+/// A cost paid until round 10, now a clean twin: after a non-@Public raw
+/// store, `let b: i64 = alloc(1)` in the same function was rejected — `alloc`
+/// returns a fresh pointer and reads no memory, but `reads_typed_memory`
+/// treated EVERY intrinsic as a read of floored memory, so the unannotated
+/// @Public binding was a sink (main at ae026aec accepted this program; the
+/// floors' first rounds pinned the rejection as a counted false positive).
+/// Round 10 classifies the memory-free intrinsics out of the typed-read set
+/// (`alloc`, the CT intrinsics, a width conversion, a trap), so the pointer
+/// is @Public again; `typed_length_read_after_a_secret_ct_raw_store_is_still_floored_is_t001`
+/// is the twin that keeps a REAL typed read floored.
 #[test]
-fn let_binding_of_an_alloc_after_a_secret_raw_store_is_a_counted_false_positive() {
+fn let_binding_of_an_alloc_after_a_secret_raw_store_stays_clean() {
     let codes = module_code_set(
         "fn probe(s: i64 @Secret) -> i64 @Public ! { Alloc } {\n\
          \x20   let a: i64 = alloc(1);\n\
@@ -814,10 +829,9 @@ fn let_binding_of_an_alloc_after_a_secret_raw_store_is_a_counted_false_positive(
          \x20   let b: i64 = alloc(1);\n\
          \x20   return 0;\n}\n",
     );
-    assert_eq!(
-        codes,
-        set(&["T001"]),
-        "the coarse intrinsic rule floors an allocation's pointer: a counted cost, not a claim"
+    assert!(
+        codes.is_empty(),
+        "an allocation reads no memory, so its pointer takes no floor; got {codes:?}"
     );
 }
 
@@ -3136,6 +3150,164 @@ fn callee_storing_under_its_own_secret_branch_through_a_returned_caller_pointer_
     );
 }
 
+// FG-2 (the 2026-11-10 audit): the right operand of `&&` / `||` was analysed
+// in a CLONE of the environment that was then dropped, so everything a callee
+// there did to it — the floors it raised (S5), the region it tainted through
+// the caller's pointer, the region ids it minted — was lost, and the caller
+// handed the host a buffer holding the @Secret byte (`sigil forge` printed
+// it). The operand is now an arm of a two-way branch over the LIVE
+// environment, the rule `if` uses. Each probe is the audit's, pinned beside
+// its control — the same call as a plain statement or under an `if`, which
+// was always T001 — and the last test is the over-taint fence.
+
+/// The audit's s6 against s7, and the `||` form: the right operand's callee
+/// stores the @Secret input byte through the caller's buffer, and `tool_main`
+/// returns the buffer to the host.
+#[test]
+fn short_circuit_callee_storing_a_secret_through_the_callers_buffer_is_t001() {
+    let program = |call: &str| {
+        format!(
+            "module tool;\n\
+             fn stash(out: i64, s: i64 @Secret) -> bool @Secret {{\n\
+             \x20   store8(out, s);\n\
+             \x20   return true;\n}}\n\
+             pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! {{ Alloc }} {{\n\
+             \x20   let s: i64 @Secret = load8(input_ptr);\n\
+             \x20   let out: i64 = alloc(1);\n\
+             \x20   let ok: bool @Secret = {call};\n\
+             \x20   return out * 4294967296 + 1;\n}}\n"
+        )
+    };
+    for call in [
+        "stash(out, s)",
+        "(input_len > 0) && stash(out, s)",
+        "(input_len == 0) || stash(out, s)",
+    ] {
+        assert_eq!(
+            raw_tool_code_set(&program(call)),
+            set(&["T001"]),
+            "`{call}`: the callee's store through the caller's buffer must reach \
+             the returned pointer's region"
+        );
+    }
+}
+
+/// The audit's s8 against s9: the right operand's callee writes the @Secret
+/// byte into the caller's array through `@Mut`, and the caller copies the
+/// element out to the host.
+#[test]
+fn short_circuit_callee_writing_a_secret_through_a_mut_array_is_t001() {
+    let program = |call: &str| {
+        format!(
+            "module tool;\n\
+             fn put(a: [i64; 2] @Mut, s: i64 @Secret) -> bool @Secret {{\n\
+             \x20   a[0] = s;\n\
+             \x20   return true;\n}}\n\
+             pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! {{ Alloc }} {{\n\
+             \x20   let s: i64 @Secret = load8(input_ptr);\n\
+             \x20   let mut a: [i64; 2] = [0, 0];\n\
+             \x20   let ok: bool @Secret = {call};\n\
+             \x20   let out: i64 = alloc(1);\n\
+             \x20   store8(out, a[0]);\n\
+             \x20   return out * 4294967296 + 1;\n}}\n"
+        )
+    };
+    for call in ["put(a, s)", "(input_len > 0) && put(a, s)"] {
+        assert_eq!(
+            raw_tool_code_set(&program(call)),
+            set(&["T001"]),
+            "`{call}`: the callee's typed write must floor the caller's read of `a[0]`"
+        );
+    }
+}
+
+/// The audit's s4 against s5: the stored byte is a constant, and WHETHER the
+/// store happens is the secret — the left operand decides whether the right
+/// one runs, exactly as an `if` condition decides its branch.
+#[test]
+fn short_circuit_callee_storing_under_a_secret_left_operand_is_t001() {
+    let program = |stmt: &str| {
+        format!(
+            "module tool;\n\
+             fn poke(out: i64 @Secret) -> bool @Secret {{\n\
+             \x20   store8(out, 89);\n\
+             \x20   return true;\n}}\n\
+             pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! {{ Alloc }} {{\n\
+             \x20   let s: i64 @Secret = load8(input_ptr);\n\
+             \x20   let out: i64 = alloc(1);\n\
+             \x20   store8(out, 78);\n\
+             \x20   {stmt}\n\
+             \x20   return out * 4294967296 + 1;\n}}\n"
+        )
+    };
+    for stmt in [
+        "if s == 65 { let b: bool @Secret = poke(out); } else { }",
+        "let b: bool @Secret = (s == 65) && poke(out);",
+    ] {
+        assert_eq!(
+            raw_tool_code_set(&program(stmt)),
+            set(&["T001"]),
+            "`{stmt}`: a store the secret decides must reach the returned pointer's region"
+        );
+    }
+}
+
+/// A clause-form `handle` checks each clause body in a child scope and copies
+/// back only its floors (FG-2's class of loss, the T1 review's item 6). It does
+/// not leak: the scrutinee is a call whose callee `perform`s, which names no
+/// callee, so S5 applies the program-wide bound at that call, and that bound
+/// covers every label a clause binder can carry. A clause that stores the
+/// @Secret binder through the caller's buffer and the store-free `resume 0`
+/// control are therefore refused alike (and the desugar gates, E004, any clause
+/// that captures a handle-scope variable or calls, as the storing clause does).
+#[test]
+fn clause_body_storing_a_secret_binder_through_the_callers_buffer_is_t001() {
+    let program = |clause: &str| {
+        format!(
+            "#[ring(outer)]\nmodule tool;\n\
+             effect Leak {{ fn put(x: i64 @Secret) -> i64; }}\n\
+             fn g(s: i64 @Secret) -> i64 @Secret ! {{ Leak }} {{ return perform Leak.put(s); }}\n\
+             pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! {{ Alloc }} {{\n\
+             \x20   let s: i64 @Secret = load8(input_ptr);\n\
+             \x20   let out: i64 = alloc(1);\n\
+             \x20   let r: i64 @Secret = handle g(s) {{ {clause} }};\n\
+             \x20   return out * 4294967296 + 1;\n}}\n"
+        )
+    };
+    for clause in [
+        "Leak.put(x) => { store8(out, x); resume 0; }",
+        "Leak.put(x) => resume 0",
+    ] {
+        assert_eq!(
+            raw_tool_code_set(&program(clause)),
+            set(&["T001"]),
+            "`{clause}`: the program-wide bound at the scrutinee call refuses it"
+        );
+    }
+}
+
+/// The fence: under a @Public left operand, a right operand whose callee
+/// stores a @Public byte through the caller's buffer compiles — the operand
+/// runs in the live environment and raises nothing.
+#[test]
+fn short_circuit_callee_storing_a_public_byte_compiles() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         fn note(out: i64) -> bool {\n\
+         \x20   store8(out, 7);\n\
+         \x20   return true;\n}\n\
+         pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 ! { Alloc } {\n\
+         \x20   let out: i64 = alloc(1);\n\
+         \x20   let ok: bool = (input_len > 0) && note(out);\n\
+         \x20   return out * 4294967296 + 1;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        BTreeSet::new(),
+        "a public store in the right operand must not taint the returned pointer"
+    );
+}
+
 /// Two calls deep, through an alias and address arithmetic: `poke` rebinds
 /// the pointer and hands it on, `inner` writes at `q + 1`. `0001` on main. The
 /// slot attribution is transitive over the call graph and over `let`-derived
@@ -3438,20 +3610,128 @@ fn closure_storing_a_public_byte_through_a_captured_pointer_leaves_it_clean() {
     );
 }
 
-/// OPEN (the unregioned-pointer surface, array-element shape), pinned as an
-/// exact ACCEPT so it cannot drift silently: the M6 model regions only locals
-/// bound to `alloc`, or to `+`/`-` arithmetic over `alloc` calls and regioned
-/// locals, so a pointer read out of an aggregate — here
-/// `a[0]` — has no region, the store through it taints nothing and the
-/// returned `out` hands the host the byte. `00` / `01` on main and here. The
-/// same surface covers a parameter (the next pin), a callee's result, other
-/// arithmetic, a pointer reloaded from memory, a record field (the pin after)
-/// and a state field. Closing it needs a rule total over every pointer-valued
-/// expression kind — a design, not a landing-pass edit. Disclosed in
-/// `CLAIMS.md` §C HF-1 and `SOUNDNESS_MATRIX.md` SND-IFC-001; a rule that
-/// closes it must flip this pin.
+// ---------------------------------------------------------------------------
+// ROUND 9 — M6 PROVENANCE: the unregioned-pointer surface (SR-027) closed. Until
+// round 9 the region model regioned only locals bound to `alloc`, or to `+`/`-`
+// arithmetic over `alloc` calls and regioned locals, so a raw write through ANY
+// other pointer expression — `tool_main`'s own `input_ptr`, a callee's result,
+// `out | 0`, a pointer read out of an array element or a record field — was
+// attributed to no region and the returned pointer handed the host the bit
+// (`00` / `01` end-to-end on main; the three shapes below were pinned as exact
+// ACCEPTS). Now every parameter and capture is regioned at entry, the regions
+// of an expression are the union over every operand of every kind
+// (`regions_of`, total over `TypedExprKind`), a callee's result carries its
+// arguments' regions exactly when the callee can RETURN a pointer, and a
+// pointer the function cannot attribute — a raw read, a state field, an
+// unnamed or unknown-returning callee, a bare constant — points into UNKNOWN,
+// whose taint every regioned pointer folds (address-blind, as the floors are).
+// Each closed shape is pinned exact `T001` with a clean twin; the address-blind
+// costs are pinned as counted false positives; the one shape still open — a
+// sink pointer that is a bare constant no local ever holds — is pinned as an
+// exact ACCEPT so it cannot drift silently.
+// ---------------------------------------------------------------------------
+
+/// The round-6 review's p1 VERBATIM, flipped: `tool_main`'s own `input_ptr`
+/// is the host's buffer; a parameter is now regioned at entry, so the store
+/// taints its region and the returned pointer folds it. `00` / `01`
+/// end-to-end on main before round 9.
 #[test]
-fn pointer_smuggled_through_an_array_element_then_stored_through_is_open() {
+fn secret_stored_through_the_parameter_pointer_then_returned_is_t001() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   store8(input_ptr, s & 1);\n\
+         \x20   return input_ptr << 32 | 1;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "a secret stored through a parameter pointer must taint the parameter's region"
+    );
+}
+
+/// CLEAN TWIN: a @Public byte stored through the parameter pointer taints
+/// nothing — the region rule keys on the written label, not on the write.
+#[test]
+fn public_byte_stored_through_the_parameter_pointer_leaves_it_clean() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {\n\
+         \x20   store8(input_ptr, 7);\n\
+         \x20   return input_ptr << 32 | 1;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "a public store through a parameter must not taint it; got {codes:?}"
+    );
+}
+
+/// CLEAN TWIN (slot precision): each parameter has a region of its own, so the
+/// secret written through `input_ptr` leaves `input_len` — an integer, read
+/// after the store — untouched.
+#[test]
+fn secret_stored_through_one_parameter_leaves_the_other_parameter_clean() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   store8(input_ptr, s & 1);\n\
+         \x20   return input_len;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "the taint must land on the written parameter's region only; got {codes:?}"
+    );
+}
+
+/// The round-6 review's p2: the store goes through the parameter inside a
+/// CALLEE. Its own parameter is regioned, so the summary says which slot the
+/// write goes through, and the call site maps that slot onto `input_ptr`'s
+/// region (`taint_written_argument_regions`, now reaching a parameter).
+#[test]
+fn secret_stored_through_the_parameter_pointer_by_a_callee_then_returned_is_t001() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         fn poke(p: i64) -> i64 @Public {\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   store8(p, s & 1);\n\
+         \x20   return 1;\n}\n\
+         pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {\n\
+         \x20   let n: i64 = poke(input_ptr);\n\
+         \x20   return input_ptr << 32 | n;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "a callee's store through the parameter it was handed must taint the caller's parameter"
+    );
+}
+
+/// An ALIAS of the parameter (`let q = input_ptr + 8`) carries its region, so
+/// the store through the alias taints what the parameter folds.
+#[test]
+fn secret_stored_through_an_alias_of_the_parameter_then_the_parameter_returned_is_t001() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   let q: i64 = input_ptr + 8;\n\
+         \x20   store8(q, s & 1);\n\
+         \x20   return input_ptr << 32 | 9;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "an alias of a parameter must share the parameter's region"
+    );
+}
+
+/// The round-6 review's m1 (array-element shape), flipped: `[out]` points
+/// wherever its elements do, so `a[0]` is `out`'s region and the store taints
+/// it. `00` / `01` on main before round 9.
+#[test]
+fn pointer_smuggled_through_an_array_element_then_stored_through_is_t001() {
     let codes = raw_tool_code_set(
         "module tool;\n\
          pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { Alloc } {\n\
@@ -3461,46 +3741,18 @@ fn pointer_smuggled_through_an_array_element_then_stored_through_is_open() {
          \x20   store8(a[0], s & 1);\n\
          \x20   return out << 32 | 1;\n}\n",
     );
-    assert!(
-        codes.is_empty(),
-        "pinned OPEN channel (a pointer smuggled through memory has no region); \
-         a rule that closes it must flip this pin; got {codes:?}"
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "a pointer read out of an array element must keep the regions it was stored with"
     );
 }
 
-/// OPEN (the same unregioned-pointer surface, its most natural shape), pinned
-/// as an exact ACCEPT: the caller's PARAMETER pointer. `tool_main`'s own
-/// `input_ptr` is the host's buffer; a parameter is not an `alloc` result, so
-/// it has no region, the store through it is attributed to nothing, and the
-/// returned pointer hands the host the bit. `00` / `01` end-to-end on main and
-/// on this branch (the round-6 review's p1, verbatim; via a callee `poke(
-/// input_ptr)` too — p2). The corpus already has an input-echo tool that
-/// returns `input_ptr` packed the same way, so this is the shape an agent
-/// writes first. A rule that regions parameters must flip this pin.
+/// The round-6 review's q1 (record-field shape), flipped: `Buf { p: out }`
+/// points wherever its fields do, so `b.p` is `out`'s region. `00` / `01` on
+/// main before round 9.
 #[test]
-fn secret_stored_through_the_parameter_pointer_then_returned_is_open() {
-    let codes = raw_tool_code_set(
-        "module tool;\n\
-         pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {\n\
-         \x20   let s: i64 @Secret = 1;\n\
-         \x20   store8(input_ptr, s & 1);\n\
-         \x20   return input_ptr << 32 | 1;\n}\n",
-    );
-    assert!(
-        codes.is_empty(),
-        "pinned OPEN channel (a parameter pointer has no region); \
-         a rule that closes it must flip this pin; got {codes:?}"
-    );
-}
-
-/// OPEN (the same surface, through a record field), pinned as an exact
-/// ACCEPT: `b.p` is a field read, not a regioned local, so the store through it
-/// is attributed to nothing and the returned `out` carries the bit. `00` /
-/// `01` end-to-end on main and on this branch (the round-6 review's q1,
-/// verbatim). Returning `b.p` ITSELF is T001 through the S4 typed-read floor;
-/// only the unread `out` leaks.
-#[test]
-fn secret_stored_through_a_record_field_pointer_then_returned_is_open() {
+fn secret_stored_through_a_record_field_pointer_then_returned_is_t001() {
     let codes = raw_tool_code_set(
         "module tool;\n\
          record Buf { p: i64 }\n\
@@ -3511,9 +3763,218 @@ fn secret_stored_through_a_record_field_pointer_then_returned_is_open() {
          \x20   store8(b.p, s & 1);\n\
          \x20   return out << 32 | 1;\n}\n",
     );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "a pointer read out of a record field must keep the regions it was stored with"
+    );
+}
+
+/// The round-6 review's p5: a callee's RESULT used as the pointer. `id`
+/// returns its parameter, so its summary says the result may be a pointer and
+/// the caller reads `q` as aliasing `out`.
+#[test]
+fn secret_stored_through_a_callees_pointer_result_then_the_buffer_returned_is_t001() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         fn id(p: i64) -> i64 {\n\
+         \x20   return p;\n}\n\
+         pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { Alloc } {\n\
+         \x20   let out: i64 = alloc(64);\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   let q: i64 = id(out);\n\
+         \x20   store8(q, s & 1);\n\
+         \x20   return out << 32 | 1;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "a pointer returned by a callee must alias the arguments it was built from"
+    );
+}
+
+/// CLEAN TWIN (summary inheritance): `poke` calls `id`, which RETURNS a
+/// pointer, and `inner`, which writes `scratch`; its own result is `inner`'s
+/// count. `returns_pointer` is a function's OWN fact — `CallSummary::absorb`
+/// must not hand a caller its callee's — or `n` would be read as aliasing the
+/// written `scratch` and fold its taint (the SHP-5c-2 differential twin flipped
+/// exactly so on the first round-9 build). Pinned on the oracle side.
+#[test]
+fn callers_integer_result_beside_a_pointer_returning_callee_does_not_fold_the_written_buffer() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         fn id(x: i64) -> i64 {\n\
+         \x20   return x;\n}\n\
+         fn inner(a: i64, b: i64) -> i64 {\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   store8(b, s & 1);\n\
+         \x20   return 1;\n}\n\
+         fn poke(x: i64, y: i64) -> i64 {\n\
+         \x20   return inner(id(y), x);\n}\n\
+         pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { Alloc } {\n\
+         \x20   let out: i64 = alloc(64);\n\
+         \x20   let scratch: i64 = alloc(8);\n\
+         \x20   let n: i64 = poke(scratch, out);\n\
+         \x20   return out << 32 | n;\n}\n",
+    );
     assert!(
         codes.is_empty(),
-        "pinned OPEN channel (a pointer read out of a record field has no region); \
+        "a callee's `returns_pointer` must not be inherited by its caller; got {codes:?}"
+    );
+}
+
+/// The round-6 review's p3: arithmetic other than `+`/`-` on the pointer.
+/// `out | 0` IS `out`; the regions of an expression are the union over every
+/// operand of every operator.
+#[test]
+fn secret_stored_through_the_pointer_or_zero_then_returned_is_t001() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { Alloc } {\n\
+         \x20   let out: i64 = alloc(64);\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   store8(out | 0, s & 1);\n\
+         \x20   return out << 32 | 1;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "`out | 0` must be attributed to `out`'s region"
+    );
+}
+
+/// The round-6 review's p4: `out * 1`, bound to a local first.
+#[test]
+fn secret_stored_through_the_pointer_times_one_then_returned_is_t001() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { Alloc } {\n\
+         \x20   let out: i64 = alloc(64);\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   let q: i64 = out * 1;\n\
+         \x20   store8(q, s & 1);\n\
+         \x20   return out << 32 | 1;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "a local bound to `out * 1` must carry `out`'s region"
+    );
+}
+
+/// A write no region can name, through a CALLEE: `poke` stores at a bare
+/// constant, its summary says `writes_unregioned`, and the call site taints
+/// UNKNOWN — which `out`, like every regioned pointer, folds. Address-blind:
+/// an unattributed write can have landed in any buffer the caller holds.
+#[test]
+fn callee_storing_a_secret_at_a_constant_address_taints_the_callers_buffer_is_t001() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         fn poke() -> i64 @Public {\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   store8(2048, s & 1);\n\
+         \x20   return 1;\n}\n\
+         pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { Alloc } {\n\
+         \x20   let out: i64 = alloc(64);\n\
+         \x20   let n: i64 = poke();\n\
+         \x20   return out << 32 | n;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "a callee's unattributed write must taint every buffer the caller holds"
+    );
+}
+
+/// COUNTED COST of address-blindness, inline: the store at `2048` cannot have
+/// hit `out` (the bump pointer starts far above the static data), but no
+/// region can say so, so `out` is tainted. Pinned so the cost is a decision,
+/// not a surprise; a narrower rule needs an address bound the checker lacks.
+#[test]
+fn secret_stored_at_a_constant_address_beside_an_unrelated_buffer_is_a_counted_false_positive() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { Alloc } {\n\
+         \x20   let out: i64 = alloc(64);\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   store8(2048, s & 1);\n\
+         \x20   return out << 32 | 1;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "an unattributed write taints every regioned pointer (the pinned cost)"
+    );
+}
+
+/// KNOWN GAP, OPEN (CA-1; `tests/attack/KNOWN_GAPS.md`, "A constant read as attributed through
+/// a pointer-returning call"): the store above, refused, and the same store with the constant
+/// passed back through `id`, accepted. `regions_of` mints a fresh region for any call whose result
+/// may be a pointer, so `id(2048)` reads as attributed where `2048` reads as UNKNOWN's. Written to
+/// FAIL when the gap is closed: then both are T001, and this becomes their regression test.
+#[test]
+fn known_gap_a_constant_through_a_pointer_returning_call_is_read_as_attributed() {
+    let program = |address: &str| {
+        format!(
+            "module tool;\n\
+             fn id(p: i64) -> i64 {{ return p; }}\n\
+             pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! {{ Alloc }} {{\n\
+             \x20   let out: i64 = alloc(64);\n\
+             \x20   let s: i64 @Secret = 1;\n\
+             \x20   store8({address}, s & 1);\n\
+             \x20   return out << 32 | 1;\n}}\n"
+        )
+    };
+    assert_eq!(
+        raw_tool_code_set(&program("2048")),
+        set(&["T001"]),
+        "the refused twin: a store at a bare constant"
+    );
+    assert_eq!(
+        raw_tool_code_set(&program("id(2048)")),
+        set(&[]),
+        "known gap moved: update tests/attack/KNOWN_GAPS.md (CA-1) and SR-027's row"
+    );
+}
+
+/// COUNTED COST of regioning every parameter: `input_len` is an integer, but
+/// as far as the body can tell it is a pointer into the caller's memory, so
+/// after the unattributed store it folds UNKNOWN like `input_ptr` would.
+#[test]
+fn integer_parameter_read_after_an_unattributed_secret_store_is_a_counted_false_positive() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 {\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   store8(2048, s & 1);\n\
+         \x20   return input_len;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "a parameter read after an unattributed write folds UNKNOWN (the pinned cost)"
+    );
+}
+
+/// OPEN, pinned as an exact ACCEPT so it cannot drift silently: the sink
+/// pointer is a bare CONSTANT no local ever holds. The store taints UNKNOWN,
+/// but a literal has no region to fold, so the packed constant hands the host
+/// the byte. What would close it is a rule that floors the host sink itself
+/// after an unattributed write — a design decision, disclosed in `CLAIMS.md`
+/// §C HF-1 and `SOUNDNESS_MATRIX.md` SND-IFC-001; a rule that closes it must
+/// flip this pin.
+#[test]
+fn secret_stored_at_a_constant_address_then_the_constant_returned_is_open() {
+    let codes = raw_tool_code_set(
+        "module tool;\n\
+         pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 {\n\
+         \x20   let s: i64 @Secret = 1;\n\
+         \x20   store8(2048, s & 1);\n\
+         \x20   return 2048 << 32 | 1;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "pinned OPEN shape (a constant sink pointer has no region to fold); \
          a rule that closes it must flip this pin; got {codes:?}"
     );
 }
@@ -3916,8 +4377,9 @@ fn pointer_allocated_inside_a_loop_body_sunk_before_the_iterations_store_is_a_co
 // UNREGIONED local: the store through `q` taints nothing and `return q << 32
 // | 1` hands the host the bit. `check` clean and `00` / `01` on main and on
 // round 7 — while every disclosure site said the model regions "locals
-// derived from `alloc` by `+`/`-`". `regions_of_bound_value` now walks the
-// chain at both binding sites: every `alloc` leaf mints, every local leaf
+// derived from `alloc` by `+`/`-`". Round 8 made the binding walk the chain
+// at both sites (`regions_of_bound_value`; since round 9 `regions_of`, total
+// over every expression kind): every `alloc` leaf mints, every local leaf
 // contributes its regions, a mixed chain is attributed to both. Every leak is
 // pinned exact `T001`; the twins pin what the mint must NOT over-taint (a
 // public store; a buffer never returned).
@@ -4113,5 +4575,372 @@ fn alloc_plus_a_regioned_local_bound_directly_taints_both_regions_is_t001() {
         codes,
         set(&["T001"]),
         "a chain mixing an `alloc` with a regioned local must be attributed to both regions"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 10 — M6 ADDRESS LABEL: a pointer's BITS told apart from its CONTENTS.
+// `lookup` is the conflated label (the binding joined with what the regions
+// hold) and every consumer still reads it — a sink, a callee, an operator may
+// dereference what it is handed. Two questions are about the bits alone and
+// now read `address_label` instead: WHICH cell a raw access touches (CT006,
+// `load8`/`store8`, `vec_load`/`vec_store`) and what a `let` or an assignment
+// DECLARES a pointer's own label to be. Until round 10 both read the conflated
+// label, so a buffer's `@SecretCT` contents masqueraded as its pointer's
+// address: the SECOND `store8` into it was `T025`, a public copy of the
+// pointer was `T001`, and `@SecretCT` could label no buffer. The same round
+// took the memory-free intrinsics (`alloc`, `ct_eq`/`ct_select`/`ct_lt`, a
+// width conversion, a trap) out of the typed-read floor, so a fresh `alloc`
+// after a secret store is a usable address again. Every accept below was a
+// reject on main at 795bbb38 and on round 9; every reject keeps the leak the
+// rule exists for — a pointer whose BITS are `@SecretCT` — and the sink,
+// floor and call-boundary pins show the conflated label still rules
+// everywhere else. A buffer that crosses a function boundary is a typed
+// array (`formal_security.rs`, the round-10 dynamic-access class).
+// ---------------------------------------------------------------------------
+
+/// The first store taints the region; the second store's address is the same
+/// public pointer. `T025` on main and on round 9 (the fold read as the bits).
+#[test]
+fn second_store_through_a_buffer_holding_a_secret_ct_byte_is_clean() {
+    let codes = module_code_set(
+        "fn put_two(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(8);\n\
+         \x20   store8(buf, s);\n\
+         \x20   store8(buf + 1, s);\n\
+         \x20   return 0;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "a public pointer stays a public address after a @SecretCT store through it; got {codes:?}"
+    );
+}
+
+/// A copy of the pointer made AFTER the store is declared @Public — its bits
+/// are — and is stored through. `T001` (the declaration) and `T025` (the
+/// store) on main and on round 9; the copy's regions still carry the
+/// contents (the sink pin below).
+#[test]
+fn public_copy_of_a_pointer_after_a_secret_ct_store_is_clean_and_stored_through() {
+    let codes = module_code_set(
+        "fn put(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(8);\n\
+         \x20   store8(buf, s);\n\
+         \x20   let q: i64 @Public = buf + 1;\n\
+         \x20   store8(q, s);\n\
+         \x20   return 0;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "a pointer copy declares its bits, not its buffer's contents; got {codes:?}"
+    );
+}
+
+/// The ASSIGNMENT twin of the copy: a `let mut` pointer rebound after the
+/// store, then stored through.
+#[test]
+fn pointer_rebound_after_a_secret_ct_store_is_clean_and_stored_through() {
+    let codes = module_code_set(
+        "fn put(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(8);\n\
+         \x20   let mut q: i64 @Public = buf;\n\
+         \x20   store8(q, s);\n\
+         \x20   q = buf + 1;\n\
+         \x20   store8(q, s);\n\
+         \x20   return 0;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "a rebound pointer takes the value's bits, as `let` does; got {codes:?}"
+    );
+}
+
+/// The byte comes back at its buffer's label: the LOAD is through a public
+/// address, the RESULT is `@SecretCT` (the region fold and the raw-load
+/// floor), declared so. `T025` on main and on round 9.
+#[test]
+fn secret_ct_byte_read_back_through_its_buffer_is_secret_ct_and_clean() {
+    let codes = module_code_set(
+        "fn round_trip(s: i64 @SecretCT) -> i64 @SecretCT ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(8);\n\
+         \x20   store8(buf, s);\n\
+         \x20   let x: i64 @SecretCT = load8(buf);\n\
+         \x20   return x + 1;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "a load through a public pointer is constant-time whatever the cell holds; got {codes:?}"
+    );
+}
+
+/// The field-element shape: limbs stored through a pointer rebound in every
+/// iteration (`out + i * 8`), after the first iteration's secret store.
+#[test]
+fn limbs_stored_through_loop_rebound_pointers_are_clean() {
+    let codes = module_code_set(
+        "fn fill(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let out: i64 @Public = alloc(32);\n\
+         \x20   let mut i: i64 @Public = 0;\n\
+         \x20   while i < 4 {\n\
+         \x20       let limb: i64 @Public = out + i * 8;\n\
+         \x20       store8(limb, s & 255);\n\
+         \x20       i += 1;\n\
+         \x20   }\n\
+         \x20   return 0;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "a pointer built from public bits in a loop body is a public address; got {codes:?}"
+    );
+}
+
+/// `vec_store` reads its base and index on their bits, as `store8` reads its
+/// pointer. `T025` on main and on round 9.
+#[test]
+fn vec_store_twice_into_a_buffer_holding_a_secret_ct_element_is_clean() {
+    let codes = module_code_set(
+        "fn put_two(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(16);\n\
+         \x20   vec_store(buf, 0, 16, s);\n\
+         \x20   vec_store(buf, 1, 16, s);\n\
+         \x20   return 0;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "a public base and index stay a public element address; got {codes:?}"
+    );
+}
+
+/// A branch-free choice between two buffers by a PUBLIC condition carries the
+/// condition's bits and both pointers' — public — and is dereferenced. Three
+/// rejections on main and on round 9: the `ct_eq` took the typed-read floor,
+/// the `ct_select` the fold, the load its result.
+#[test]
+fn pointer_selected_by_a_public_condition_over_secret_ct_buffers_is_clean() {
+    let codes = module_code_set(
+        "fn pick(s: i64 @SecretCT, k: i64 @Public) -> i64 @SecretCT ! { Alloc } {\n\
+         \x20   let a: i64 @Public = alloc(8);\n\
+         \x20   let b: i64 @Public = alloc(8);\n\
+         \x20   store8(a, s);\n\
+         \x20   store8(b, s + 1);\n\
+         \x20   let c: bool @Public = ct_eq(k, 1);\n\
+         \x20   let p: i64 @Public = ct_select(c, a, b);\n\
+         \x20   return load8(p);\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "a public selection of public pointers is a public address; got {codes:?}"
+    );
+}
+
+/// `alloc` reads no memory: a buffer allocated after a `@SecretCT` store is a
+/// public pointer. On main and on round 9 the typed-read floor labelled it
+/// `@SecretCT` — `T001` at the binding and `T025` at the first store through
+/// it — so no scratch buffer could follow a secret store.
+#[test]
+fn fresh_alloc_after_a_secret_ct_store_is_a_usable_address() {
+    let codes = module_code_set(
+        "fn probe(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let a: i64 @Public = alloc(8);\n\
+         \x20   store8(a, s);\n\
+         \x20   let b: i64 @Public = alloc(8);\n\
+         \x20   store8(b, 0);\n\
+         \x20   return 0;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "an allocation after a secret store is a fresh public pointer; got {codes:?}"
+    );
+}
+
+/// `ct_eq` computes on the 64 bits it is given: over two @Public values after
+/// a `@SecretCT` store it is @Public. `T001` on main and on round 9 (the
+/// typed-read floor on every intrinsic).
+#[test]
+fn ct_eq_over_public_values_after_a_secret_ct_store_stays_public() {
+    let codes = module_code_set(
+        "fn probe(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let k: i64 @Public = 3;\n\
+         \x20   let a: i64 @Public = alloc(8);\n\
+         \x20   store8(a, s);\n\
+         \x20   let c: bool @Public = ct_eq(k, 1);\n\
+         \x20   return 0;\n}\n",
+    );
+    assert!(
+        codes.is_empty(),
+        "a CT intrinsic over public operands reads no floored memory; got {codes:?}"
+    );
+}
+
+/// The leak the rule exists for, unchanged: the address DEPENDS on the secret
+/// (`buf + (s & 1)` — its bits are `@SecretCT`).
+#[test]
+fn secret_ct_derived_address_is_t025() {
+    let codes = module_code_set(
+        "fn leak(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(16);\n\
+         \x20   store8(buf + (s & 1), 7);\n\
+         \x20   return 0;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T025"]),
+        "an address whose bits carry @SecretCT is the access-pattern leak"
+    );
+}
+
+/// A pointer whose bits are DECLARED `@SecretCT` cannot be dereferenced: the
+/// declaration is about the bits, so the programmer asked for exactly this.
+#[test]
+fn pointer_declared_secret_ct_cannot_be_dereferenced_is_t025() {
+    let codes = module_code_set(
+        "fn probe(s: i64 @SecretCT) -> i64 @SecretCT ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(8);\n\
+         \x20   let p: i64 @SecretCT = buf;\n\
+         \x20   return load8(p);\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T025"]),
+        "a @SecretCT-declared pointer's bits are @SecretCT: its dereference is CT006"
+    );
+}
+
+/// A pointer chosen by a `@SecretCT` selector has `@SecretCT` bits: which
+/// buffer is touched is the secret. Constant-time code swaps CONTENTS by mask,
+/// never pointers.
+#[test]
+fn pointer_selected_by_a_secret_ct_condition_is_t025() {
+    let codes = module_code_set(
+        "fn probe(s: i64 @SecretCT) -> i64 @SecretCT ! { Alloc } {\n\
+         \x20   let a: i64 @Public = alloc(8);\n\
+         \x20   let b: i64 @Public = alloc(8);\n\
+         \x20   let c: bool @SecretCT = ct_eq(s, 1);\n\
+         \x20   let p: i64 @SecretCT = ct_select(c, a, b);\n\
+         \x20   return load8(p);\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T025"]),
+        "a branch-free pointer selection carries the selector's bits into the address"
+    );
+}
+
+/// The `vec_load` twin of the derived address: the BASE's bits are secret.
+#[test]
+fn vec_load_at_a_secret_ct_derived_base_is_t025() {
+    let codes = module_code_set(
+        "fn probe(s: i64 @SecretCT, w: Vec<i64>) -> i64 @SecretCT ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(64);\n\
+         \x20   return vec_load(buf + (s & 8), 0, 4, w);\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T025"]),
+        "a vec base whose bits carry @SecretCT is the access-pattern leak"
+    );
+}
+
+/// A `@SecretCT` POINTER PARAMETER's bits are `@SecretCT` by declaration (the
+/// formal kernel labels a parameter the same way), so a helper cannot
+/// dereference one — and the caller cannot hand a `@SecretCT` buffer to a
+/// `@Public` parameter either (the call-boundary pin below): a raw buffer is
+/// labeled within a function, a buffer that crosses functions is a typed array.
+#[test]
+fn secret_ct_pointer_parameter_dereferenced_is_t025() {
+    let codes = module_code_set(
+        "fn fe_dbl(p: i64 @SecretCT) -> i64 @Public {\n\
+         \x20   let x: i64 @SecretCT = load8(p);\n\
+         \x20   store8(p, x + x);\n\
+         \x20   return 0;\n}\n\
+         fn use_it(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(8);\n\
+         \x20   store8(buf, s);\n\
+         \x20   fe_dbl(buf);\n\
+         \x20   return 0;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T025"]),
+        "a parameter declared @SecretCT has @SecretCT bits: dereferencing it is CT006"
+    );
+}
+
+/// The call boundary reads the CONFLATED label: a buffer holding a `@SecretCT`
+/// byte cannot be passed to a `@Public` pointer parameter, because the callee
+/// is checked once, at its declared labels, and would read the byte as
+/// @Public. The documented limit of raw buffers; typed arrays cross.
+#[test]
+fn secret_ct_buffer_handed_to_a_public_pointer_parameter_is_the_call_boundary_is_t001() {
+    let codes = module_code_set(
+        "fn fe_dbl(p: i64 @Public) -> i64 @Public {\n\
+         \x20   let x: i64 @SecretCT = load8(p);\n\
+         \x20   store8(p, x + x);\n\
+         \x20   return 0;\n}\n\
+         fn use_it(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(8);\n\
+         \x20   store8(buf, s);\n\
+         \x20   fe_dbl(buf);\n\
+         \x20   return 0;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "an argument is checked at the conflated label: the buffer's contents cross with it"
+    );
+}
+
+/// The public copy's REGIONS still carry the contents: returned (less its
+/// offset) from a @Public function it is the returned-pointer sink — binding
+/// the bits launders nothing.
+#[test]
+fn public_copy_of_a_secret_buffers_pointer_still_carries_its_contents_to_the_sink_is_t001() {
+    let codes = module_code_set(
+        "fn probe(s: i64 @Secret) -> i64 @Public ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(8);\n\
+         \x20   store8(buf, s);\n\
+         \x20   let q: i64 @Public = buf + 1;\n\
+         \x20   return q - 1;\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "a pointer copy's bits are public, its buffer's contents reach the sink through its regions"
+    );
+}
+
+/// S6 untouched: the floors still take the ADDRESS operand's conflated label,
+/// so a @Public byte at a @Secret-derived address floors the read-back.
+#[test]
+fn public_byte_at_a_secret_derived_address_still_floors_the_read_back_is_t001() {
+    let codes = module_code_set(
+        "fn probe(s: i64 @Secret) -> i64 @Public ! { Alloc } {\n\
+         \x20   let buf: i64 @Public = alloc(16);\n\
+         \x20   store8(buf + (s & 1), 7);\n\
+         \x20   return load8(buf);\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "which cell changed is still an observation the floors label"
+    );
+}
+
+/// The twin of the memory-free intrinsics: a REAL typed read (`arr.len()`
+/// reads the length header through the array) after a `@SecretCT` raw store
+/// is still floored.
+#[test]
+fn typed_length_read_after_a_secret_ct_raw_store_is_still_floored_is_t001() {
+    let codes = module_code_set(
+        "fn probe(s: i64 @SecretCT) -> i64 @Public ! { Alloc } {\n\
+         \x20   let arr: [i64; 4] = [1, 2, 3, 4];\n\
+         \x20   let a: i64 @Public = alloc(8);\n\
+         \x20   store8(a, s);\n\
+         \x20   return arr.len().as_i64();\n}\n",
+    );
+    assert_eq!(
+        codes,
+        set(&["T001"]),
+        "a typed read through a receiver keeps the S4 floor; only memory-free intrinsics lost it"
     );
 }

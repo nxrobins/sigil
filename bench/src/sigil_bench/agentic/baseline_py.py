@@ -129,6 +129,10 @@ _FUNCTIONAL_BRIEFS: dict[str, str] = {
         'parentheses). "3+4" returns "7", "10-3-2" returns "5", "100-50+25" '
         'returns "75". The result may be negative (render a leading -).'
     ),
+    # The four secret tasks below changed on 2026-11-10 (remediation car H3): the SIGIL tool now
+    # releases its result with a granted `Declassify` instead of returning @Secret. The function,
+    # inputs and expected outputs are unchanged, so these ports are too; SIGIL results on these
+    # tasks from before and after that date are not comparable.
     "task101_secret_length": (
         "Return the byte length of the input as an ASCII-decimal string."
     ),

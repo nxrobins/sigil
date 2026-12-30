@@ -36,9 +36,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{MonomorphTracker, Type, TypeUniverse, closest_name};
+use super::{MonomorphTracker, Type, TypeUniverse, closest_name, type_is_concrete};
 use crate::ast::{BinaryOp, Literal, TypeExpr};
-use crate::diagnostics::{Diagnostic, codes};
+use crate::diagnostics::{Diagnostic, Severity, codes};
 use crate::registries::EffectSet;
 use crate::span::Span;
 use crate::typed_ast::{TypedBlock, TypedExpr, TypedExprKind, TypedStmt};
@@ -395,6 +395,94 @@ pub(super) fn resolve_type_expr(
     resolve_type_expr_kinded(ty, universe, subst, in_scope_generics, &[])
 }
 
+/// A type the body being checked WROTE (a `let` or destructuring `let` annotation, a closure's
+/// parameter or return, a turbofish), resolved under `instance_subst`, the substitution of the
+/// instance whose body it is (`MonomorphTracker::current_instance_subst`). A generic body is
+/// checked once per instance with its signature substituted; its written types take the same
+/// substitution, so `let mut v: Vec<T>` is `Vec<i32>` at the `i32` instance and `v.push(x)` is held
+/// to the instance's `T` (remediation defect LA-1, car C8; the cause of MA-1's cost). Before it, a
+/// written `T` resolved with an empty map to an unknown `Named("T")`, so the free twin `push2(v,
+/// x)` and the return slot refused a right body. Outside an instance body the map is empty and this
+/// is `resolve_type_expr` exactly. Fails closed: a name the instance does not bind still resolves
+/// to a `Named` type the universe does not know, which the checks refuse (T046, T071), never to a
+/// guess.
+pub(super) fn resolve_written_type(
+    ty: &TypeExpr,
+    universe: &TypeUniverse,
+    instance_subst: &HashMap<String, Type>,
+) -> Type {
+    // A type parameter the body writes WITH type arguments (`U<i64, bool>`, `fn(y: U<str>)`,
+    // `inner::<U<i64> >`, `Bx<i64>` under a parameter named `Bx`) is not a type the instance
+    // determined: substituting it returned the binding and dropped the arguments (the first step
+    // of `resolve_type_expr_kinded`), so such a body was accepted at any instance (C8's first
+    // review, its S1). Such a parameter is left out of the substitution for this written type,
+    // which then resolves as it did before the cause fix, to what the name means without the
+    // instance: a type of that name, or an unknown `Named` the checks refuse (T046, T071). The
+    // arm that keeps a binding to a type constructor (`F<A>` under a higher-kinded `F`, the one
+    // kind that takes arguments) does not apply today: `written_type_subst` keeps only concrete
+    // bindings and `type_is_concrete` counts a `TypeCtor` as not concrete, so no such binding
+    // reaches this map, and a body that writes `F<B>` is refused as on `main` (C8's last review,
+    // its S2: `let r: F<B>` is T046). It stays, as written. FAIL DIRECTION: closed.
+    let mut applied: Vec<String> = Vec::new();
+    applied_names(ty, &mut applied);
+    let dropped =
+        |name: &String, bound: &Type| applied.contains(name) && !matches!(bound, Type::TypeCtor(_));
+    if instance_subst
+        .iter()
+        .any(|(name, bound)| dropped(name, bound))
+    {
+        let narrowed: HashMap<String, Type> = instance_subst
+            .iter()
+            .filter(|(name, bound)| !dropped(name, bound))
+            .map(|(name, bound)| (name.clone(), bound.clone()))
+            .collect();
+        return resolve_type_expr(ty, universe, &narrowed, &[]);
+    }
+    resolve_type_expr(ty, universe, instance_subst, &[])
+}
+
+/// Every name a written type applies type arguments to (`U` in `U<i64>`), at any depth: in a
+/// path's arguments, a function type's parameters and result, an array's element and a tuple's
+/// elements (`resolve_written_type`).
+fn applied_names(ty: &TypeExpr, out: &mut Vec<String>) {
+    if !ty.path.type_args.is_empty() {
+        out.push(ty.path.display_name());
+    }
+    for arg in &ty.path.type_args {
+        applied_names(arg, out);
+    }
+    if let Some(fn_type) = &ty.fn_type {
+        for param in &fn_type.params {
+            applied_names(param, out);
+        }
+        applied_names(&fn_type.return_type, out);
+    }
+    if let Some(array) = &ty.array_type {
+        applied_names(&array.elem, out);
+    }
+    if let Some(elems) = &ty.tuple_type {
+        for elem in elems {
+            applied_names(elem, out);
+        }
+    }
+}
+
+/// The part of an instance's substitution that the body's written types take
+/// (`MonomorphTracker::current_instance_subst`, `resolve_written_type`): its fully concrete
+/// bindings only. A type parameter the instance left undetermined (bound to `Error`, as by
+/// `Option::None`, or still to a literal's type or a type parameter) is left out, so a written type
+/// naming it stays unresolved and is refused as before (T046, T071). Fails closed on purpose:
+/// substituting an undetermined binding made `let y: T = d` accept any `d` at such an instance and
+/// lay it out at its own type (measured in car C6's review: UT-1's w07 read 0 and C4's v04
+/// 171798692840, where each means 1040).
+pub(super) fn written_type_subst(subst: &HashMap<String, Type>) -> HashMap<String, Type> {
+    subst
+        .iter()
+        .filter(|(_, ty)| type_is_concrete(ty))
+        .map(|(name, ty)| (name.clone(), ty.clone()))
+        .collect()
+}
+
 /// HKT-aware core of `resolve_type_expr`. `in_scope_hkt` lists the higher-kinded
 /// type-parameter binders currently in scope as `(name, arity)` pairs (from
 /// `ast::hkt_params`). A use of such a binder resolves to `Type::HktVar` (bare
@@ -676,7 +764,9 @@ pub(super) fn register_concrete_enum(
     span: Span,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if !tracker.reserve_specialization(mangled, span, diagnostics) {
+    // IK-1 (car C8): bound to the enum as well as its arguments.
+    let generic = super::types::generic_enum_label(mangled);
+    if !tracker.reserve_specialization(mangled, &generic, concrete_args, span, diagnostics) {
         return;
     }
     let subst: HashMap<String, Type> = type_params
@@ -1345,20 +1435,328 @@ pub(super) fn resolve_int_literals_in_expr(expr: &mut TypedExpr, target: &Type) 
             }
             // Resolve the carried `elem_type` (drives AIR storage stride)
             // and keep `expr.ty`'s element in sync. Only rewrite when the
-            // current element type is an unresolved `IntLit` so a genuine
-            // element-type mismatch on an already-concrete element type
-            // (caught elsewhere as T140/T071) is never masked.
-            if matches!(arr.elem_type, Type::IntLit(_)) {
+            // current element type still holds an unresolved `IntLit` (at
+            // the top, or inside a tuple element) so a genuine element-type
+            // mismatch on an already-concrete element type (caught
+            // elsewhere as T140/T071) is never masked.
+            if contains_int_lit(&arr.elem_type) {
                 arr.elem_type = elem_target.clone();
             }
             if let Type::Array { elem, .. } = &mut expr.ty
-                && matches!(**elem, Type::IntLit(_))
+                && contains_int_lit(elem)
             {
                 **elem = elem_target;
             }
         }
     }
+    // SR-032: a tuple literal's elements narrow to the target tuple's element
+    // types, as an array literal's elements narrow to its element type. A tuple
+    // literal is usually typed by its slot when it is inferred
+    // (`infer_tuple_expr`); this reaches one typed before its slot was known,
+    // such as a generic function's argument whose instance only later
+    // arguments decide. A tuple is laid out from its elements' types
+    // (`flatten_record`), so each element type of its own that held a literal
+    // is taken from its narrowed element; one that did not keeps what it has,
+    // such as the `Type::Error` a diverging element was poisoned to (T279).
+    // Its `type_name` is inert for a tuple and is left as it is.
+    let TypedExpr { kind, ty, .. } = expr;
+    if let TypedExprKind::RecordConstruct(rc) = kind
+        && let Type::Tuple(elem_tys) = ty
+        && let Type::Tuple(slots) = target
+        && slots.len() == rc.fields.len()
+        && elem_tys.len() == rc.fields.len()
+    {
+        for (((_, elem), slot), elem_ty) in rc.fields.iter_mut().zip(slots).zip(elem_tys) {
+            ok &= resolve_int_literals_in_expr(elem, slot);
+            if contains_int_lit(elem_ty) {
+                *elem_ty = elem.ty.clone();
+            }
+        }
+    }
     ok
+}
+
+/// Whether `t` holds an unresolved `Type::IntLit` anywhere: at the top, or
+/// inside a tuple, an array, a slice, a reference or a generic instance.
+fn contains_int_lit(t: &Type) -> bool {
+    match t {
+        Type::IntLit(_) => true,
+        Type::Tuple(elems) | Type::Named(_, elems) => elems.iter().any(contains_int_lit),
+        Type::Array { elem, .. } | Type::Slice(elem) | Type::Ref(elem, _) => contains_int_lit(elem),
+        _ => false,
+    }
+}
+
+/// SR-032: the span of the first part of `expr` that narrowing to `target`
+/// would retype without changing its value, or `None`.
+///
+/// `resolve_int_literals_in_expr` retypes an integer-literal leaf by changing
+/// its type alone. That is sound for a literal (and for arithmetic, an array
+/// literal or a tuple literal built from literals), which lowers at whatever
+/// type it carries. Any other value whose type comes from a literal (a local
+/// bound by `let n = 5;` or `let p = (5, 6);`, a call such as `id(5)`, an index
+/// into such a local, an enum construct typed before its slot was known) is
+/// already stored at the `i64` default. Retyping it to a 4-byte or `u256` slot
+/// gave a module the engine refuses (a scalar) or a value its readers took at
+/// the slot's offsets (a compound: `let p = (5, 6);` passed to a `(i32, i32)`
+/// parameter read `(5, 0)`). This walks the parts the narrowing walker walks.
+pub(super) fn first_unnarrowable_value(expr: &TypedExpr, target: &Type) -> Option<Span> {
+    // A part already rejected was poisoned to `Type::Error`; a later
+    // narrowing of the same value (a generic call's post-inference pass, a
+    // `let` around a pinned tuple) must not report it again.
+    if matches!(expr.ty, Type::Error) {
+        return None;
+    }
+    match &expr.kind {
+        TypedExprKind::Literal(_) => None,
+        TypedExprKind::Binary(bin) => first_unnarrowable_value(&bin.lhs, target)
+            .or_else(|| first_unnarrowable_value(&bin.rhs, target)),
+        TypedExprKind::ArrayLit(arr) => match target {
+            Type::Array { elem, .. } | Type::Slice(elem) => arr
+                .elements
+                .iter()
+                .find_map(|e| first_unnarrowable_value(e, elem)),
+            _ => None,
+        },
+        TypedExprKind::RecordConstruct(rc) if matches!(expr.ty, Type::Tuple(_)) => match target {
+            Type::Tuple(slots) if slots.len() == rc.fields.len() => rc
+                .fields
+                .iter()
+                .zip(slots)
+                .find_map(|((_, e), slot)| first_unnarrowable_value(e, slot)),
+            _ => None,
+        },
+        _ => narrows_literal_type(&expr.ty, target).then_some(expr.span),
+    }
+}
+
+/// Whether narrowing a value of type `ty` to `target` retypes an
+/// integer-literal part to a type stored other than as the `i64` default:
+/// `i32` or `u32` (4 bytes) or `u256` (a cell), the narrow arms of
+/// `int_literal_fits`. `i64` and `u64` share the default's representation.
+///
+/// A `Result` is held to this as every other enum is (remediation defect ST-1,
+/// 2026-11-12). It was left out,
+/// failing open, while the `Ok`/`Err` shortcut typed its payload with no slot:
+/// `return Ok(3);` from a `-> Result<i32, _>` then read its `i64`-stored
+/// payload's low bytes, and the exemption kept it compiling. The shortcut now
+/// types its payload against the slot where one is expected, so what reaches
+/// here is a `Result` typed before its slot was known (`let r = Ok((1, 40));`
+/// then `return r;`, or a generic instance's result), of either spelling, which
+/// a reader took at the slot's offsets: refused where it is narrowed, as
+/// `Option`'s is. A value written later into a part such a value leaves unknown
+/// (`r = Ok((1, 40))` after `let mut r = Err(5);`) is not a narrowing and never
+/// reaches here; it is refused where it is written (`fills_unknown_part`).
+fn narrows_literal_type(ty: &Type, target: &Type) -> bool {
+    match (ty, target) {
+        (Type::IntLit(_), t) => matches!(t, Type::I32 | Type::U32 | Type::U256),
+        (Type::Tuple(a), Type::Tuple(b)) => {
+            a.len() == b.len() && a.iter().zip(b).any(|(x, y)| narrows_literal_type(x, y))
+        }
+        (Type::Named(n, a), Type::Named(m, b)) => {
+            n == m && a.len() == b.len() && a.iter().zip(b).any(|(x, y)| narrows_literal_type(x, y))
+        }
+        (Type::Array { elem: a, .. }, Type::Array { elem: b, .. })
+        | (Type::Array { elem: a, .. }, Type::Slice(b))
+        | (Type::Slice(a), Type::Slice(b))
+        | (Type::Ref(a, _), Type::Ref(b, _)) => narrows_literal_type(a, b),
+        // A function value was fixed when it was built: a parameter or a return a
+        // literal typed is the `i64` default, so narrowing it retypes the function
+        // and not the code. `apply_i32(g)` for `f: Fn() -> i32`, with `g` from
+        // `constf(7, c)`, read `g`'s `i64` result as an `i32` and trapped at the
+        // indirect call, and so did `let k: Fn() -> i32 = g;`.
+        (Type::Fn(a_params, a_ret, ..), Type::Fn(b_params, b_ret, ..)) => {
+            narrows_literal_type(a_ret, b_ret)
+                || (a_params.len() == b_params.len()
+                    && a_params
+                        .iter()
+                        .zip(b_params)
+                        .any(|(x, y)| narrows_literal_type(x, y)))
+        }
+        _ => false,
+    }
+}
+
+/// Remediation defect ST-1, C3 review 1: whether a value of type `written`, stored where a value
+/// of type `held` is kept, fills a part that `held` leaves unknown. Such a part is a type argument
+/// that nothing bound where the held value was built: no payload, no annotation and no slot (`Err(5)`
+/// in an unannotated `let` is `Result<Error, i64>`, `Option::None` is `Option<Error>`). No width was
+/// chosen for that part, so a value written into it is laid out at its own types while whatever
+/// reads it later takes the type it learns there: `r = Ok((1, 40))` after `let mut r = Err(5);`,
+/// returned as a `Result<(i32, i64), i64>`, read `b` as `40 << 32`. The writes it guards are an
+/// assignment (T045), an array literal's later element (T140), a generic part bound by an earlier
+/// one (`fit_to_instance_slot`, T071), a method's argument whose parameter type the receiver
+/// bound (T071), and, since C4's second review, a returned value (`check_return`, T049), the
+/// error `?` passes on (`check_try_expr`, T180) and a closure call's argument (T071): every place
+/// a value meets a typed slot. The rest have no slot a type argument can leave unknown: `if` and
+/// `match` are statements, `break` carries no value, a record literal has no update form and a
+/// parameter no default, and an effect's operations and an actor's messages take no type
+/// parameter. Fails closed: such a write is refused. A value that
+/// fills no unknown part (`r = Err(6)`) is unchanged, and so is a read, which is safe once no write
+/// can fill the part. A function type is walked at its result like any value, and at its
+/// parameters the other way round (C4 review 2, B1): a function stored in a slot is called with
+/// the slot's parameter types, so the slot's parameter is what gets written into the function's.
+/// Passing `rf: Fn((i32, i64)) -> i64` into a `Fn(T) -> i64` slot whose `T` nothing determined is
+/// still a read (the slot's caller has no `T` to pass); but the value comes back typed
+/// `Fn(Error) -> i64`, and storing that where a `Fn((i64, i64)) -> i64` would be called filled its
+/// unknown parameter: `callrd(pass(Option::None, rf))` read 171798692840. That pairing is refused
+/// here and in `type_compatible`, which accepted `Error` there both ways. One write none of the
+/// places above sees is still let through, OPEN in `tests/attack/KNOWN_GAPS.md` (UT-2): a named
+/// type's type arguments are compared one way, here and in `type_compatible`, so a generic record
+/// or enum carrying such a function value whole fits a concrete instance (`H<Error>` for
+/// `H<(i64, i64)>`, with `T` typing a function's parameter in `H`) and a call through its field
+/// fills the unknown parameter. The other C4's round-3 review found, an associated function's
+/// argument, which was checked against nothing, is held to its parameter as a free function's
+/// is since car C5 (AF-1): through `fit_to_instance_slot` at a generic impl, `type_compatible`
+/// otherwise.
+///
+/// Remediation defect UT-1 (car C4): a held type that is `Type::Error` as a whole is such a part
+/// too while no error has been reported. A type parameter bound only by an unknown part is `Error`
+/// as a whole, with no diagnostic, and a value written into a slot of that type was laid out at
+/// its own types: `Err(4).unwrap_or(Err(5))` then `r = Ok((1, 40))`, and `apply(Err(5), (1, 40),
+/// rd)` for `apply<T, E>(r: Result<T, E>, d: T, f: Fn(T) -> i64)`, each returned 171798692840 for
+/// a `(i32, i64)` reader. Once an error is in `diagnostics`, a whole `Error` may be a value that
+/// error poisoned, so it is left out: that keeps the rule from adding a second code to a refused
+/// program, and hides no write, since that program is refused (`error_reported`). An enum written
+/// without its type arguments (a bare `None` is `Option`) is not one: every write of a value with
+/// arguments into it is already refused as incompatible (T043, T045, T140, T071).
+pub(super) fn fills_unknown_part(held: &Type, written: &Type, diagnostics: &[Diagnostic]) -> bool {
+    (!matches!(held, Type::Error) || !error_reported(diagnostics))
+        && unknown_part_filled(held, written)
+}
+
+/// Remediation defect UT-1 (car C4): whether `diagnostics` holds an error. `Type::Error` marks two
+/// things: a value poisoned where its error was reported, and a type argument nothing bound (the
+/// `Ok` half of an unannotated `Err(5)`, `Option::None`'s `T`, a type parameter bound only by such
+/// a part), which no diagnostic names. A rule that must tell them apart asks this, not the type,
+/// as `report_once` does. While no error has been reported, every `Type::Error` in view is of the
+/// second kind: an error types its value so where the error is pushed, before anything reads that
+/// value. Once one has been, the program is refused (`check_with_warnings` aborts on any
+/// `Severity::Error`), so a rule that stays quiet then hides nothing: it fails closed. Three
+/// lists are speculative (C4 review 1, N1). Each starts empty, and an error one holds reaches
+/// the real list wherever its work is kept: a shadowed module's method call ends in T156 when its
+/// list holds an error; the sink a generic method's arguments are typed into for inference only
+/// (`infer_user_method_expr`) is dropped, and the arguments are checked again into the real list
+/// after it; an instance body checked inside a speculation (`begin_speculation`) keeps its list
+/// until a real inference uses the instance, which reports it. A warning is not an error and
+/// does not count.
+pub(super) fn error_reported(diagnostics: &[Diagnostic]) -> bool {
+    diagnostics.iter().any(|d| d.severity() == Severity::Error)
+}
+
+/// The walk behind `fills_unknown_part`: `held` and `written` in step. Explicit arms, no `_`: a
+/// future `Type` variant must be classified before this compiles (`walker_fence.rs`).
+#[deny(clippy::wildcard_enum_match_arm)]
+fn unknown_part_filled(held: &Type, written: &Type) -> bool {
+    match held {
+        Type::Error => !matches!(written, Type::Error),
+        // Type arguments are walked in step, one way, even where the declaration puts the type
+        // parameter under a function's parameter (UT-2, OPEN in `tests/attack/KNOWN_GAPS.md`).
+        Type::Named(name, held_args) => {
+            if let Type::Named(written_name, written_args) = written
+                && written_name == name
+                && written_args.len() == held_args.len()
+            {
+                held_args
+                    .iter()
+                    .zip(written_args)
+                    .any(|(h, w)| unknown_part_filled(h, w))
+            } else {
+                false
+            }
+        }
+        Type::Tuple(held_elems) => {
+            if let Type::Tuple(written_elems) = written
+                && written_elems.len() == held_elems.len()
+            {
+                held_elems
+                    .iter()
+                    .zip(written_elems)
+                    .any(|(h, w)| unknown_part_filled(h, w))
+            } else {
+                false
+            }
+        }
+        Type::Array { elem, .. } => {
+            matches!(written, Type::Array { elem: w, .. } if unknown_part_filled(elem, w))
+        }
+        Type::Slice(elem) => matches!(written, Type::Slice(w) if unknown_part_filled(elem, w)),
+        Type::Ref(elem, _) => matches!(written, Type::Ref(w, _) if unknown_part_filled(elem, w)),
+        Type::Ptr(elem) => matches!(written, Type::Ptr(w) if unknown_part_filled(elem, w)),
+        Type::MutPtr(elem) => matches!(written, Type::MutPtr(w) if unknown_part_filled(elem, w)),
+        // A function's result is written like any value; its parameters are written by whoever
+        // calls it through the slot, so they are walked the other way round: the slot's parameter
+        // (`h`) fills a part the stored function's parameter (`w`) leaves unknown (C4 review 2,
+        // B1; see `fills_unknown_part`).
+        Type::Fn(params, ret, _, _) => matches!(
+            written,
+            Type::Fn(written_params, written_ret, _, _)
+                if unknown_part_filled(ret, written_ret)
+                    || (params.len() == written_params.len()
+                        && params
+                            .iter()
+                            .zip(written_params)
+                            .any(|(h, w)| unknown_part_filled(w, h)))
+        ),
+        // No part a type argument could leave unknown: scalars, `str`, unit, the handle and
+        // capability types, and the forms that never reach a stored value (a type parameter is
+        // checked per instance; the HKT, typestate and `never` forms are refused or erased first).
+        Type::Unit
+        | Type::Bool
+        | Type::I32
+        | Type::U32
+        | Type::I64
+        | Type::U64
+        | Type::F64
+        | Type::IntLit(_)
+        | Type::U256
+        | Type::I256
+        | Type::Str
+        | Type::Cap(_, _)
+        | Type::ActorRef(_)
+        | Type::Region
+        | Type::Generic(_)
+        | Type::HktVar { .. }
+        | Type::HktApp { .. }
+        | Type::TypeCtor(_)
+        | Type::StateMarker(_)
+        | Type::Never => false,
+    }
+}
+
+/// The diagnostic text for a value `first_unnarrowable_value` found: it names
+/// the slot's type and the fix. The fix it names is typing the literal itself before the value
+/// is built from it, which works wherever the value is built (C3 review 1): inside a generic
+/// body an annotation naming the slot's type cannot be written, since the slot mentions a type
+/// parameter there (`fn mkg<T>(x: T) -> Result<i32, T> { return Ok(7); }` is refused, and so is
+/// `let r: Result<i32, T> = Ok(7);`, while `let v: i32 = 7; return Ok(v);` compiles).
+pub(super) fn unnarrowable_message(target: &Type) -> String {
+    let leaf = first_narrow_scalar(target).unwrap_or(target);
+    format!(
+        "this value was typed by an integer literal before its slot was known, so it is \
+         stored at the `i64` default, which does not fit `{t}`; give the literal its slot's \
+         type before the value is built from it (`let v: {leaf} = 7;`, then build with `v`), \
+         which works inside a generic body too, or convert it",
+        t = render_type(target),
+        leaf = render_type(leaf)
+    )
+}
+
+/// The first part of `t` that an integer literal is narrowed to and stored other than at the
+/// `i64` default (`i32`, `u32` or `u256`, as `narrows_literal_type` reads them), for the example
+/// in `unnarrowable_message`; `None` when `t` has none.
+fn first_narrow_scalar(t: &Type) -> Option<&Type> {
+    match t {
+        Type::I32 | Type::U32 | Type::U256 => Some(t),
+        Type::Named(_, parts) | Type::Tuple(parts) => parts.iter().find_map(first_narrow_scalar),
+        Type::Array { elem, .. } | Type::Slice(elem) | Type::Ref(elem, _) => {
+            first_narrow_scalar(elem)
+        }
+        Type::Fn(params, ret, _, _) => {
+            first_narrow_scalar(ret).or_else(|| params.iter().find_map(first_narrow_scalar))
+        }
+        _ => None,
+    }
 }
 
 /// PIL / N20-PIL follow-through: resolve `Type::IntLit` leaves in `expr`
@@ -1386,51 +1784,123 @@ pub(super) fn resolve_int_literals_or_reject(
     code: codes::DiagnosticCode,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    resolve_int_literals_or_reject_with_hint(expr, target, code, None, diagnostics);
+}
+
+/// `resolve_int_literals_or_reject` with a hint on the out-of-range diagnostic, for a site whose
+/// code's registry hint describes another site (`ct_lt`'s T075: the registry's names `alloc`,
+/// `load8` and `store8`). `None` keeps the registry hint.
+pub(super) fn resolve_int_literals_or_reject_with_hint(
+    expr: &mut TypedExpr,
+    target: &Type,
+    code: codes::DiagnosticCode,
+    hint: Option<&'static str>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    // SR-032: a part whose type narrowing would change while its value would
+    // not is rejected with the site's own code, and the value is poisoned to
+    // `Type::Error` so a later narrowing of the same value (a generic call's
+    // post-inference pass) does not report it twice. Fails closed: the
+    // alternative is a retyped value stored at the wrong width.
+    if let Some(span) = first_unnarrowable_value(expr, target) {
+        report_once(
+            diagnostics,
+            Diagnostic::error(code, unnarrowable_message(target), Some(span)),
+        );
+        expr.ty = Type::Error;
+        return;
+    }
     if resolve_int_literals_in_expr(expr, target) {
         return;
     }
     // `resolve_int_literals_in_expr` returned false: some IntLit leaf did
-    // not fit `target`. Only a CONCRETE machine-integer target has a
-    // finite range a literal can actually overflow. When `target` is
-    // itself `Type::IntLit` — an un-annotated `let seed = 1;`, whose
+    // not fit its target. Only a CONCRETE machine-integer target has a
+    // finite range a literal can actually overflow, so a leaf is reported
+    // only against one (`first_overflowing_int_literal`). When the target
+    // is itself `Type::IntLit` — an un-annotated `let seed = 1;`, whose
     // inferred binding type IS the value's own IntLit — or `Type::Error`
     // from an upstream failure, `int_literal_fits` returns false for
     // EVERY leaf, which is benign: the leaves stay IntLit and default to
     // i64 later, exactly as the pre-fix `let _ = resolve(…)` allowed.
     // Don't manufacture an out-of-range diagnostic there. (`resolve`
     // above still ran for its leaf-narrowing side effect in every case.)
-    if !matches!(target, Type::I32 | Type::U32 | Type::I64 | Type::U64) {
-        return;
-    }
-    if let Some((value, span)) = first_overflowing_int_literal(expr, target) {
-        diagnostics.push(Diagnostic::error(
-            code,
-            format!(
-                "integer literal `{value}` is out of range for `{}`",
-                render_type(target)
-            ),
-            Some(span),
-        ));
+    if let Some((value, span, leaf_target)) = first_overflowing_int_literal(expr, target) {
+        let message = format!(
+            "integer literal `{value}` is out of range for `{}`",
+            render_type(&leaf_target)
+        );
+        report_once(
+            diagnostics,
+            match hint {
+                Some(hint) => Diagnostic::error_with_hint(code, message, Some(span), hint),
+                None => Diagnostic::error(code, message, Some(span)),
+            },
+        );
+        // Poisoned like an unnarrowable part above: `g(x, 0 - 5000000000)` for
+        // `g<T>(a: T, b: T)` with `x: i32` gave T071 twice, once from the
+        // argument loop and once from the fit to the instance.
+        expr.ty = Type::Error;
     }
 }
 
-/// Find the first `Type::IntLit` leaf in `expr` — top-level or a binop
-/// operand, mirroring `resolve_int_literals_in_expr`'s recursion — whose
-/// value does not fit `target`. Walked only on the failure path (after
-/// `resolve_int_literals_in_expr` returned `false`), so the second walk
-/// is off the happy path. Returns the literal value + its span for the
-/// diagnostic.
-fn first_overflowing_int_literal(expr: &TypedExpr, target: &Type) -> Option<(i64, Span)> {
+/// Push `diagnostic` unless an error was already reported at its span, so a
+/// value narrowed twice is reported once: pinned while it was inferred and then
+/// fitted to its instance, narrowed as a tuple's element and again at its
+/// `let`, or narrowed in each instance of the generic body that holds it. The
+/// test is a reported error, not the value's type: `Type::Error` also types a
+/// value no diagnostic named (`r` bound from `Either::L(7)`'s unbound `B`), and
+/// an out-of-range literal beside it must still be reported. Skipping on the
+/// type left `let y: i32 = r + 5000000000;` unreported, and the backend then
+/// panicked on the operand it could not lower.
+pub(super) fn report_once(diagnostics: &mut Vec<Diagnostic>, diagnostic: Diagnostic) {
+    let span = diagnostic.span();
+    if span.is_some()
+        && diagnostics
+            .iter()
+            .any(|d| d.span() == span && d.severity() == Severity::Error)
+    {
+        return;
+    }
+    diagnostics.push(diagnostic);
+}
+
+/// Find the first `Type::IntLit` leaf in `expr` whose value does not fit
+/// its own machine-integer target, walking the leaves
+/// `resolve_int_literals_in_expr` walks: the top, a binop operand (the same
+/// target), an array literal's element (the element type) and a tuple
+/// literal's element (its slot). Walked only on the failure path (after
+/// `resolve_int_literals_in_expr` returned `false`), so the second walk is
+/// off the happy path. Returns the literal value, its span and the target
+/// it does not fit, for the diagnostic. SR-032: a compound target was not
+/// walked, so `g((1 + 5000000000, 7), a)` for `t: (i32, T)` narrowed the
+/// sum to `i32` around an `i64` leaf, a module the engine refused.
+fn first_overflowing_int_literal(expr: &TypedExpr, target: &Type) -> Option<(i64, Span, Type)> {
     if let Type::IntLit(n) = expr.ty
+        && matches!(target, Type::I32 | Type::U32 | Type::I64 | Type::U64)
         && !int_literal_fits(n, target)
     {
-        return Some((n, expr.span));
+        return Some((n, expr.span, target.clone()));
     }
-    if let TypedExprKind::Binary(bin) = &expr.kind {
-        return first_overflowing_int_literal(&bin.lhs, target)
-            .or_else(|| first_overflowing_int_literal(&bin.rhs, target));
+    match &expr.kind {
+        TypedExprKind::Binary(bin) => first_overflowing_int_literal(&bin.lhs, target)
+            .or_else(|| first_overflowing_int_literal(&bin.rhs, target)),
+        TypedExprKind::ArrayLit(arr) => match target {
+            Type::Array { elem, .. } | Type::Slice(elem) => arr
+                .elements
+                .iter()
+                .find_map(|e| first_overflowing_int_literal(e, elem)),
+            _ => None,
+        },
+        TypedExprKind::RecordConstruct(rc) if matches!(expr.ty, Type::Tuple(_)) => match target {
+            Type::Tuple(slots) if slots.len() == rc.fields.len() => rc
+                .fields
+                .iter()
+                .zip(slots)
+                .find_map(|((_, e), slot)| first_overflowing_int_literal(e, slot)),
+            _ => None,
+        },
+        _ => None,
     }
-    None
 }
 
 /// PIL: default-fallback variant of the walker that rewrites any IntLit
@@ -1755,6 +2225,9 @@ pub(crate) fn type_compatible(expected: &Type, actual: &Type) -> bool {
         // Non-parametric forms are NEVER compatible with parametric
         // forms (the `_ => false` arm in cap_subtype is load-bearing).
         (Type::Cap(_, _), Type::Cap(_, _)) => cap_subtype(actual, expected),
+        // Type arguments in step, one way, `Error` fitting any: `H<Error>` fits `H<(i64, i64)>`
+        // even where `H` puts `T` under a function's parameter (UT-2, OPEN in
+        // `tests/attack/KNOWN_GAPS.md`).
         (Type::Named(n1, a1), Type::Named(n2, a2)) => {
             n1 == n2
                 && a1.len() == a2.len()
@@ -1803,10 +2276,20 @@ pub(crate) fn type_compatible(expected: &Type, actual: &Type) -> bool {
             // annotation is a laundering channel: assigning an effectful closure to a
             // pure-typed parameter would erase the row the `IndirectCall` gate reads.
             let effects_ok = eff_actual.is_subset_of(eff_expected);
+            // Parameter rule (remediation defect UT-1, C4 review 2, B1): the parameters are
+            // contravariant too. Whoever calls the function through the expected arrow passes its
+            // parameter types, so an actual parameter that leaves a part unknown (a type argument
+            // nothing bound) must not meet an expected one that would fill it: `Fn(Error) -> i64`
+            // from `pass(Option::None, rf)` fitted every `Fn((i64, i64)) -> i64` slot through the
+            // `Error` arm above and was called at that slot's type, 171798692840 for 1040. Fails
+            // closed: incompatible, reported as the site's mismatch.
             linearity_ok
                 && effects_ok
                 && p1.len() == p2.len()
-                && p1.iter().zip(p2.iter()).all(|(e, a)| type_compatible(e, a))
+                && p1
+                    .iter()
+                    .zip(p2.iter())
+                    .all(|(e, a)| type_compatible(e, a) && !unknown_part_filled(a, e))
                 && type_compatible(r1, r2)
         }
         (Type::Ref(a, _), Type::Ref(b, _)) => type_compatible(a, b),
@@ -2301,6 +2784,146 @@ pub(super) fn type_contains_wide_int(ty: &Type, universe: &TypeUniverse) -> bool
     inner(ty, universe, &mut std::collections::HashSet::new())
 }
 
+/// SD-1 (owner decision b, 2026-11-10): an enum's `==`/`!=` compares its TAG exactly when
+/// every variant is fieldless. The one copy of that rule, called by the checker (which
+/// admits `==` on such an enum and refuses it on any other) and by the lowering (which
+/// compares the tags of the same set), each through `NominalTypes` with its own payload
+/// type; two copies of one rule is how FG-1 and HB-01 came about. An enum with type
+/// parameters but no payload (`enum E<T> { A, B }`) is fieldless.
+pub(crate) fn enum_variants_are_fieldless<P>(variants: &[(String, Vec<P>)]) -> bool {
+    variants.iter().all(|(_, payload)| payload.is_empty())
+}
+
+/// SD-1: the two facts about a named type that `equality_operand` reads. The type checker
+/// answers from its type universe and the AIR lowering from its layout registries, so the
+/// pass that admits a comparison and the pass that lowers it classify the operands with one
+/// function.
+pub(crate) trait NominalTypes {
+    /// `name` is a declared record, a monomorphized instance included.
+    fn is_record(&self, name: &str) -> bool;
+    /// `Some(true)` for an enum whose every variant is fieldless (`enum_variants_are_fieldless`),
+    /// `Some(false)` for an enum with a payload variant, `None` when `name` is no enum.
+    fn enum_is_fieldless(&self, name: &str) -> Option<bool>;
+}
+
+impl NominalTypes for TypeUniverse {
+    fn is_record(&self, name: &str) -> bool {
+        self.records.contains_key(name)
+    }
+
+    fn enum_is_fieldless(&self, name: &str) -> Option<bool> {
+        self.enums
+            .get(name)
+            .map(|(_, variants)| enum_variants_are_fieldless(variants))
+    }
+}
+
+/// SD-1: what `==` / `!=` may do with an operand of type `ty`. The whole rule, from owner
+/// decision b (2026-11-10) and its follow-up (2026-11-11): scalars and `str` compare by
+/// value; an enum whose every variant is fieldless compares by tag, and only with a value of
+/// the same enum; every other aggregate, and a reference, a slice or a closure, is refused;
+/// the five handle types compare by identity; a type parameter is classified at each
+/// instance of its generic body; a name that declares nothing is refused by the lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EqualityOperand {
+    /// Compared by value, unchanged by SD-1: `bool`, the machine integers, `f64`, an
+    /// integer literal, `u256` (the `u256_eq` path), `str` (bytes, since PR #699), and
+    /// `Error` (already reported).
+    Value,
+    /// An enum whose every variant is fieldless: compared by tag.
+    EnumTag,
+    /// Compared by identity, the owner's choice for the five handle types: a raw pointer
+    /// (`Ptr`, `MutPtr`), an `ActorRef`, a capability value, a `Region` and a `Slot`. Two
+    /// handles are equal when they name the same actor, capability, region, slot or
+    /// address, which is what a handle means.
+    Identity,
+    /// Refused: the only comparison the lowering has for it is of identity, and that is
+    /// not what `==` means for it (see `RefusedOperand`).
+    Refused(RefusedOperand),
+    /// Not decided by SD-1, verdict unchanged: a type parameter (a generic body is type
+    /// checked only at its instances, where the argument type takes its place), `i256` (the
+    /// wide-integer arm refuses it), unit, and the HKT and typestate forms.
+    NotCovered,
+    /// A named type that `NominalTypes` declares as neither a record nor an enum, and that is
+    /// not `Slot`, `Option` or `Result`. The two passes fail closed on it in turn. The checker
+    /// has already refused the program where the name is written (T066, an unknown type), so
+    /// it adds no second code at the comparison; the lowering refuses the comparison (T055),
+    /// because it cannot tell what such a value holds and would otherwise compare addresses.
+    UnknownNominal,
+}
+
+/// The operand types SD-1 refuses under `==` / `!=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefusedOperand {
+    /// Decision b: refused until structural equality exists.
+    Record,
+    Tuple,
+    Array,
+    /// An enum with at least one payload variant, `Option` and `Result` included.
+    EnumWithPayload,
+    /// The follow-up to decision b: `==` on these compared where the two point (a reference,
+    /// `&` or `&mut`, and a slice) or which closure each is (a closure, `Fn`), never what they
+    /// hold.
+    Reference,
+    Slice,
+    Closure,
+}
+
+/// SD-1 (owner decision b and its follow-up): classify an operand of `==` / `!=` (see
+/// `EqualityOperand`), for the checker (`types` is its type universe) and for the lowering
+/// (its registries). Explicit arms, no `_`: a future `Type` variant must be classified
+/// before this compiles.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) fn equality_operand(ty: &Type, types: &impl NominalTypes) -> EqualityOperand {
+    match ty {
+        Type::Bool
+        | Type::I32
+        | Type::U32
+        | Type::I64
+        | Type::U64
+        | Type::F64
+        | Type::IntLit(_)
+        | Type::U256
+        | Type::Str
+        | Type::Error => EqualityOperand::Value,
+        // `Slot` is a reserved name, so no declared record or enum can take it.
+        Type::Named(name, _) if name == "Slot" => EqualityOperand::Identity,
+        Type::Named(name, _) if types.is_record(name) => {
+            EqualityOperand::Refused(RefusedOperand::Record)
+        }
+        Type::Named(name, _) => match types.enum_is_fieldless(name) {
+            Some(true) => EqualityOperand::EnumTag,
+            Some(false) => EqualityOperand::Refused(RefusedOperand::EnumWithPayload),
+            // `Option` and `Result` are built in, and the ambient stdlib declares them only
+            // when a source constructs one, so a signature can name them while neither the
+            // type universe nor the lowering's registries do. Both have payload variants.
+            None if matches!(name.as_str(), "Option" | "Result") => {
+                EqualityOperand::Refused(RefusedOperand::EnumWithPayload)
+            }
+            // A name that declares nothing (see `UnknownNominal`). Fails closed: the checker
+            // refused it as an unknown type where it is written, and the lowering refuses the
+            // comparison, where this used to fall through to comparing addresses.
+            None => EqualityOperand::UnknownNominal,
+        },
+        Type::Tuple(_) => EqualityOperand::Refused(RefusedOperand::Tuple),
+        Type::Array { .. } => EqualityOperand::Refused(RefusedOperand::Array),
+        Type::Ref(_, _) => EqualityOperand::Refused(RefusedOperand::Reference),
+        Type::Slice(_) => EqualityOperand::Refused(RefusedOperand::Slice),
+        Type::Fn(_, _, _, _) => EqualityOperand::Refused(RefusedOperand::Closure),
+        Type::Ptr(_) | Type::MutPtr(_) | Type::ActorRef(_) | Type::Cap(_, _) | Type::Region => {
+            EqualityOperand::Identity
+        }
+        Type::I256
+        | Type::Unit
+        | Type::Generic(_)
+        | Type::HktVar { .. }
+        | Type::HktApp { .. }
+        | Type::TypeCtor(_)
+        | Type::StateMarker(_)
+        | Type::Never => EqualityOperand::NotCovered,
+    }
+}
+
 /// True if values of type `ty` can be reassigned via `let mut x: T = ...; x = ...;`
 /// without breaking borrow-tracker invariants (INV-1), capability linearity, or
 /// the Z3 authority tracker (INV-3). Walks user-defined records and enums via
@@ -2313,8 +2936,24 @@ pub(super) fn type_contains_wide_int(ty: &Type, universe: &TypeUniverse) -> bool
 /// Accepts: primitives, ActorRef, arrays of reassignable elements, and user-
 /// defined records/enums whose entire structural footprint is reassignable
 /// after generic substitution.
-#[deny(clippy::wildcard_enum_match_arm)]
 pub(super) fn type_is_reassignable(ty: &Type, universe: &TypeUniverse) -> bool {
+    reassignable_walk(ty, universe, &mut std::collections::HashSet::new())
+}
+
+/// IR-01 class f: the walk behind `type_is_reassignable`. `seen` holds the nominal types
+/// whose fields or payloads are being (or have been) walked; without it a self- or
+/// mutually-referential type recursed until the stack overflowed. A revisit answers `true`,
+/// the identity of this all-fields AND, AFTER the revisited type's own arguments are
+/// checked — so `Box<Box<Cap>>` still reaches its `Cap` — because everything its fields or
+/// payloads can reach is one of those arguments or a concrete type the first visit walks.
+/// A first visit that finds a non-reassignable type makes the whole walk false, so an
+/// early `true` at a revisit never stands for a type that turns out non-reassignable.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn reassignable_walk(
+    ty: &Type,
+    universe: &TypeUniverse,
+    seen: &mut std::collections::HashSet<String>,
+) -> bool {
     match ty {
         Type::Unit
         | Type::Bool
@@ -2357,11 +2996,14 @@ pub(super) fn type_is_reassignable(ty: &Type, universe: &TypeUniverse) -> bool {
         // Effect Handlers (C-NEVER): the abortive bottom is gated before AIR;
         // conservatively non-reassignable (joins Generic).
         Type::Never => false,
-        Type::Array { elem, .. } => type_is_reassignable(elem, universe),
-        Type::Tuple(elems) => elems.iter().all(|e| type_is_reassignable(e, universe)),
+        Type::Array { elem, .. } => reassignable_walk(elem, universe, seen),
+        Type::Tuple(elems) => elems.iter().all(|e| reassignable_walk(e, universe, seen)),
         Type::Named(name, args) => {
-            if !args.iter().all(|a| type_is_reassignable(a, universe)) {
+            if !args.iter().all(|a| reassignable_walk(a, universe, seen)) {
                 return false;
+            }
+            if !seen.insert(name.clone()) {
+                return true;
             }
             // PR B commit #4: the hardcoded `if name == "Result"` special
             // case was deleted here. Pre-PR-B, Result lived only as a
@@ -2384,7 +3026,7 @@ pub(super) fn type_is_reassignable(ty: &Type, universe: &TypeUniverse) -> bool {
                     .zip(args.iter().cloned())
                     .collect();
                 return fields.iter().all(|(_, field_ty)| {
-                    type_is_reassignable(&apply_subst(field_ty, &subst), universe)
+                    reassignable_walk(&apply_subst(field_ty, &subst), universe, seen)
                 });
             }
             if let Some((type_params, variants)) = universe.enums.get(name) {
@@ -2395,7 +3037,7 @@ pub(super) fn type_is_reassignable(ty: &Type, universe: &TypeUniverse) -> bool {
                     .collect();
                 return variants.iter().all(|(_, payloads)| {
                     payloads.iter().all(|payload_ty| {
-                        type_is_reassignable(&apply_subst(payload_ty, &subst), universe)
+                        reassignable_walk(&apply_subst(payload_ty, &subst), universe, seen)
                     })
                 });
             }
@@ -2413,17 +3055,24 @@ pub(super) enum ReassignRejection {
 }
 
 pub(super) fn classify_reassign_rejection(ty: &Type, universe: &TypeUniverse) -> ReassignRejection {
-    fn walk(ty: &Type, universe: &TypeUniverse) -> Option<ReassignRejection> {
+    // IR-01 class f: `seen` cuts a cycle through a self- or mutually-referential type, as in
+    // `reassignable_walk`. A revisit answers `None` — no rejection along this path — after its
+    // arguments are searched, and the search goes on through the remaining fields.
+    fn walk(
+        ty: &Type,
+        universe: &TypeUniverse,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> Option<ReassignRejection> {
         match ty {
             Type::Cap(_, _) => Some(ReassignRejection::CapBearing),
             Type::Ref(_, _) | Type::Slice(_) => Some(ReassignRejection::RefBearing),
             Type::Ptr(_) | Type::MutPtr(_) | Type::Fn(_, _, _, _) | Type::Generic(_) => {
                 Some(ReassignRejection::Other)
             }
-            Type::Array { elem, .. } => walk(elem, universe),
+            Type::Array { elem, .. } => walk(elem, universe, seen),
             Type::Tuple(elems) => {
                 for e in elems {
-                    if let Some(r) = walk(e, universe) {
+                    if let Some(r) = walk(e, universe, seen) {
                         return Some(r);
                     }
                 }
@@ -2431,9 +3080,12 @@ pub(super) fn classify_reassign_rejection(ty: &Type, universe: &TypeUniverse) ->
             }
             Type::Named(name, args) => {
                 for arg in args {
-                    if let Some(r) = walk(arg, universe) {
+                    if let Some(r) = walk(arg, universe, seen) {
                         return Some(r);
                     }
+                }
+                if !seen.insert(name.clone()) {
+                    return None;
                 }
                 // PR B commit #4: hardcoded `if name == "Result"`
                 // special case deleted here (symmetric with
@@ -2447,7 +3099,7 @@ pub(super) fn classify_reassign_rejection(ty: &Type, universe: &TypeUniverse) ->
                         .zip(args.iter().cloned())
                         .collect();
                     for (_, field_ty) in fields {
-                        if let Some(r) = walk(&apply_subst(field_ty, &subst), universe) {
+                        if let Some(r) = walk(&apply_subst(field_ty, &subst), universe, seen) {
                             return Some(r);
                         }
                     }
@@ -2461,7 +3113,8 @@ pub(super) fn classify_reassign_rejection(ty: &Type, universe: &TypeUniverse) ->
                         .collect();
                     for (_, payloads) in variants {
                         for payload_ty in payloads {
-                            if let Some(r) = walk(&apply_subst(payload_ty, &subst), universe) {
+                            if let Some(r) = walk(&apply_subst(payload_ty, &subst), universe, seen)
+                            {
                                 return Some(r);
                             }
                         }
@@ -2473,7 +3126,7 @@ pub(super) fn classify_reassign_rejection(ty: &Type, universe: &TypeUniverse) ->
             _ => None,
         }
     }
-    walk(ty, universe).unwrap_or(ReassignRejection::Other)
+    walk(ty, universe, &mut std::collections::HashSet::new()).unwrap_or(ReassignRejection::Other)
 }
 
 pub(super) fn render_type(ty: &Type) -> String {
@@ -2801,5 +3454,189 @@ mod walker_fence_tests {
         // The poison rule: `Error` is deliberately never-free (it is the
         // cascade-suppressing poison T279 sites rewrite a Never into).
         assert!(!type_contains_never(&Type::Error));
+    }
+
+    // SD-1, the owner's follow-up to decision b (2026-11-11), for the operand types decision
+    // b did not name: a reference (`&`, `&mut`), a slice and a closure are refused; the five
+    // handle types keep identity; a type parameter is left to the instances of its body.
+    #[test]
+    fn equality_operand_refuses_references_slices_and_closures() {
+        let universe = TypeUniverse::default();
+        let record = Type::Named("P".into(), Vec::new());
+        for (ty, want) in [
+            (
+                Type::Ref(Box::new(record), false),
+                RefusedOperand::Reference,
+            ),
+            (
+                Type::Ref(Box::new(Type::I64), true),
+                RefusedOperand::Reference,
+            ),
+            (Type::Slice(Box::new(Type::I64)), RefusedOperand::Slice),
+            (
+                Type::Fn(
+                    vec![Type::I64],
+                    Box::new(Type::I64),
+                    false,
+                    EffectSet::empty(),
+                ),
+                RefusedOperand::Closure,
+            ),
+            (
+                Type::Fn(Vec::new(), Box::new(Type::Unit), true, EffectSet::empty()),
+                RefusedOperand::Closure,
+            ),
+        ] {
+            assert_eq!(
+                equality_operand(&ty, &universe),
+                EqualityOperand::Refused(want),
+                "{ty:?}"
+            );
+        }
+    }
+
+    // The five handle types: a refusal here would refuse a comparison the owner kept.
+    #[test]
+    fn equality_operand_keeps_identity_for_the_five_handle_types() {
+        let universe = TypeUniverse::default();
+        for ty in [
+            Type::Ptr(Box::new(Type::I64)),
+            Type::MutPtr(Box::new(Type::I64)),
+            Type::ActorRef("Counter".into()),
+            cap(),
+            Type::Cap("Lease".into(), vec![3]),
+            Type::Region,
+            Type::Named("Slot".into(), vec![cap()]),
+        ] {
+            assert_eq!(
+                equality_operand(&ty, &universe),
+                EqualityOperand::Identity,
+                "{ty:?}"
+            );
+        }
+    }
+
+    // Remediation defect ST-1, C3 review 1: what `fills_unknown_part` calls a write into a part its
+    // place leaves unknown. A part filled at any depth, and a function's result, are; a part both
+    // leave unknown, a function's parameter the slot leaves unknown (read, not written) and an
+    // enum written without its type arguments are not. Since C4's second review (B1) a function's
+    // parameters are walked the other way round: a stored function whose parameter leaves a part
+    // unknown that the slot's parameter fills is written into. Nothing is reported in `none`, so
+    // every row reads the same with an error in the list, except a held value that is `Error` as
+    // a whole (the next test).
+    #[test]
+    fn fills_unknown_part_marks_a_write_into_a_part_left_unknown() {
+        let none: &[Diagnostic] = &[];
+        let result = |t: Type, e: Type| Type::Named("Result".into(), vec![t, e]);
+        let pair = Type::Tuple(vec![Type::I32, Type::I64]);
+        let unknown_ok = result(Type::Error, Type::I64);
+        assert!(fills_unknown_part(
+            &unknown_ok,
+            &result(pair.clone(), Type::Error),
+            none
+        ));
+        assert!(fills_unknown_part(
+            &unknown_ok,
+            &result(pair.clone(), Type::I64),
+            none
+        ));
+        assert!(fills_unknown_part(
+            &Type::Array {
+                elem: Box::new(unknown_ok.clone()),
+                size: 2
+            },
+            &Type::Array {
+                elem: Box::new(result(pair.clone(), Type::Error)),
+                size: 2
+            },
+            none,
+        ));
+        let returns = |r: Type| Type::Fn(Vec::new(), Box::new(r), false, EffectSet::empty());
+        assert!(fills_unknown_part(
+            &returns(unknown_ok.clone()),
+            &returns(result(pair.clone(), Type::I64)),
+            none
+        ));
+        assert!(!fills_unknown_part(
+            &unknown_ok,
+            &result(Type::Error, Type::I64),
+            none
+        ));
+        let reads = |p: Type| Type::Fn(vec![p], Box::new(Type::I64), false, EffectSet::empty());
+        assert!(!fills_unknown_part(
+            &reads(unknown_ok.clone()),
+            &reads(result(pair.clone(), Type::I64)),
+            none
+        ));
+        assert!(fills_unknown_part(
+            &reads(result(pair.clone(), Type::I64)),
+            &reads(unknown_ok.clone()),
+            none
+        ));
+        assert!(!fills_unknown_part(
+            &Type::Named("Option".into(), Vec::new()),
+            &Type::Named("Option".into(), vec![Type::I64]),
+            none
+        ));
+        let reported = [Diagnostic::error(codes::T045, "an earlier error", None)];
+        assert!(fills_unknown_part(
+            &unknown_ok,
+            &result(pair, Type::I64),
+            &reported
+        ));
+    }
+
+    // Remediation defect UT-1 (car C4): a held value that is `Error` as a whole was never
+    // determined while no error has been reported, so a value written into it fills it; with an
+    // error in the list it may be that error's poison, and is left out. A warning is not an error,
+    // and a whole `Error` written into one fills nothing.
+    #[test]
+    fn fills_unknown_part_reads_a_whole_error_by_the_errors_reported() {
+        let pair = Type::Tuple(vec![Type::I32, Type::I64]);
+        assert!(fills_unknown_part(&Type::Error, &pair, &[]));
+        assert!(fills_unknown_part(&Type::Error, &Type::IntLit(7), &[]));
+        assert!(!fills_unknown_part(&Type::Error, &Type::Error, &[]));
+        let error = Diagnostic::error(codes::T045, "an earlier error", None);
+        let warning = Diagnostic::warning(codes::T252, "a warning", None);
+        assert!(!fills_unknown_part(
+            &Type::Error,
+            &pair,
+            std::slice::from_ref(&error)
+        ));
+        assert!(fills_unknown_part(
+            &Type::Error,
+            &pair,
+            std::slice::from_ref(&warning)
+        ));
+        assert!(!fills_unknown_part(&Type::Error, &pair, &[warning, error]));
+        assert!(!error_reported(&[]));
+    }
+
+    #[test]
+    fn equality_operand_leaves_a_type_parameter_to_its_instances() {
+        let universe = TypeUniverse::default();
+        assert_eq!(
+            equality_operand(&Type::Generic("T".into()), &universe),
+            EqualityOperand::NotCovered
+        );
+    }
+
+    // A name no record or enum declares is its own class, which the lowering refuses; it fell
+    // with the type parameters into `NotCovered`, whose comparison lowers to addresses.
+    // `Option` and `Result` are the two names classified without a declaration.
+    #[test]
+    fn equality_operand_names_a_type_that_declares_nothing() {
+        let universe = TypeUniverse::default();
+        assert_eq!(
+            equality_operand(&Type::Named("Nope".into(), Vec::new()), &universe),
+            EqualityOperand::UnknownNominal
+        );
+        for name in ["Option", "Result"] {
+            assert_eq!(
+                equality_operand(&Type::Named(name.into(), vec![Type::I64]), &universe),
+                EqualityOperand::Refused(RefusedOperand::EnumWithPayload),
+                "{name}"
+            );
+        }
     }
 }

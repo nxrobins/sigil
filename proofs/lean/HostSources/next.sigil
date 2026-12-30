@@ -1,0 +1,7 @@
+#[ring(outer)] #[trusted] module tool;
+extern "C" fn random_bytes(out_len: i32) -> i64 ! { FFI, Unsafe };
+
+pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { Alloc, FFI, Unsafe } {
+    let first: i64 @Internal = random_bytes(1);
+    return random_bytes(input_len);
+}

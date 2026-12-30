@@ -1,0 +1,13 @@
+# Platform-only reds that tools/ci_locally.py reports as KNOWN-RED instead of FAIL.
+# Columns: platform (windows|linux|macos), kind (step|test), workflow file (or `-` for a
+# test row), name, reason. A step row names a workflow step with em dashes spelled `-`;
+# a test row names a Rust test. The list only shrinks: a listed step or test that passes
+# is a RATCHET failure until its row is removed, and every step row whose workflow file
+# is present must name a step that file defines.
+windows	test	-	pinned_public_tree_is_the_export_of_the_pinned_private_commit	export/build_export.py refuses on NTFS, which carries no executable bit (mode 100755 at the revision, executable=False)
+windows	step	ci.yml	Release-evidence validator self-test	the self-test creates a symbolic link, a privilege ordinary Windows users lack (WinError 1314); the template validation itself runs
+windows	step	ci.yml	Test (sigil CLI, solver) - package execution and certificate gates	package_cli's fd-based traversal tests are #[cfg(unix)]: two refuse with E_UNSUPPORTED_PLATFORM and package_tools compiles to zero tests
+windows	step	ci.yml	Run bench tests	sigil_bench.mcp_client selects on a pipe, which Windows refuses (WinError 10038); the suites that spawn no binary still run
+windows	step	corpus-guards.yml	Run training tests	the same pipe select, and the launcher's shell tools are not on a Windows PATH (exit 127)
+windows	step	export-dry-run.yml	Prove the exporter's refusals fire	the exporter compares executable bits, which NTFS does not carry
+windows	step	export-dry-run.yml	Build the public tree	the same executable-bit comparison; the tree is still written for the steps after it

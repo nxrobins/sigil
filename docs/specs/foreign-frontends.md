@@ -70,7 +70,7 @@ or fails with ≥1 diagnostic — it never panics, hangs, or emits partial outpu
 | `FE308` | an unresolved reference (no live binding in scope) — FE2 |
 | `FE309` | unary `!` on a non-`bool` operand — FE2 |
 | `FE310` | a record value used where a different (nominal) record is expected — FE2 |
-| `FE311` | operand-type mismatch: relational on non-i64, or `==`/`!=` across unequal types — FE2 |
+| `FE311` | operand-type mismatch: relational on non-i64, `==`/`!=` across unequal types, or `==`/`!=` on records (the compiler has no record equality) — FE2 |
 | `FE320` | a TS construct outside the FE2 allow-list (optional fields, methods, unions, `/`, `%`, …) — FE2 |
 | `FE502` | a two-run byte-compare found nondeterministic output (test-gate marker) — FE2 |
 
@@ -87,7 +87,8 @@ R004-forbidden**. Capabilities and effects are therefore mutually exclusive per
 module. So a translated file is **cap-mode XOR effect-mode**, chosen by a
 whole-file pre-pass: any `@effects` → effect-mode (outer ring, FE1, below);
 otherwise cap-mode (inner ring, FE0). A file with both `@cap` and `@effects` →
-**FE201** (mixed-mode deferred — would need a cross-ring `grant` bridge). FE0
+**FE201** (mixed-mode deferred — would need a way across the ring boundary, which the language
+does not have; `grant` is not one, since its closure runs in the caller's ring). FE0
 (cap-mode) emits inner-ring capability contracts:
 
 | TS construct | Emitted SIGIL | Enforced by |
@@ -176,10 +177,15 @@ masquerading compiler `T`-code:
   the type the SIGIL compiler would resolve (oracle agreement) — totality
   ("carries *some* type") is insufficient; a uniform "everything i64" checker is a
   defect. Any in-subset type error → **FE301** (relational/equality mismatch →
-  **FE311**), never a stray T012/T041/T054/T055.
-- **Records fail-open spine (H1).** The compiler **silently accepts a record
-  construction that omits fields** (no diagnostic). The checker therefore requires
-  the provided field-name set to equal the declared set exactly: a missing field →
+  **FE311**), never a stray T012/T041/T054/T055. Since the SD-1 fix (audit of
+  2026-11-10) the compiler refuses `==`/`!=` on two records (T055), so the checker
+  refuses them too (**FE311**) and compares only `number` and `boolean`.
+- **Records spine (H1).** When this spine was written the compiler **silently
+  accepted a record construction that omitted fields**; since the IR-04 fix
+  (audit of 2026-11-10) it refuses a record literal that omits or repeats a field
+  (**T284**) or names one the record does not declare (**T120**). The checker still
+  requires the provided field-name set to equal the declared set exactly, so the
+  mismatch is reported against the TypeScript source: a missing field →
   **FE302**, an unknown field → **FE305**. Construction must name the record type
   and only appears where that type is statically inferable (return / let / param /
   field / call-arg) → else **FE304**. Fields are always emitted in **declaration
@@ -437,8 +443,8 @@ plan; the conformance suite is `crates/sigil-frontends/tests/typescript_golden.r
 
 - **Source-map fidelity** — an identity map is acceptable; diagnostics on emitted
   SIGIL need not map to exact `.ts` spans.
-- **Mixed cap + effect in one file** — deferred (would need a cross-ring `grant`
-  bridge); a mixed file is FE201.
+- **Mixed cap + effect in one file** — deferred (would need a way across the ring
+  boundary, which the language does not have); a mixed file is FE201.
 - **Effect least-privilege / nominal labels** — FE1 trusts the author's `@effects`
   and enforces *vocabulary-consistent propagation* (E001), not authority over real
   operations; labels are opaque, bound to no concrete I/O.
@@ -466,7 +472,8 @@ plan; the conformance suite is `crates/sigil-frontends/tests/typescript_golden.r
 ## The broader arc
 
 Next: `@taint`/`@requires` (taint / refinements), a `FrontendCorpus` extractor,
-and mixed cap+effect files via `grant`. The Solidity frontend is under way (SOL0 +
+and mixed cap+effect files (which first need a way across the ring boundary; `grant` is not
+one). The Solidity frontend is under way (SOL0 +
 SOL1 + SOL1c above: overflow-safe scalar contracts, address/mapping/index,
 caller-authority `msg.sender`, `&&`/`||`, the atomic bounded transfer, and
 modifiers → inlined guards); its capability/effect layer (`address`+`transfer` → a

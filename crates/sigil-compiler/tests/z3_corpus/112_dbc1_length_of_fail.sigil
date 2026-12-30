@@ -1,0 +1,25 @@
+// expect-error: T210
+// Z3 corpus #112: axis-1 — a `length()` clause resolved at construction, refuted.
+//
+// WHAT THIS FIXTURE PROVES
+//
+// The twin of #111: `len: 3` against `where len == items.length()` with a
+// four-element array. The clause resolves to `len == 4` at the construction
+// site, so the literal is refuted and the construction is refused with T210,
+// by Z3 with the solver and by the native decider without (the first fixture
+// a solver-off build refuses through a resolved `length()` bound).
+//
+// MUTATION CONTRACT
+//
+// Deleting the mutation site leaves the record declaration and the actor
+// returning a literal; compiles cleanly.
+module sigil;
+
+record Buf { len: i64, items: [i64; 4] } where len == items.length()
+
+entry actor Main {
+    on Tick() -> i64 {
+        let b: Buf = Buf { len: 3, items: [1, 2, 3, 4] };  // MUTATION_SITE
+        return 1;
+    }
+}

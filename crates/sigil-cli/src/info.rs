@@ -46,12 +46,16 @@ pub(crate) fn run_version(fmt: OutputFormat) -> anyhow::Result<()> {
         // refuse to execute at all. Someone who downloaded a binary should
         // not have to read `crates/sigil-cli/Cargo.toml` to learn that.
         if solver {
-            println!("  solver:      on (Z3 linked; refinement obligations discharged)");
+            println!(
+                "  solver:      on (Z3 linked; capability flow proved, refinement contracts \
+                 decided natively and cross-checked against Z3)"
+            );
         } else {
             println!(
-                "  solver:      off (structural checks only; emitted certs carry \
-                 solver_verified: false, and `run`/`forge` fail closed at R817 \
-                 unless SIGIL_ALLOW_UNVERIFIED_CERT=1)"
+                "  solver:      off (structural checks and native refinement contracts; \
+                 capability flow unproved, so emitted certs carry solver_verified: false \
+                 and `run`/`forge` fail closed at R817 unless \
+                 SIGIL_ALLOW_UNVERIFIED_CERT=1)"
             );
         }
     }
@@ -85,6 +89,10 @@ COMMANDS:
     --build-deadline <MS>  Reject parametric caps whose deadline has passed
 
   run <FILE...>          Compile, verify, then execute
+    --package <ROOT>       Run a locked, root-owned Public tool::tool_main (Alloc-only, no host grants)
+    --input <TEXT>         Package tool input (default empty; at most 1 MiB)
+    --fuel <N>             Package tool fuel (default 100000; 1..10000000)
+    --cert <FILE>          Verify a supplied graph certificate before package execution
     --serve                Stay resident after the boot drain: feed stdin lines to the
                            entry actor until EOF (fuel is refilled per dispatch). `run` only
     --on <HANDLER>         Which handler `--serve` feeds; needed only when the entry actor
@@ -100,6 +108,8 @@ COMMANDS:
     --net <HOST>           Grant network access to HOST (repeatable)
     --kv <NS=DIR>          Grant read-only durable key-value storage (repeatable)
     --kv-write <NS=DIR>    Grant read-write durable key-value storage (repeatable)
+    --grant-cap <TYPE>     Grant a capability type the tool's entry takes after its two
+                           inputs (repeatable, one per type; refused without, R822)
     --template <ID>        Forge from a registry template (with --patch FIND=REPLACE)
     --cert <FILE>          Refuse to run unless the cert matches
     --require-cert-provenance <ID=PUBKEY_HEX>  Require a trusted signed cert envelope
@@ -118,7 +128,9 @@ COMMANDS:
     --require-cert-provenance <ID=PUBKEY_HEX>  Require a trusted signed cert envelope
     --cert-context <CTX> / --revoke-cert-signer <ID>  Provenance policy gates
 
-  package-lock          Create a root-only offline lock (--root <DIR>); never overwrite
+  package-lock          Create an offline lock (--root <DIR>); never overwrite or repin
+    --dependency <ID=DIR> Explicit local sources (repeatable, feature-free workspace graphs)
+                          Copies pinned dependencies into root-local .sigil/deps; no network
   package-evidence      Emit solver-backed compiler artifacts, not an admission verdict
     --root <DIR>          Explicit locked package materialization
     --output-dir <DIR>    New directory disjoint from the package; manifest written last

@@ -1,0 +1,5 @@
+module tool;
+
+pub fn tool_main(p: i64, n: i64) -> i64 {
+    return 0 - 1;
+}

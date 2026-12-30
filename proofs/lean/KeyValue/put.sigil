@@ -1,0 +1,9 @@
+#[ring(outer)] #[trusted] module tool;
+effect KvIO;
+
+extern "C" fn kv_put(ns: i32, n: i32, key: i32, k: i32, value: i32, v: i32) -> i64 ! { FFI, Unsafe };
+
+pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { KvIO, FFI, Unsafe } {
+    let result: i64 @Internal = kv_put(input_ptr, 2, input_ptr + 2, 2, input_ptr + 4, input_len - 4);
+    return result;
+}

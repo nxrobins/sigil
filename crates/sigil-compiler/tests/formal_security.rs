@@ -387,3 +387,318 @@ fn go(fuel: Fuel) -> i64 {
     codes.dedup();
     assert_eq!(codes, vec!["C002".to_string()], "got {codes:?}");
 }
+
+// ── Round 10 (M6 ADDRESS LABEL), the formal side: typed buffers carry their
+// PAYLOAD label, as records do, and every producer of a `@SecretCT`-contracted
+// value carries the CT-source class. Each accept below was an I013 on main at
+// 795bbb38 (detail 25 for the arrays, detail 8 for the loop and the width
+// conversion); the two refusals pinned OPEN are the kernel's bounds-check trap
+// on a length it reads at the payload label. ──
+
+/// A typed array's label is its PAYLOAD — `[i64; 4] @SecretCT` says what the
+/// elements hold, not where they are — so the dynamic-access T025 class keeps
+/// an empty selection window for an aggregate base (`AirDynamicBase::
+/// Aggregate`, as `LoadField`/`StoreField` always had) and the T024 class
+/// selects the index. Until round 10 the base was selected and no element of a
+/// `@SecretCT` array could be read at all: I013 detail 25 on `a[1]`.
+#[test]
+fn v9_reads_and_writes_a_secret_ct_array_at_proven_indices() {
+    compile_named_module(
+        "secret_ct_array.sigil",
+        r#"
+module secret_ct_array;
+fn first(a: [i64; 4] @SecretCT) -> i64 @SecretCT {
+    return a[0];
+}
+fn add4(a: [i64; 4] @SecretCT, b: [i64; 4] @SecretCT) -> [i64; 4] @SecretCT {
+    return [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+}
+fn f(s: i64 @SecretCT) -> i64 @SecretCT {
+    let mut a: [i64; 4] @SecretCT = [s, s, s, s];
+    a[1] = s + 1;
+    let y: [i64; 4] @SecretCT = add4(a, a);
+    return first(y) + a[1];
+}
+"#,
+    )
+    .expect(
+        "a @SecretCT array's label is its payload: a proven-index access is an ordinary address",
+    );
+}
+
+/// A `@SecretCT` local reassigned inside a loop: its phi is a projection into
+/// a `@SecretCT`-contracted value, and the kernel asks it for the CT-source
+/// class as it asks an assignment (`semanticInstructionNeedsCtSource`). Until
+/// round 10 the projection queued none, so every such loop — the shape every
+/// constant-time loop has — was refused as a malformed record (I013 detail 8).
+#[test]
+fn v9_accepts_a_secret_ct_local_carried_around_a_loop() {
+    compile_named_module(
+        "secret_ct_loop.sigil",
+        r#"
+module secret_ct_loop;
+fn f(s: i64 @SecretCT) -> i64 @SecretCT {
+    let mut acc: i64 @SecretCT = s;
+    let mut i: i64 @Public = 0;
+    while i < 4 {
+        acc = acc + 3;
+        i += 1;
+    }
+    return acc;
+}
+"#,
+    )
+    .expect("a loop-carried @SecretCT value carries the CT-source class on its phi");
+}
+
+/// The same class on every other producer of a `@SecretCT`-contracted value —
+/// here a width conversion, a projection in the kernel's op set, bound at a
+/// `@SecretCT` declaration. I013 detail 8 on main at 795bbb38.
+#[test]
+fn v9_accepts_a_secret_ct_width_conversion() {
+    compile_named_module(
+        "secret_ct_widen.sigil",
+        r#"
+module secret_ct_widen;
+fn f(x: i32 @SecretCT) -> i64 @SecretCT {
+    let y: i64 @SecretCT = x.as_i64();
+    return y + 1;
+}
+"#,
+    )
+    .expect("a projection into a @SecretCT-contracted value carries the CT-source class");
+}
+
+/// CT016 on the class the phi now carries: a plain `@Secret` source assigned
+/// into the loop-carried `@SecretCT` local is refused by the kernel (I013
+/// detail 30 — the CT-source violation) and by nothing earlier: the taint
+/// pass checks CT016 at declarations, returns and arguments, and the join
+/// after the loop reads the local as `@SecretCT` again. A worse message than
+/// T030, not an accept.
+#[test]
+fn secret_source_assigned_into_a_secret_ct_loop_local_is_refused_by_the_kernel() {
+    let codes = diagnostic_codes(
+        r#"
+module quantity_taint;
+fn f(s: i64 @SecretCT, t: i64 @Secret) -> i64 @SecretCT {
+    let mut acc: i64 @SecretCT = s;
+    let mut i: i64 @Public = 0;
+    while i < 4 {
+        acc = t;
+        i += 1;
+    }
+    return acc;
+}
+"#,
+    );
+    assert_eq!(
+        codes,
+        vec!["I013"],
+        "the kernel's CT-source class is the only refusal"
+    );
+}
+
+/// A `@SecretCT` array indexed by a VARIABLE (round 11). The bounds check
+/// loaded the array's length THROUGH the array (`index_base_and_bounds`), the
+/// kernel labelled that load with the array's payload label, and the check's
+/// trap branched on it (I013 detail 30, the raw-`@SecretCT` trap rule) — the
+/// round-10 pin `secret_ct_array_indexed_by_a_variable_is_refused_by_the_
+/// kernels_bounds_trap_is_open`. A `[i64; N]`'s length is the constant `N`,
+/// which the lowering now emits for the check (as `lower_slice_expr` always
+/// did for a whole-array borrow), so the trap is a public branch: the read,
+/// the write and the indexed loop over limbs — the constant-time shape that
+/// had to be unrolled — verify. The self-hosted emitter mirrors the constant
+/// (`cv_index_check`, claim 54; the round's seed succession).
+#[test]
+fn v9_reads_and_writes_a_secret_ct_array_at_a_variable_index() {
+    compile_named_module(
+        "secret_ct_array_variable_index.sigil",
+        r#"
+module secret_ct_array_variable_index;
+fn f(s: i64 @SecretCT, i: i64 @Public) -> i64 @SecretCT {
+    let a: [i64; 4] @SecretCT = [s, s, s, s];
+    return a[i];
+}
+fn g(s: i64 @SecretCT, i: i64 @Public) -> i64 @SecretCT {
+    let mut a: [i64; 4] @SecretCT = [s, s, s, s];
+    a[i] = s + 1;
+    return a[i];
+}
+fn sum(a: [i64; 4] @SecretCT) -> i64 @SecretCT {
+    let mut acc: i64 @SecretCT = a[0];
+    let mut i: i64 @Public = 1;
+    while i < 4 {
+        acc = acc + a[i];
+        i += 1;
+    }
+    return acc;
+}
+"#,
+    )
+    .expect("a @SecretCT array's bounds check reads the constant N, so a variable index is a public branch");
+}
+
+/// The accept's reject twin: the INDEX is still what CT005 guards. A
+/// `@SecretCT` index into a `@SecretCT` array is T024 at the taint pass, as
+/// into a public one (`ct005_index_by_secret_ct_rejected`), and the constant
+/// length changes nothing about it.
+#[test]
+fn secret_ct_array_indexed_by_a_secret_ct_variable_is_t024() {
+    let codes = diagnostic_codes(
+        r#"
+module quantity_taint;
+fn f(s: i64 @SecretCT, i: i64 @SecretCT) -> i64 @SecretCT {
+    let a: [i64; 4] @SecretCT = [s, s, s, s];
+    return a[i];
+}
+"#,
+    );
+    assert_eq!(
+        codes,
+        vec!["T024"],
+        "the index is the secret-dependent address"
+    );
+}
+
+/// The indexed loop's twin: a for-in OVER a `@SecretCT` array is CT003 at the
+/// taint pass (T022, "secret-dependent iteration"), a policy rule older than
+/// this round and untouched by it — the constant length changes what the
+/// kernel sees, not what the taint pass admits. A constant-time loop over
+/// limbs indexes the array (`sum` above); it does not iterate it.
+#[test]
+fn for_in_over_a_secret_ct_array_is_t022_at_the_taint_pass() {
+    let codes = diagnostic_codes(
+        r#"
+module quantity_taint;
+fn sum(a: [i64; 4] @SecretCT) -> i64 @SecretCT {
+    let mut acc: i64 @SecretCT = a[0];
+    for x in a {
+        acc = acc + x;
+    }
+    return acc;
+}
+"#,
+    );
+    assert_eq!(
+        codes,
+        vec!["T022"],
+        "the taint pass refuses the iteration itself"
+    );
+}
+
+/// OPEN, pinned exact: the slice twin. A `@SecretCT` slice's length is
+/// DYNAMIC — a runtime value in its fat-pointer header, read at the payload
+/// label — so every index into it meets the trap, public bounds or not. Round
+/// 11 emits an ARRAY's constant length for the check; a slice has no constant
+/// to emit, and a per-field label on the slice header, or a public length
+/// witness, is a kernel-model question this pin stays open on.
+#[test]
+fn secret_ct_slice_indexed_is_refused_by_the_kernels_bounds_trap_is_open() {
+    let error = compile_named_module(
+        "secret_ct_slice_index.sigil",
+        r#"
+module secret_ct_slice_index;
+fn f(s: i64 @SecretCT) -> i64 @SecretCT {
+    let a: [i64; 8] @SecretCT = [s, s, s, s, s, s, s, s];
+    let sl: &[i64] @SecretCT = &a[2..6];
+    return sl[1];
+}
+"#,
+    )
+    .expect_err("a @SecretCT slice's length is read at the payload label");
+    let codes: Vec<&str> = error
+        .diagnostics()
+        .iter()
+        .map(|d| d.code().as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["I013"],
+        "the taint pass is clean; only the kernel refuses"
+    );
+    assert!(
+        error.diagnostics()[0].message().contains("detail=30"),
+        "the refusal is the bounds-check trap: {}",
+        error.diagnostics()[0].message()
+    );
+}
+
+/// FG-1 (the 2026-11-10 audit), the kernel's half. The retained typed-AST taint graph projected
+/// `x?` as its operand's cell alone, so the Lean kernel accepted a `?` that returns a @Secret
+/// operand from a function declared @Public — the Rust gate's twin hole — while it refused the
+/// explicit `match` with a `return` arm that `?` abbreviates. The production pipeline stops at the
+/// Rust gate's T001 first, so the kernel is driven here directly, on the type-checked program the
+/// taint pass never saw: the sugared form and its explicit spelling are refused alike, and a `?`
+/// the function may return is accepted.
+#[test]
+fn try_early_return_is_a_kernel_return_sink_like_its_match() {
+    // The project path's front end, minus the taint pass: the ambient `option` module and the
+    // fixture are parsed as separate files and their modules merged, as `compile_project` does.
+    fn kernel_codes(source: &str) -> Vec<String> {
+        use sigil_compiler::ambient_stdlib::{STDLIB_OPTION_PATH, STDLIB_OPTION_SOURCE};
+        use sigil_compiler::span::SourceId;
+        let mut modules = Vec::new();
+        for (id, (name, text)) in [
+            (STDLIB_OPTION_PATH, STDLIB_OPTION_SOURCE),
+            ("fg1_kernel.sigil", source),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = SourceFile::new(name, text);
+            let (program, parse) =
+                sigil_compiler::parser::parse_with_id(&file, SourceId(id as u32));
+            assert!(parse.is_empty(), "{name} parses: {parse:?}");
+            modules.extend(program.modules);
+        }
+        let ast = sigil_compiler::ast::Program { modules };
+        let resolved =
+            sigil_compiler::name_resolution::resolve(&ast).expect("the fixture resolves");
+        let (typed, authority, _) =
+            sigil_compiler::type_check::check_with_warnings(&resolved, &CompileOptions::default())
+                .expect("the fixture type-checks");
+        let air = sigil_compiler::air::lower(&typed);
+        let mut codes: Vec<String> = match sigil_compiler::formal::verify(&typed, &air, &authority)
+        {
+            Ok(_) => Vec::new(),
+            Err(diagnostics) => diagnostics
+                .iter()
+                .map(|d| d.code().as_str().to_owned())
+                .collect(),
+        };
+        codes.sort();
+        codes.dedup();
+        codes
+    }
+    let sugared = "module fg1_kernel;\n\
+         pub fn leak(s: Option<i64> @Secret) -> Option<i64> {\n\
+         \x20   let v: i64 @Secret = s?;\n\
+         \x20   return Some(1);\n}\n";
+    let explicit = "module fg1_kernel;\n\
+         pub fn leak(s: Option<i64> @Secret) -> Option<i64> {\n\
+         \x20   let mut v: i64 @Secret = 0;\n\
+         \x20   match s {\n\
+         \x20       Some(t) => { v = t; },\n\
+         \x20       None => { return None; },\n\
+         \x20   }\n\
+         \x20   return Some(1);\n}\n";
+    let fence = "module fg1_kernel;\n\
+         pub fn keep(s: Option<i64> @Secret) -> Option<i64> @Secret {\n\
+         \x20   let v: i64 @Secret = s?;\n\
+         \x20   return Some(v + 1);\n}\n";
+    assert_eq!(
+        kernel_codes(explicit),
+        ["I013"],
+        "the kernel refuses the explicit spelling"
+    );
+    assert_eq!(
+        kernel_codes(sugared),
+        ["I013"],
+        "the kernel must refuse the `?` that returns a @Secret operand from a @Public function"
+    );
+    assert_eq!(
+        kernel_codes(fence),
+        Vec::<String>::new(),
+        "the kernel accepts a `?` whose operand its function may return"
+    );
+}

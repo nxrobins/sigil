@@ -613,6 +613,37 @@ fn accepted_inputs_emit_zero_tcode_sigil() {
             },
         );
     }
+    // The record rows (SD-1, audit of 2026-11-10). The compiler refuses `==`/`!=` on two
+    // records, so the property holds for them only if the checker refuses them first, with its
+    // own code. Were the checker to admit one again, it would emit SIGIL the compiler refuses:
+    // that is the case this row exists to catch, and the panic shows the compiler's answer.
+    let refused_before_emission = [
+        "interface P { x: number; y: boolean } function s(p: P, q: P): boolean { return p == q; }",
+        "interface P { x: number } function d(p: P, q: P): boolean { return p != q; }",
+        "interface P { x: number } function m(a: number): P { return { x: a }; } \
+         function s(a: number, b: number): boolean { return m(a) == m(b); }",
+    ];
+    for s in refused_before_emission {
+        match ts().translate(s, "g.ts") {
+            Ok(emitted) => panic!(
+                "a record `==`/`!=` was accepted:\n{s}\n--- emitted ---\n{}\n--- compiler ---\n{:?}",
+                emitted.text,
+                compile_named_module(emitted.source_name.clone(), emitted.text.clone())
+                    .err()
+                    .map(|e| {
+                        e.diagnostics()
+                            .iter()
+                            .map(|d| d.code().as_str().to_string())
+                            .collect::<Vec<_>>()
+                    })
+            ),
+            Err(diags) => assert_eq!(
+                diags.iter().map(|d| d.code).collect::<Vec<_>>(),
+                vec![codes::FE311_OPERAND_TYPE],
+                "a record `==`/`!=` must be refused with exactly FE311:\n{s}"
+            ),
+        }
+    }
 }
 
 // M6: construction fields are canonicalized to declaration order, byte-stable.

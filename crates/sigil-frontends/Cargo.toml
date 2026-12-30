@@ -13,8 +13,9 @@ edition = "2024"
 # solver. Enabling it lets the RS4 refinement tests (the T224 enforcement demo + the
 # SR-5 fragment-pin round-trip) discharge preconditions; those tests are
 # `#[cfg(feature = "solver")]`. The workspace `--features solver` CI lane turns this
-# on. With it off, an emitted `where` clause still parses/type-checks (SIGIL skips
-# refinement discharge without the solver), so the non-solver tests stay green.
+# on. With it off, an emitted `where` clause is parsed, type-checked and decided by
+# SIGIL's native refinement decider (no solver needed since DBC-1b), so the
+# non-solver tests stay green.
 solver = ["sigil-compiler/solver"]
 
 [dependencies]

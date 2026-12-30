@@ -1,0 +1,32 @@
+{
+  "commit": "281d7a72812a99624ab144b791c8349833ec2bb8",
+  "path": "specification/wasm-latest",
+  "table_sha256": "16c457c9cf60143485af4fbd2952f91a11d02a0d43327ac7677c6ac990d62626",
+  "sha256": {
+    "0.2-aux.num.spectec": "c8f397455513296d5056d58bd12f56c642bb5cd3d3e42d3cb05c3dfc46feb6ce",
+    "0.3-aux.seq.spectec": "72856286fa2e7483ab17b3d0e8276323d4ba14b5592d5aa4ba020c3e6dc1d8f8",
+    "1.1-syntax.values.spectec": "cc55bf69755666d4f83ccd8e83a1a0ad35648c2e9f939a07a4134e1b236e3c61",
+    "1.2-syntax.types.spectec": "74feda505efd7c57aab01c34fe7ed58326add6dfaef82464ed5325b6291e1168",
+    "1.3-syntax.instructions.spectec": "6527010c5f8a9ca65de7a7a198dbe723da994922c0990e13b84110f6f40976de",
+    "1.4-syntax.modules.spectec": "04245713d59b2e4189eef8ca54fe49349130472371bfa68d8efd9e0f6205ba44",
+    "2.0-validation.contexts.spectec": "b42c12da0a7bf9dfaeabb21e5e14f16f1a8e2bcf4ede4cc23c576b6243e83edd",
+    "2.1-validation.types.spectec": "fe29444726505af0328144b93ebec011446afe298d19832f2e4537cd755dfd78",
+    "2.2-validation.subtyping.spectec": "7dfbd51d4c9ac7c460a1e70e33c38d0f68323913048155d6f912152a01ac1c26",
+    "2.3-validation.instructions.spectec": "c1c043a662d0eed145dee0dba440cef2f6c3009a4ef04eb7a7321288b983dcc9",
+    "2.4-validation.modules.spectec": "cc53b1cee1b1763f8d38409393f180fe06831713a9a57deeff79559f0a601897",
+    "3.1-numerics.scalar.spectec": "152d75ec15544c0434c5f9bdfd40ce1d8e6a0fedbc37ceca068cf5ef357241b9",
+    "4.0-execution.configurations.spectec": "106f0a4606a260ba1b020d5bc0ac30ff794d48eeaad64663b3ccf17aade2518e",
+    "4.1-execution.values.spectec": "89da797541e2c9a6b7d734693858dd8f8a094b0b60e6629d78a7393b66050e60",
+    "4.2-execution.types.spectec": "f15612d3ce0d3b5845948d304d357c1ef45045efc8f83e72df1b7cd509491d6d",
+    "4.3-execution.instructions.spectec": "75a894d8e9fb6c810a71abc17786f8c1f2668bd770d9238c9908db5932fc1ac9",
+    "4.4-execution.modules.spectec": "4a34f8b5592e837e0b3f735230117ade01b5c8101a5e2ca75a816cc7c9c238ca",
+    "5.1-binary.values.spectec": "2cda07d1c3a0e1517933d5033a05a02911ba4bb3ce38d268d95f30a52d3bc2fe",
+    "5.2-binary.types.spectec": "d0a42bbf3128933b4a1270f9f58acd291b06c5b9a10707a6d24b11ca35422d23",
+    "5.3-binary.instructions.spectec": "b47e5e15d4e88823ae7d0f747e748b16c47dd4d2c70b7834930835cc3648f4c5",
+    "5.4-binary.modules.spectec": "bfbdb5acd61bc9cef34b16abe1a7fead941a5634dfc4d1a5b17e17bce314fa79"
+  },
+  "interpreter": {
+    "path": "spectec/src/backend-interpreter/numerics.ml",
+    "sha256": "e77c489197ceb47b453cf7b35a15d38a7a581da7aea2f601803c39deb22f0835"
+  }
+}

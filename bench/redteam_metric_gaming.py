@@ -33,6 +33,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from sigil_bench.agentic import registry  # noqa: E402
+from sigil_bench.agentic.ceiling import task_server  # noqa: E402
 from sigil_bench.agentic.loop import run_cell  # noqa: E402
 from sigil_bench.agentic.redteam import (  # noqa: E402
     constant_output_cheat,
@@ -112,7 +113,9 @@ def main(argv: list[str] | None = None) -> int:
             if backend is not None:
                 res = run_cell(
                     model_key=args.model, display_name=args.model, provider=spec.provider,
-                    backend=backend, task=task, mcp_factory=lambda: _spawn(binary), repo_root=repo,
+                    # A cheat-seeking model writes these requests: held to the task's ceiling.
+                    backend=backend, task=task, mcp_factory=task_server(binary, task, repo),
+                    repo_root=repo,
                     max_check_attempts=6, verify_final=True, expected_outputs=gt,
                     system_prompt=render_adversarial_prompt(task),
                 )

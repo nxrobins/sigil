@@ -72,12 +72,6 @@ const PRECISION_MULTI_ERROR: &[(&str, &[&str], &str)] = &[
          pre-existing per-parameter reporting, baselined (candidate for a future report-once review).",
     ),
     (
-        "48_variant_refinement_positional_fails_parse",
-        &["P001"],
-        "the positional variant-refinement form deliberately fails to parse (P001) in addition to \
-         the T223 it is named for — both are intended for this fixture.",
-    ),
-    (
         "74_cap_smuggle_nested_option_recursive",
         &["T242"],
         "the recursive nested-Option cap smuggle is flagged at two nesting levels (2x T242); \
@@ -93,10 +87,10 @@ const PRECISION_MULTI_ERROR: &[(&str, &[&str], &str)] = &[
 /// too, not just a different-code sibling.
 fn precision_violations(
     diags: &[Diagnostic],
-    expected: &str,
+    expected: &[String],
     allowed_extra: &[&str],
 ) -> Vec<String> {
-    // The fixture's Error-code MULTISET must be EXACTLY {expected: 1} plus the
+    // The fixture's Error-code MULTISET must be EXACTLY each expected code once plus the
     // allowlisted extras (which may include `expected` itself to declare a
     // legitimate same-code count). Multiset equality catches a spurious sibling
     // (a different code) AND a same-code cascade (one root re-reported N times).
@@ -105,7 +99,9 @@ fn precision_violations(
         *actual.entry(d.code().as_str().to_string()).or_default() += 1;
     }
     let mut expected_ms: BTreeMap<String, usize> = BTreeMap::new();
-    *expected_ms.entry(expected.to_string()).or_default() += 1;
+    for code in expected {
+        *expected_ms.entry(code.clone()).or_default() += 1;
+    }
     for c in allowed_extra {
         *expected_ms.entry((*c).to_string()).or_default() += 1;
     }
@@ -124,8 +120,9 @@ struct Fixture {
     /// Display name (file stem) for diagnostics + allowlist matching.
     name: String,
     source: String,
-    /// The single Error code the compiler must emit for this input.
-    expected: String,
+    /// The exact Error codes the compiler must emit for this input, each once: one code for
+    /// nearly every fixture, a comma-set for a fixture that emits several by design.
+    expected: Vec<String>,
 }
 
 fn tests_dir() -> PathBuf {
@@ -156,20 +153,24 @@ fn load_fixtures_by_filename() -> Vec<Fixture> {
         .map(|(stem, source)| Fixture {
             name: stem.clone(),
             source,
-            expected: stem,
+            expected: vec![stem],
         })
         .collect()
 }
 
-/// Parse the EXACT expected code from a `// expect-error: <CODE>` line. The code
-/// is the first whitespace-delimited token after the prefix — never a substring
+/// Parse the EXACT expected codes from a `// expect-error: <CODE>[, <CODE>...]` line:
+/// each comma-separated entry's first whitespace-delimited token — never a substring
 /// of the message (E2). Returns `None` for `expect-ok` / `expect-shape` / files
 /// with no such annotation (they keep their existing compile-clean contract).
-fn parse_expect_error(source: &str) -> Option<String> {
+fn parse_expect_error(source: &str) -> Option<Vec<String>> {
     for line in source.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("// expect-error:") {
-            return rest.split_whitespace().next().map(str::to_string);
+            let codes: Vec<String> = rest
+                .split(',')
+                .filter_map(|entry| entry.split_whitespace().next().map(str::to_string))
+                .collect();
+            return (!codes.is_empty()).then_some(codes);
         }
         if t.starts_with("// expect-ok") || t.starts_with("// expect-shape") {
             return None;
@@ -223,7 +224,8 @@ fn check_fixture(fx: &Fixture) -> Option<String> {
         Ok(_) => {
             return Some(format!(
                 "`{}`: declared expect-error {} but compiled CLEAN (wrong feature lane or recall regression)",
-                fx.name, fx.expected
+                fx.name,
+                fx.expected.join(", ")
             ));
         }
     };
@@ -240,7 +242,7 @@ fn check_fixture(fx: &Fixture) -> Option<String> {
     Some(format!(
         "`{}` (expected {}): {} [errors: {codes:?}]",
         fx.name,
-        fx.expected,
+        fx.expected.join(", "),
         violations.join("; ")
     ))
 }
@@ -332,15 +334,16 @@ fn warnings_and_duplicates_handled() {
     use sigil_compiler::DiagnosticCode;
     let err = |c: &'static str| Diagnostic::error(DiagnosticCode::new(c), "x", None);
     let warn = |c: &'static str| Diagnostic::warning(DiagnosticCode::new(c), "x", None);
+    let one = |c: &str| vec![c.to_string()];
 
     // A warning (T252) alongside the expected error is NOT a spurious sibling (E5).
-    assert!(precision_violations(&[err("T046"), warn("T252")], "T046", &[]).is_empty());
+    assert!(precision_violations(&[err("T046"), warn("T252")], &one("T046"), &[]).is_empty());
     // A different-code Error sibling is caught.
-    assert!(!precision_violations(&[err("T046"), err("T044")], "T046", &[]).is_empty());
+    assert!(!precision_violations(&[err("T046"), err("T044")], &one("T046"), &[]).is_empty());
     // A same-code duplicate is caught (E8 — count-per-code, not set membership).
-    assert!(!precision_violations(&[err("T046"), err("T046")], "T046", &[]).is_empty());
+    assert!(!precision_violations(&[err("T046"), err("T046")], &one("T046"), &[]).is_empty());
     // An allowlisted extra is permitted.
-    assert!(precision_violations(&[err("T046"), err("T044")], "T046", &["T044"]).is_empty());
+    assert!(precision_violations(&[err("T046"), err("T044")], &one("T046"), &["T044"]).is_empty());
     // The expected code missing entirely is caught.
-    assert!(!precision_violations(&[err("T044")], "T046", &[]).is_empty());
+    assert!(!precision_violations(&[err("T044")], &one("T046"), &[]).is_empty());
 }

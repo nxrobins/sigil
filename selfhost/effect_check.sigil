@@ -529,6 +529,28 @@ pub fn ec_encode(nodes: Arena<PNode>, kids: Vec<i64>, root: i64) -> str ! { Allo
                         let body: i64 = tc_fn_body(nodes, kids, cid);
                         if body >= 0 {
                             let rs: i64 = ec_scan(nodes, kids, body, seed, trusted, sigs, externs, registered, diags);
+                            // SHP-7a: each closure body of the fn is a function of this module
+                            // (a leaf in the scan above, ET-EFF-8), which the oracle checks
+                            // against the row it INFERS for it and applies at the call. This
+                            // slice mirrors neither: a body that performs any effect — one
+                            // the scan would report under an empty row — is refused (the
+                            // marker, not a code the oracle would not emit), so a closure this
+                            // shadow passes performs nothing and its calls add nothing.
+                            let mut ecls: Vec<i64> = Vec::new();
+                            let qec: i64 = tc_closures_of_fn(nodes, kids, cid, ecls);
+                            let mut eci: i64 = 0;
+                            while eci < ecls.len() {
+                                let ecn: PNode = nodes.get(ecls.get(eci));
+                                if ecn.child_count >= 1 {
+                                    let ebody: i64 = kids.get(ecn.child_start + ecn.child_count - 1);
+                                    let mut escratch: Vec<str> = Vec::new();
+                                    let ers: i64 = ec_scan(nodes, kids, ebody, "", trusted, sigs, externs, registered, escratch);
+                                    if escratch.len() > 0 {
+                                        let eu: i64 = diags.push("SH_EFFECT_UNSUPPORTED;");
+                                    }
+                                }
+                                eci = eci + 1;
+                            }
                         } else {
                         }
                     }

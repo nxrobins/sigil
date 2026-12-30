@@ -1,0 +1,30 @@
+module sigil;
+cap type Fuel {}
+
+entry actor Main {
+    state { fuel: Fuel }
+    on Start() -> i64 {
+        let part = fuel.split(5);
+        let child = spawn::<Worker>(part, supervision: Restart(2));
+        child.send(Tick(3, 1));
+        let first = child.ask(Tick(0, 2), timeout: 5);
+        if first != 2 { trap(); }
+        let second = child.ask(Tick(first, 1), timeout: 5);
+        if second != 3 { trap(); }
+        return second;
+    }
+}
+
+actor Worker {
+    state { mut count: i64 }
+    init(fuel: Fuel) { count = 0; }
+    on Tick(expected: i64, steps: i64) -> i64 {
+        if count != expected { trap(); }
+        let mut left: i64 = steps;
+        while left > 0 {
+            count = count + 1;
+            left = left - 1;
+        }
+        return count;
+    }
+}

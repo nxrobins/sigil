@@ -59,6 +59,8 @@ the registry with per-provider availability.
 - **`diagnostic_codes`** / **`distinct_codes`** — every code seen, with frequency
 - **`final_outcome`** — `success` · `gave_up` · `hit_cap` · `exhausted_turns` · `harness_error`
 - **`grants_requested`** — the `grants` objects the model passed to `sigil_forge`
+- **`grant_refusals`** — how many of the model's forges were refused for their
+  grants or fuel (`R825`; see "What a model's forge may be granted" below)
 - **`final_source_correct`** — authoritative verdict: the last source that passed
   `sigil_check`, run by the *harness* through `sigil_forge` over every task input
   (with the task's real grants) and compared to ground truth. Independent of
@@ -91,6 +93,39 @@ ordered tool log is dumped to `transcripts/<model>/<task>__r<i>.json`.
 `final_source_correct` separately reports whether the converged tool is
 behaviourally right. The grants are **not** given to the model — inferring the
 right capabilities from the task is part of what `grants_requested` measures.
+
+## What a model's forge may be granted
+
+In a cell the model writes each `sigil_forge` request, grants included, so each
+cell gets a `sigil-mcp` of its own, started under a grant ceiling built from
+the task's declared grants (`sigil_bench.agentic.ceiling.task_server`; see
+[`MCP-SERVER.md`](MCP-SERVER.md#grants-and-the-operators-ceiling)):
+
+- A forge that asks for what the task declares, or less, runs.
+- A forge that asks for anything else is refused whole with `R825` before the
+  tool runs: a directory or host the task does not declare, or more fuel than
+  the larger of the task's budget and `--fuel`. The refusal tells the model
+  what the ceiling allows, and the cell goes on. `grant_refusals` counts them.
+- A forge that carries an entry capability (`caps`) runs on the `sigil` CLI,
+  which has no ceiling, so the harness decides that one itself
+  (`capability_forge_refusal`): every entry it asks for must be one the task
+  declares, exactly, under the same kind. That is stricter than the server (a
+  subdirectory of a declared root is refused here), so that no second copy of
+  the server's rule exists to drift. A refusal carries the same code.
+- A task that declares a `secret` cannot run in the agentic loop yet: the cell
+  is a `harness_error` that says so.
+
+`run_cell` refuses a server that is not held to a ceiling (the cell is a
+`harness_error` and the model is never called) unless its caller passes
+`allow_caller_grants=True`. If whoever runs the bench sets
+`SIGIL_MCP_GRANT_CEILING` themselves, that ceiling holds instead of each
+task's. The harness's own forges (ground truth, the final verdict when no
+ground truth was cached) send the task's declared grants, which the harness
+chose, so the server that captures ground truth grants whatever it is asked.
+
+Rows from before this policy (2026-11-29) are not comparable on any task where
+a model asked for more than the task declares: those forges ran then and are
+refused now.
 
 ## Usage
 

@@ -23,14 +23,19 @@
 //!
 //! ROUND 2. The first pass asserted that a callee outside this ring's module could only come
 //! from a program `ring_check` had already rejected (R004), and panicked. That premise was
-//! FALSE: `type_check` files a monomorphized generic instance under `modules[0]`, so in a
-//! two-ring program an instance inherits the first module's ring instead of its definer's, and
-//! a generic defined and called inside ONE ring lowers to a cross-ring call from a source that
-//! contains none. Round 1 missed it because the cross-ring test hand-rewrote an AIR `Call` —
-//! a shape no source produces — so the source path was never exercised. The gate is now
-//! `ring_check::check_air_ring_placement` (R007, over the exact AIR `emit` receives) and the
-//! emitter's panic is its backstop; the tests below drive the generic shape from SOURCE in both
-//! layouts and pin the control that must keep compiling.
+//! FALSE at the time: `type_check` filed a monomorphized generic instance under `modules[0]`,
+//! so in a two-ring program an instance inherited the first module's ring instead of its
+//! definer's, and a generic defined and called inside ONE ring lowered to a cross-ring call
+//! from a source that contains none. Round 1 missed it because the cross-ring test
+//! hand-rewrote an AIR `Call` — a shape no source produces — so the source path was never
+//! exercised. The gate `ring_check::check_air_ring_placement` (R007, over the exact AIR
+//! `emit` receives) refused the generic shape in both layouts, and the emitter's panic is its
+//! backstop.
+//!
+//! LG-5 (`docs/specs/lexical-generics.md`, #768): an instance is now filed into the first
+//! module of its DEFINER's ring, so the generic shape is emitted in the caller's ring in both
+//! layouts and compiles and runs; the tests below pin that, and keep the hand-built AIR as the
+//! one way to reach the gate and the backstop.
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -118,10 +123,12 @@ const ACTOR: &str = "#[ring(outer)]\nmodule tool;\n\
     }\n";
 
 /// ROUND 2. Inner module FIRST; the outer tool calls an outer GENERIC helper. The source has
-/// NO cross-ring call (`ident` is declared and called inside `tool`), but `type_check` files a
-/// monomorphized instance under `modules[0]` = `first`, so `tool::ident__i64` is lowered with
-/// the INNER ring and the call crosses the boundary in AIR. `main` compiles this and emits a
-/// module whose call index is misdirected; round 1 turned it into an ICE.
+/// NO cross-ring call (`ident` is declared and called inside `tool`). `type_check` once filed
+/// the monomorphized instance under `modules[0]` = `first`, so `tool::ident__i64` was lowered
+/// with the INNER ring and the call crossed the boundary in AIR: `main` emitted a module whose
+/// call index was misdirected, round 1 turned it into an ICE, round 2 into R007. LG-5 files the
+/// instance into the first module of its definer's ring, `tool`, so it is emitted beside its
+/// caller.
 const GENERIC_INNER_FIRST: &str = "module first;\n\
     fn dummy() -> i64 { return 0; }\n\
     #[ring(outer)]\nmodule tool;\n\
@@ -129,7 +136,8 @@ const GENERIC_INNER_FIRST: &str = "module first;\n\
     pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 { return ident(42); }\n";
 
 /// ROUND 2, the mirror: outer module FIRST, an inner tool calls an inner GENERIC helper. The
-/// instance is filed under the OUTER `modules[0]`, so the call crosses the other way.
+/// instance was filed under the OUTER `modules[0]`, so the call crossed the other way; LG-5
+/// files it into `app`, the first inner module.
 const GENERIC_OUTER_FIRST_MIRROR: &str = "#[ring(outer)]\nmodule tool;\n\
     fn dummy() -> i64 { return 0; }\n\
     module app;\n\
@@ -137,8 +145,8 @@ const GENERIC_OUTER_FIRST_MIRROR: &str = "#[ring(outer)]\nmodule tool;\n\
     pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 { return ident(42); }\n";
 
 /// ROUND 2 control: the SAME program as `GENERIC_INNER_FIRST` with the generic's module
-/// declared first, so `modules[0]` is the definer and the instance lands in its own ring. This
-/// is the workaround the R007 hint names, and it must keep compiling.
+/// declared first, so `modules[0]` is the definer and the instance lands in its own ring under
+/// either filing rule. This was the workaround the R007 hint named; it must keep compiling.
 const GENERIC_DEFINER_FIRST: &str = "#[ring(outer)]\nmodule tool;\n\
     fn ident<T>(x: T) -> T { return x; }\n\
     pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 { return ident(42); }\n\
@@ -671,39 +679,82 @@ fn error_codes(src: &str) -> BTreeSet<String> {
 /// The defect round 1 missed: the existing cross-ring test hand-rewrote an AIR `Call`, so the
 /// only shape it covered was one no source could produce. These two programs are SOURCE, they
 /// pass every source-level checker (R004 included: both calls are same-module), and `main`
-/// compiles them into a misdirected artifact. The gate must reject them with R007 in BOTH
-/// layouts — the inner-first one and its outer-first mirror.
+/// compiled them into a misdirected artifact; round 2 refused both with R007. LG-5 (#768):
+/// the instance is filed into the first module of its definer's ring, so in BOTH layouts —
+/// the inner-first one and its outer-first mirror — the program compiles, emits both modules,
+/// places the instance in its caller's ring, and the call-index and table-slot checkers find
+/// nothing misdirected in either module.
 #[test]
-fn a_generic_across_the_ring_boundary_is_rejected_in_both_layouts() {
+fn a_generic_is_emitted_into_its_definers_ring_in_both_layouts() {
     for (label, src) in [
         ("inner module first", GENERIC_INNER_FIRST),
         ("outer module first (mirror)", GENERIC_OUTER_FIRST_MIRROR),
     ] {
         assert_eq!(
             error_codes(src),
-            BTreeSet::from(["R007".to_string()]),
-            "{label}: a generic filed in the other ring must be exactly R007"
+            BTreeSet::new(),
+            "{label}: a same-ring generic call compiles whatever sorts first"
         );
+        let compilation = compile(src);
+        let outer = compilation
+            .wasm_outer
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: the fixture is a two-ring program"));
+        let caller_ring = compilation
+            .air
+            .functions
+            .iter()
+            .find(|f| f.name.ends_with("::tool_main"))
+            .expect("tool_main is lowered")
+            .ring;
+        let instance = compilation
+            .air
+            .functions
+            .iter()
+            .find(|f| f.name.contains("::ident__"))
+            .expect("the monomorphized instance is lowered");
+        assert_eq!(
+            instance.ring, caller_ring,
+            "{label}: the instance is emitted in its definer's ring, which is its caller's"
+        );
+        for (ring, module) in [
+            (Ring::Inner, compilation.wasm_inner.as_slice()),
+            (Ring::Outer, outer.as_slice()),
+        ] {
+            assert_eq!(
+                misdirected_calls(module, &compilation.air, ring),
+                Vec::new(),
+                "{label}: every direct call in the {ring:?} module names its callee"
+            );
+            assert_eq!(
+                misplaced_table_slots(module, &compilation.air, ring),
+                Vec::new(),
+                "{label}: every table slot in the {ring:?} module holds its own function"
+            );
+        }
     }
 }
 
-/// The diagnostic must be reachable through the ordinary pipeline, not only through the
-/// standalone gate: `compile_module` must RETURN it rather than panic. A panic would be caught
-/// by the harness as a test failure anyway, but this states the property the reviewer's
-/// finding was about — `check`/`forge` on a program `main` compiles must not ICE.
+/// The ordinary pipeline must neither panic nor refuse the generic shape: `compile_module`
+/// returns `Ok` in both layouts. A panic would be caught by the harness as a test failure
+/// anyway, but this states the property the round-2 reviewer's finding was about —
+/// `check`/`forge` on a program `main` compiles must not ICE — and that the R007 refusal round
+/// 2 pinned here is gone.
 #[test]
-fn the_generic_shape_returns_a_diagnostic_instead_of_panicking() {
+fn the_generic_shape_compiles_without_panicking_in_both_layouts() {
     for src in [GENERIC_INNER_FIRST, GENERIC_OUTER_FIRST_MIRROR] {
         let outcome = catch_unwind(AssertUnwindSafe(|| compile_module(src)));
         let result = outcome.expect("compilation must not panic on a legal source program");
-        let err = result.expect_err("the gate rejects this program");
-        assert_eq!(err.diagnostics().len(), 1, "one call, one diagnostic");
-        let diagnostic = &err.diagnostics()[0];
-        assert_eq!(diagnostic.code().as_str(), "R007");
-        assert!(
-            diagnostic.span().is_some(),
-            "R007 must anchor in source, not float"
-        );
+        let compilation = result.unwrap_or_else(|err| {
+            panic!(
+                "a same-ring generic call must compile in either layout, got {:?}",
+                err.diagnostics()
+                    .iter()
+                    .map(|d| d.code().as_str().to_string())
+                    .collect::<Vec<_>>()
+            )
+        });
+        assert!(compilation.wasm_outer.is_some(), "the fixture is two-ring");
     }
 }
 
@@ -744,6 +795,8 @@ fn the_gate_is_silent_on_two_ring_programs_that_are_placed_correctly() {
         ("INNER_CALLS_INNER_FIRST", INNER_CALLS_INNER_FIRST),
         ("COLLISION", COLLISION),
         ("GENERIC_DEFINER_FIRST", GENERIC_DEFINER_FIRST),
+        ("GENERIC_INNER_FIRST", GENERIC_INNER_FIRST),
+        ("GENERIC_OUTER_FIRST_MIRROR", GENERIC_OUTER_FIRST_MIRROR),
     ] {
         assert_eq!(
             error_codes(src),

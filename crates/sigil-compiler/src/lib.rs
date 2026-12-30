@@ -21,6 +21,7 @@ pub mod effect_desugar;
 pub mod formal;
 pub mod formal_v9;
 pub mod fuel;
+pub mod functional;
 pub mod lexer;
 pub mod memory;
 pub mod name_resolution;
@@ -28,6 +29,7 @@ pub mod ownership;
 #[cfg(feature = "json")]
 pub mod package;
 pub mod parser;
+pub mod refinement_decide;
 pub mod registries;
 pub mod ring_check;
 pub mod slot_escape;
@@ -69,7 +71,8 @@ pub use compiler::{
     compile_library_project_with_context, compile_module, compile_module_with_context,
     compile_named_module, compile_named_module_with_context, compile_named_module_with_options,
     compile_project, compile_project_with_context, compile_tool, compile_tool_with_context,
-    compile_tool_with_limits, compile_tool_with_limits_and_context,
+    compile_tool_with_limits, compile_tool_with_limits_and_context, tool_entry_capabilities,
+    tool_entry_label_violation,
 };
 pub use compiler_context::{CompilerContext, CompilerContextError};
 pub use diagnostics::{CompileError, Diagnostic, DiagnosticCode, Severity, codes, registry};

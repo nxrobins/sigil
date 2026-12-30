@@ -26,7 +26,9 @@ fragment guard constrain the effective logic.
 AIR capability verification owns one solver per program and isolates each
 function with `push`/`pop`. It measures cumulative solver consumption and emits
 `C004` when the program budget is exceeded. Refinement discharge owns one
-solver per query and uses the verdict cache described in `z3_cache.rs`.
+solver per query. Ordinary compilation uses the verdict cache described
+in [`z3_cache.rs`](../crates/sigil-compiler/src/z3_cache.rs). The functional
+observer bypasses both cache layers for every query family.
 
 `SatResult::Unknown` is never interpreted as proof. Capability queries emit
 `C004`; refinement queries return a timeout verdict that becomes the relevant
@@ -49,7 +51,7 @@ guard immediately before `Solver::check`.
 four. `every_solver_check_has_theory_comment` requires each dispatch to carry a
 nearby `// theory:` annotation.
 
-Refinement checks are separate from this count. They use the cached
+Refinement checks are separate from this count. Fresh evaluations use the
 `z3_cache::fresh_check` chokepoint and are inventoried in section 6a.
 
 ## 3. Operation and sort inventory
@@ -146,6 +148,8 @@ Production check routing is also source-fenced:
 
 - Cached refinement checks run the guard before lookup and again inside
   `z3_cache::fresh_check` on a real solve.
+- Functional observations run both guard checks and always take the fresh
+  path, including when the solver must extract a counterexample.
 - AIR capability checks run the guard inside `check_direct` immediately before
   the real solve and intentionally bypass the cache.
 - An unguarded production `.check()` fails `z3_guard_fences`.

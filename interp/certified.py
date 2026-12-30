@@ -20,8 +20,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 
 # PIN_WITH_DRIVER_SRC_SHA256, from pipeline_differential.rs and seed/PROVENANCE.md.
-PIN_WITH_DRIVER_SRC_SHA256 = "2a0acecaff3357b5e1066a74185dda97800a3a469c5317b66e2852db81411b46"
-PIN_WITH_DRIVER_SRC_CHARS = 1_151_054
+PIN_WITH_DRIVER_SRC_SHA256 = "93c6631cb1fc49174b390c405e319cb2eb68832b7fa234dc0ff7994cc7918ed3"
+PIN_WITH_DRIVER_SRC_CHARS = 1_680_487
 
 # `boot_tool` composes these in this order, each with its `module X;` header stripped.
 BOOT_MODULES = [

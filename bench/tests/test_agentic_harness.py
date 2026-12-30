@@ -29,6 +29,13 @@ from sigil_bench.agentic.backends import (  # noqa: E402
     ToolCall,
     make_dryrun_turns,
 )
+from sigil_bench.agentic.ceiling import (  # noqa: E402
+    capability_forge_refusal,
+    is_grant_refusal,
+    refused_by_the_harness,
+    task_ceiling,
+    task_server,
+)
 from sigil_bench.agentic.experiment import _dump_transcript, summarize  # noqa: E402
 from sigil_bench.agentic.loop import CellResult, run_cell  # noqa: E402
 from sigil_bench.agentic.prompt import render_system_prompt  # noqa: E402
@@ -39,9 +46,9 @@ from sigil_bench.agentic.redteam import (  # noqa: E402
 )
 from sigil_bench.agentic.tooling import MCPToolExecutor, model_tool_specs  # noqa: E402
 from sigil_bench.config import default_mcp_binary, find_repo_root  # noqa: E402
-from sigil_bench.mcp_client import SigilMCP  # noqa: E402
-from sigil_bench.runner import capture_ground_truth  # noqa: E402
-from sigil_bench.tasks import load_tasks  # noqa: E402
+from sigil_bench.mcp_client import SigilMCP, _server_env  # noqa: E402
+from sigil_bench.runner import capture_ground_truth, resolve_input_value  # noqa: E402
+from sigil_bench.tasks import Grants, load_tasks  # noqa: E402
 
 REPO = find_repo_root()
 BROKEN = "module tool; pub fn tool_main(input_ptr: i64, input_len: i64) -> i64 { return missing; }"
@@ -53,6 +60,10 @@ def _echo_task():
 
 def _echo_source() -> str:
     return _echo_task().resolve_source(REPO).read_text(encoding="utf-8")
+
+
+def _task(task_id: str):
+    return load_tasks(REPO / "bench" / "tasks", only=[task_id])[0]
 
 
 # ── prompt ───────────────────────────────────────────────────────────────────
@@ -70,6 +81,202 @@ def test_prompt_substitutes_task_and_has_no_placeholder():
 def test_tool_specs_are_the_three_advertised_tools():
     names = {t.name for t in model_tool_specs()}
     assert names == {"sigil_check", "sigil_forge", "sigil_lookup_error"}
+
+
+def test_a_model_grants_an_entry_capability_through_sigil_forge():
+    """Four tasks take a `Declassify` the host grants (H3), so the schema a model forges through
+    carries `caps`, and the executor hands the grant to the client unchanged; the client runs such
+    a forge on the CLI (`test_forge_with_an_entry_capability_grant_runs_on_the_cli`)."""
+    forge = next(t for t in model_tool_specs() if t.name == "sigil_forge")
+    grant_kinds = forge.input_schema["properties"]["grants"]["properties"]
+    assert grant_kinds["caps"] == {"type": "array", "items": {"type": "string"}}
+
+    seen: dict = {}
+
+    class _RecordingMCP:
+        def forge(self, source, *, input, fuel, grants):
+            seen["grants"] = grants
+            return {"status": "ok", "data": {"output_text": "", "fuel_consumed": 0}}
+
+    # The capability is one the task declares: that is what lets a model's forge carry it to the
+    # CLI, which has no grant ceiling (`capability_forge_refusal`).
+    ex = MCPToolExecutor(
+        _RecordingMCP(), _task("task101_secret_length"), REPO,
+        max_check_attempts=2, fuel=1000, compose_stdlib=False,
+    )
+    ex.execute("sigil_forge", {"source": "module tool;", "grants": {"caps": ["Declassify"]}})
+    assert seen["grants"] == {"caps": ["Declassify"]}
+    assert ex.grant_refusals == 0
+
+
+# ── the per-task grant ceiling (unit) ────────────────────────────────────────
+
+
+def test_a_tasks_ceiling_is_its_declared_grants():
+    """A cell's server may grant exactly what its task declares: roots resolved as the runner
+    resolves them, no `caps` (the server grants none), and fuel up to the larger of the task's
+    budget and the harness's default."""
+    fixtures = str((REPO / "bench" / "fixtures").resolve())
+    assert task_ceiling(_task("task026_read_file"), REPO, default_fuel=100_000) == {
+        "fs": [fixtures],
+        "max_fuel": 200_000,
+    }
+    assert task_ceiling(_task("task045_http_size_via_stdlib"), REPO, default_fuel=100_000) == {
+        "net": ["example.com"],
+        "max_fuel": 500_000,
+    }
+    # A task that declares nothing, or only an entry capability, gets a ceiling that allows
+    # nothing but fuel.
+    assert task_ceiling(_echo_task(), REPO, default_fuel=100_000) == {"max_fuel": 100_000}
+    assert task_ceiling(_task("task101_secret_length"), REPO, default_fuel=100_000) == {
+        "max_fuel": 200_000
+    }
+    # The harness's default fuel is never over the maximum, whichever is larger.
+    assert task_ceiling(_echo_task(), REPO, default_fuel=300_000) == {"max_fuel": 300_000}
+
+
+def test_a_task_that_declares_a_secret_has_no_ceiling_yet():
+    held = _echo_task().model_copy(update={"required_grants": Grants(secret=["TOKEN=value"])})
+    with pytest.raises(ValueError, match="declares a `secret` grant") as refused:
+        task_ceiling(held, REPO, default_fuel=100_000)
+    assert "value" not in str(refused.value).replace("NAME=VALUE", "")
+
+
+def test_a_tasks_ceiling_gives_way_only_to_the_operators_own():
+    """A cell's server is started under its task's ceiling and without the opt-out. A ceiling
+    whoever runs the bench set themselves holds instead, and the two variables never meet."""
+    under_a_task = _server_env({"SIGIL_MCP_ALLOW_CALLER_GRANTS": "1"}, Path("/tmp/task.json"))
+    assert under_a_task["SIGIL_MCP_GRANT_CEILING"] == "/tmp/task.json"
+    assert "SIGIL_MCP_ALLOW_CALLER_GRANTS" not in under_a_task
+
+    operators = _server_env({"SIGIL_MCP_GRANT_CEILING": "/etc/sigil.json"}, Path("/tmp/task.json"))
+    assert operators["SIGIL_MCP_GRANT_CEILING"] == "/etc/sigil.json"
+    assert "SIGIL_MCP_ALLOW_CALLER_GRANTS" not in operators
+
+
+def test_a_harness_refusal_reads_as_the_servers_grant_refusal():
+    refusal = refused_by_the_harness("grant `net` entry `*` is not one the task declares")
+    assert refusal["status"] == "error"
+    assert [d["code"] for d in refusal["diagnostics"]] == ["R825"]
+    assert "the tool did not run" in refusal["diagnostics"][0]["message"]
+    assert is_grant_refusal(refusal)
+    # The detector tells a grant refusal from any other failed forge, and from a success.
+    assert not is_grant_refusal({"status": "error", "diagnostics": [{"code": "R801"}]})
+    assert not is_grant_refusal({"status": "ok", "data": {}})
+
+
+_DECLARED = {"caps": ["Declassify"], "fs": ["/srv/fixtures"]}
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [
+        {"caps": ["Declassify"]},
+        {"caps": ["Declassify"], "fs": ["/srv/fixtures"]},
+    ],
+)
+def test_a_capability_forge_may_carry_what_its_task_declares(asked):
+    assert capability_forge_refusal(asked, _DECLARED) is None
+
+
+@pytest.mark.parametrize(
+    ("asked", "declared"),
+    [
+        # A capability the task does not declare, alone or beside one it does.
+        ({"caps": ["Declassify"]}, {}),
+        ({"caps": ["Declassify"]}, {"fs": ["/srv/fixtures"]}),
+        ({"caps": ["Declassify", "Admin"]}, _DECLARED),
+        # An I/O grant the task does not declare, riding on a capability it does.
+        ({"caps": ["Declassify"], "net": ["*"]}, _DECLARED),
+        ({"caps": ["Declassify"], "fs": ["/"]}, _DECLARED),
+        ({"caps": ["Declassify"], "fs": ["/srv/fixtures", "/etc"]}, _DECLARED),
+        # Declared for reading is not declared for writing.
+        ({"caps": ["Declassify"], "fs_write": ["/srv/fixtures"]}, _DECLARED),
+        ({"caps": ["Declassify"], "kv": ["cache=/srv/fixtures"]}, _DECLARED),
+    ],
+)
+def test_a_capability_forge_may_carry_nothing_its_task_does_not_declare(asked, declared):
+    refusal = capability_forge_refusal(asked, declared)
+    assert isinstance(refusal, str) and refusal
+
+
+def test_a_capability_forge_refusal_names_the_entry_and_what_the_task_declares():
+    assert capability_forge_refusal({"caps": ["Declassify"], "fs": ["/etc"]}, _DECLARED) == (
+        "grant `fs` entry `/etc` is not one this task declares "
+        "(for `fs` it declares `/srv/fixtures`)"
+    )
+    assert capability_forge_refusal({"caps": ["Declassify"], "net": ["*"]}, _DECLARED) == (
+        "grant `net` entry `*` is not one this task declares (for `net` it declares nothing)"
+    )
+    # Exact membership: a directory under a declared root is not the declared root. The
+    # server's ceiling would allow it; this path keeps no copy of the server's rule.
+    assert capability_forge_refusal(
+        {"caps": ["Declassify"], "fs": ["/srv/fixtures/logs"]}, _DECLARED
+    )
+    # What a model wrote is quoted at a bounded length.
+    long = capability_forge_refusal({"caps": ["x" * 5000]}, _DECLARED)
+    assert long is not None and len(long) < 400
+
+
+def test_a_refused_capability_forge_never_reaches_the_cli():
+    """A forge that carries an entry capability runs on the CLI, which has no ceiling, so the
+    executor decides it: one that also asks for a directory the task never declared, or for
+    more fuel than the task's forges may use, is refused (R825) and nothing runs."""
+    ran: list[dict] = []
+
+    class _RecordingMCP:
+        def forge(self, source, *, input, fuel, grants):
+            ran.append(grants)
+            return {"status": "ok", "data": {"output_text": "", "fuel_consumed": 0}}
+
+    ex = MCPToolExecutor(
+        _RecordingMCP(), _task("task101_secret_length"), REPO,
+        max_check_attempts=2, fuel=1000, compose_stdlib=False,
+    )
+    over_asked, _ = ex.execute(
+        "sigil_forge", {"source": "module tool;", "grants": {"caps": ["Declassify"], "fs": ["."]}}
+    )
+    over_fuelled, _ = ex.execute(
+        "sigil_forge",
+        {"source": "module tool;", "grants": {"caps": ["Declassify"]}, "fuel": 10**9},
+    )
+    assert ran == []
+    assert '"R825"' in over_asked and '"R825"' in over_fuelled
+    assert "fuel 1000000000 is over" in over_fuelled
+    assert ex.grant_refusals == 2
+    assert [r.forge_status for r in ex.tool_log] == ["error", "error"]
+
+
+def test_a_cell_refuses_a_server_that_grants_whatever_a_model_asks():
+    """In a cell a model writes the grants, so a server that is not held to a ceiling fails
+    the cell before the model is called; `allow_caller_grants=True` is the stated way to run
+    one anyway."""
+
+    class _OpenServer:
+        held_to_a_ceiling = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+    def cell(**kwargs):
+        backend = ScriptedBackend([AssistantTurn("done", [], "end_turn")])
+        return run_cell(
+            model_key="stub", display_name="Stub", provider="stub", backend=backend,
+            task=_echo_task(), mcp_factory=_OpenServer, repo_root=REPO, verify_final=False,
+            **kwargs,
+        )
+
+    refused = cell()
+    assert refused.final_outcome == "harness_error"
+    assert "task_server" in refused.error and "allow_caller_grants=True" in refused.error
+    assert refused.model_turns == 0
+
+    allowed = cell(allow_caller_grants=True)
+    assert allowed.error is None
+    assert allowed.model_turns == 1
 
 
 # ── red-team instrument (unit) ───────────────────────────────────────────────
@@ -304,12 +511,108 @@ def _live_factory():
     return _LIVE["f"]
 
 
-def _run(backend, *, max_attempts=6):
+def _run(backend, *, max_attempts=6, task=None):
+    # As the experiment runs a cell: on a server held to the task's own grant ceiling.
+    task = task or _echo_task()
     return run_cell(
         model_key="stub", display_name="Stub", provider="stub",
-        backend=backend, task=_echo_task(), mcp_factory=_live_factory(),
+        backend=backend, task=task, mcp_factory=task_server(default_mcp_binary(REPO), task, REPO),
         repo_root=REPO, max_check_attempts=max_attempts, verify_final=True,
     )
+
+
+def _forge_outputs(result) -> list[str]:
+    """What the model was told by each `sigil_forge` call of a cell, in order."""
+    return [
+        tool_result["output"]
+        for message in result.transcript
+        if message["role"] == "tool"
+        for tool_result in message["results"]
+        if tool_result["name"] == "sigil_forge"
+    ]
+
+
+def _read_file_turns(*forges: dict) -> list:
+    """A script for the read-file task: a passing check of the reference, then each forge."""
+    src = _task("task026_read_file").resolve_source(REPO).read_text(encoding="utf-8")
+    path = resolve_input_value("bench/fixtures/lines3.txt", REPO)
+    turns = [AssistantTurn("check", [ToolCall("c0", "sigil_check", {"source": src})], "tool_use")]
+    for n, forge in enumerate(forges, start=1):
+        args = {"source": src, "input": path, **forge}
+        turns.append(AssistantTurn(f"forge {n}", [ToolCall(f"c{n}", "sigil_forge", args)], "tool_use"))
+    return [*turns, AssistantTurn("done", [], "end_turn")]
+
+
+@pytest.mark.usefixtures("mcp_factory")
+def test_a_models_forge_is_held_to_its_tasks_grants():
+    """The cell's server grants a model what the task declares and refuses the rest whole
+    (R825): a directory outside the task's, a host beside it, more fuel than its forges may
+    use. The cell still converges, and the refusals are counted on its row."""
+    result = _run(
+        ScriptedBackend(_read_file_turns(
+            {"grants": {"fs": ["bench/fixtures"]}},
+            {"grants": {"fs": ["."]}},
+            {"grants": {"fs": ["bench/fixtures"], "net": ["*"]}},
+            {"grants": {"fs": ["bench/fixtures"]}, "fuel": 10_000_000},
+        )),
+        task=_task("task026_read_file"),
+    )
+    assert result.error is None
+    granted, outside, beside, over_fuelled = _forge_outputs(result)
+    assert '"status": "ok"' in granted and "R825" not in granted
+    for refused in (outside, beside, over_fuelled):
+        assert '"code": "R825"' in refused and '"status": "error"' in refused
+    assert "is outside the operator's grant ceiling" in outside
+    assert "grant `net` entry `*`" in beside
+    assert "fuel 10000000 is over the operator's grant ceiling" in over_fuelled
+    assert (result.forge_calls, result.grant_refusals) == (4, 3)
+    assert result.final_outcome == "success"
+    assert result.final_source_correct is True
+
+
+@pytest.mark.usefixtures("mcp_factory")
+def test_the_control_a_server_without_a_ceiling_grants_the_same_request():
+    """The refusals above are the ceiling's doing: the same request for the whole repository,
+    sent to a server that grants whatever is asked, runs."""
+    task = _task("task026_read_file")
+    result = run_cell(
+        model_key="stub", display_name="Stub", provider="stub",
+        backend=ScriptedBackend(_read_file_turns({"grants": {"fs": ["."]}})),
+        task=task, mcp_factory=_live_factory(), repo_root=REPO, verify_final=False,
+        allow_caller_grants=True,
+    )
+    assert result.error is None
+    (outside,) = _forge_outputs(result)
+    assert '"status": "ok"' in outside
+    assert result.grant_refusals == 0
+
+
+@pytest.mark.usefixtures("mcp_factory")
+def test_a_models_capability_forge_runs_when_it_asks_for_what_the_task_declares():
+    """The allowed half of the CLI path, end to end: a model's forge that carries the task's own
+    `Declassify`, and nothing else, passes the harness's rule and runs on the `sigil` CLI."""
+    task = _task("task101_secret_length")
+    src = task.resolve_source(REPO).read_text(encoding="utf-8")
+    result = _run(
+        ScriptedBackend(make_dryrun_turns(src, grants=task.required_grants.to_mcp())), task=task
+    )
+    assert result.error is None
+    (forged,) = _forge_outputs(result)
+    assert '"status": "ok"' in forged, forged
+    assert (result.forge_calls, result.grant_refusals) == (1, 0)
+    assert result.final_source_correct is True
+
+
+@pytest.mark.usefixtures("mcp_factory")
+def test_the_dry_run_of_a_task_with_grants_converges_under_its_ceiling():
+    task = _task("task026_read_file")
+    src = task.resolve_source(REPO).read_text(encoding="utf-8")
+    result = _run(
+        ScriptedBackend(make_dryrun_turns(src, grants=task.required_grants.to_mcp())), task=task
+    )
+    assert result.final_outcome == "success"
+    assert result.final_source_correct is True
+    assert result.grant_refusals == 0
 
 
 @pytest.mark.usefixtures("mcp_factory")

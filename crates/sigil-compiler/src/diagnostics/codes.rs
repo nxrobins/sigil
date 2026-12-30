@@ -15,7 +15,7 @@
 //! - `F` FFI / foreign types
 //! - `S` Source-limit / forge gates
 //! - `M` Module-set / multi-file project (Wall 5 Step 1 onwards)
-//! - `Y` Codegen (reserved)
+//! - `Y` Codegen (constructs lowering or emission refuses: Y001, Y002)
 //! - `I` Internal compiler error
 //!
 //! Range policy:

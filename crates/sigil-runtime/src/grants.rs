@@ -9,6 +9,7 @@
 //! checks (linear scan today). Tools requiring more grants must be
 //! decomposed.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Hard cap on entries per grant category. Per I26 / AP22 — adversarial
@@ -39,7 +40,9 @@ pub struct NetGrant {
 /// for the same root is required to enable writes.
 #[derive(Debug, Clone)]
 pub struct FsGrant {
-    /// The canonical root directory that read access is granted to.
+    /// The canonical root directory that read access is granted to. It must
+    /// be absolute: `IoGrants::validate` refuses an empty or relative root,
+    /// and such a root allows nothing.
     pub root: PathBuf,
 }
 
@@ -47,7 +50,8 @@ pub struct FsGrant {
 /// Separate from `FsGrant` (read) so granters can scope independently.
 #[derive(Debug, Clone)]
 pub struct FsWriteGrant {
-    /// The canonical root directory that write access is granted to.
+    /// The canonical root directory that write access is granted to. It must
+    /// be absolute, as `FsGrant::root`.
     pub root: PathBuf,
 }
 
@@ -172,6 +176,21 @@ pub enum Z3Grant {
     Solve,
 }
 
+/// A capability TYPE the host grants to the tool's entry, by the name the entry
+/// declares it under (`sigil_compiler::tool_entry_capabilities`), for every
+/// parameter of that type after the entry's two inputs. The forge has no
+/// capability table, so the handle the entry receives is inert; what the grant
+/// means is that the host agreed to what the capability authorizes — for a
+/// `Declassify`, that the tool lowers a secret to its output. Grants are
+/// matched to the entry's capability types by name in both directions
+/// (`IoGrants::entry_caps_mismatch`), never by count: the forge refuses an entry
+/// that takes a type no grant names, or a grant for a type it does not take
+/// (R822).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapGrant {
+    pub type_name: String,
+}
+
 /// The set of I/O grants for an ephemeral tool execution.
 ///
 /// Phase 5a-2: gains `fs_write`, `time`, `random` categories. Time and
@@ -195,6 +214,17 @@ pub struct IoGrants {
     /// Named secrets the host holds. Gate `http_post_secret` placeholder
     /// substitution. Empty = fail-closed: every `{{secret:NAME}}` denied.
     pub secret: Vec<SecretGrant>,
+    /// Capability types granted to the entry's parameters after its two inputs,
+    /// by name; a type the entry takes twice needs one grant. Empty =
+    /// fail-closed: an entry that takes any capability is refused
+    /// (`ToolError::EntryCapsUngranted`). The runtime compares these names with
+    /// the types the host states the entry takes
+    /// (`execute_ephemeral_with_entry_caps`); a host that states none
+    /// (`execute_ephemeral`) runs no entry that takes a capability. Until
+    /// 2026-10-29 every such parameter received the input length as its handle,
+    /// granted by nobody, and until 2026-11-10 only the number of grants was
+    /// compared (HB-01).
+    pub caps: Vec<CapGrant>,
 }
 
 /// Validation error from `IoGrants::validate()`. Carries the offending
@@ -209,12 +239,28 @@ pub struct GrantValidationError {
 
 impl std::fmt::Display for GrantValidationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A `<kind>_root` category is a root refusal, not a count: `len` is the index of the
+        // grant whose root is empty or relative (`IoGrants::validate`).
+        if let Some(kind) = self.category.strip_suffix("_root") {
+            return write!(
+                f,
+                "grant category `{kind}` entry {} names a root that is empty or not an absolute path; a grant root must be an absolute, canonical directory",
+                self.len
+            );
+        }
         write!(
             f,
             "grant category `{}` has {} entries; maximum is {}",
             self.category, self.len, self.max
         )
     }
+}
+
+/// Whether a grant's root can scope anything: only an absolute path can. The empty path is a
+/// prefix of every path (`Path::starts_with`), and a relative one resolves against whatever
+/// directory the host process runs in, so neither is ever used as a grant root (HB-03).
+fn usable_root(root: &Path) -> bool {
+    root.is_absolute()
 }
 
 impl std::error::Error for GrantValidationError {}
@@ -244,6 +290,7 @@ impl IoGrants {
             ("random", self.random.len()),
             ("z3", self.z3.len()),
             ("secret", self.secret.len()),
+            ("caps", self.caps.len()),
         ] {
             if len > MAX_GRANTS_PER_CATEGORY {
                 return Err(GrantValidationError {
@@ -265,38 +312,74 @@ impl IoGrants {
                 max: 0,
             });
         }
+        // Reject a grant root that is empty or relative, in every category that names a
+        // directory, before any shim runs. Fails closed: such a root is never a scope. Until
+        // 2026-11-10 a root kept raw when it failed to canonicalize reached the prefix test, and
+        // `--fs ""` granted the whole filesystem (HB-03).
+        for (category, roots) in [
+            (
+                "fs_root",
+                self.fs.iter().map(|g| g.root.as_path()).collect::<Vec<_>>(),
+            ),
+            (
+                "fs_write_root",
+                self.fs_write.iter().map(|g| g.root.as_path()).collect(),
+            ),
+            (
+                "kv_root",
+                self.kv.iter().map(|g| g.root.as_path()).collect(),
+            ),
+            (
+                "kv_write_root",
+                self.kv_write.iter().map(|g| g.root.as_path()).collect(),
+            ),
+        ] {
+            if let Some(index) = roots.iter().position(|root| !usable_root(root)) {
+                return Err(GrantValidationError {
+                    category,
+                    len: index,
+                    max: 0,
+                });
+            }
+        }
         Ok(())
     }
 
-    /// Check whether reading the given canonical path is allowed by any `FsGrant`.
+    /// Check whether reading the given canonical path is allowed by any `FsGrant`. A grant whose
+    /// root is not absolute allows nothing (fail closed; `validate` refuses it outright).
     pub fn fs_read_allowed(&self, path: &Path) -> bool {
-        self.fs.iter().any(|grant| path.starts_with(&grant.root))
+        self.fs
+            .iter()
+            .any(|grant| usable_root(&grant.root) && path.starts_with(&grant.root))
     }
 
     /// Check whether writing to the given canonical path is allowed by any
-    /// `FsWriteGrant`. Phase 5a-2.
+    /// `FsWriteGrant`. Phase 5a-2. A grant whose root is not absolute allows
+    /// nothing (fail closed; `validate` refuses it outright).
     pub fn fs_write_allowed(&self, path: &Path) -> bool {
         self.fs_write
             .iter()
-            .any(|grant| path.starts_with(&grant.root))
+            .any(|grant| usable_root(&grant.root) && path.starts_with(&grant.root))
     }
 
     /// Resolve the storage root for READING `namespace`, if granted.
     /// First matching grant wins; `None` = fail closed (the shim
-    /// returns -403 without touching the filesystem).
+    /// returns -403 without touching the filesystem). A grant whose root
+    /// is not absolute is never used.
     pub fn kv_read_root(&self, namespace: &str) -> Option<&Path> {
         self.kv
             .iter()
-            .find(|g| g.namespace == namespace)
+            .find(|g| g.namespace == namespace && usable_root(&g.root))
             .map(|g| g.root.as_path())
     }
 
     /// Resolve the storage root for WRITING `namespace`, if granted.
-    /// Covers both `kv_put` and `kv_delete`.
+    /// Covers both `kv_put` and `kv_delete`. A grant whose root is not
+    /// absolute is never used.
     pub fn kv_write_root(&self, namespace: &str) -> Option<&Path> {
         self.kv_write
             .iter()
-            .find(|g| g.namespace == namespace)
+            .find(|g| g.namespace == namespace && usable_root(&g.root))
             .map(|g| g.root.as_path())
     }
 
@@ -364,6 +447,49 @@ impl IoGrants {
     pub fn z3_allowed(&self) -> bool {
         !self.z3.is_empty()
     }
+
+    /// Compare, by TYPE NAME and in both directions, the capability types an entry takes past
+    /// its two inputs (`declared`, as `sigil_compiler::tool_entry_capabilities` lists them) with
+    /// the types `caps` grants: the comparison `sigil forge` makes between the entry and its
+    /// `--grant-cap` flags (R822), made again by the runtime against the entry it calls. A type
+    /// the entry takes twice needs one grant, and a grant never stands in for a type it does not
+    /// name, whatever the counts. `None` when the two sets agree. Until 2026-11-10 the runtime
+    /// compared only the number of grants with the number of capability parameters, so a grant
+    /// of any type filled any capability parameter (HB-01).
+    pub fn entry_caps_mismatch(&self, declared: &[String]) -> Option<EntryCapsMismatch> {
+        let declared: BTreeSet<&str> = declared.iter().map(String::as_str).collect();
+        let granted: BTreeSet<&str> = self
+            .caps
+            .iter()
+            .map(|grant| grant.type_name.as_str())
+            .collect();
+        let ungranted: Vec<String> = declared
+            .difference(&granted)
+            .map(|name| (*name).to_owned())
+            .collect();
+        let unrequested: Vec<String> = granted
+            .difference(&declared)
+            .map(|name| (*name).to_owned())
+            .collect();
+        if ungranted.is_empty() && unrequested.is_empty() {
+            None
+        } else {
+            Some(EntryCapsMismatch {
+                ungranted,
+                unrequested,
+            })
+        }
+    }
+}
+
+/// How an entry's capability types and the host's grants disagree by name
+/// ([`IoGrants::entry_caps_mismatch`]). Each list is sorted and holds a name once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryCapsMismatch {
+    /// Types the entry takes that no grant names.
+    pub ungranted: Vec<String>,
+    /// Granted types the entry does not take.
+    pub unrequested: Vec<String>,
 }
 
 /// Simple wildcard pattern matching for host grants.
@@ -379,5 +505,187 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
         pattern == "*"
     } else {
         pattern == value
+    }
+}
+
+#[cfg(test)]
+mod grant_root_tests {
+    use std::path::PathBuf;
+
+    use super::{FsGrant, FsWriteGrant, IoGrants, KvGrant, KvWriteGrant};
+
+    /// A root that is absolute on every platform (`/data` is not absolute on Windows).
+    fn absolute_root() -> PathBuf {
+        std::env::temp_dir().join("sigil_grant_root_data")
+    }
+
+    fn fs_grants(root: &str) -> IoGrants {
+        IoGrants {
+            fs: vec![FsGrant {
+                root: PathBuf::from(root),
+            }],
+            fs_write: vec![FsWriteGrant {
+                root: PathBuf::from(root),
+            }],
+            ..IoGrants::none()
+        }
+    }
+
+    /// HB-03 (audit 2026-11-10): a filesystem grant whose root is empty or relative grants
+    /// nothing. `Path::starts_with("")` is true of every path, so until 2026-11-10 a root kept raw
+    /// when it failed to canonicalize — `sigil forge --fs ""` — granted the whole filesystem.
+    #[test]
+    fn an_empty_or_relative_fs_root_grants_nothing() {
+        let root = absolute_root();
+        let elsewhere = std::env::temp_dir()
+            .join("sigil_grant_root_elsewhere")
+            .join("a.txt");
+        for empty_or_relative in ["", "data", "."] {
+            let grants = fs_grants(empty_or_relative);
+            assert!(
+                !grants.fs_read_allowed(&elsewhere),
+                "read under {empty_or_relative:?}"
+            );
+            assert!(
+                !grants.fs_write_allowed(&elsewhere),
+                "write under {empty_or_relative:?}"
+            );
+        }
+        let absolute = fs_grants(root.to_str().expect("the temp dir is UTF-8"));
+        assert!(absolute.fs_read_allowed(&root.join("a.txt")));
+        assert!(absolute.fs_write_allowed(&root.join("a.txt")));
+        assert!(!absolute.fs_read_allowed(&elsewhere));
+    }
+
+    /// HB-03: a grant naming a directory by an empty or relative root is refused before any shim
+    /// runs, in every category that names one — a relative root would resolve against whatever
+    /// directory the host process happens to run in.
+    #[test]
+    fn validate_refuses_an_empty_or_relative_grant_root() {
+        for root in ["", "data"] {
+            let cases = [
+                (
+                    "fs_root",
+                    IoGrants {
+                        fs: vec![FsGrant {
+                            root: PathBuf::from(root),
+                        }],
+                        ..IoGrants::none()
+                    },
+                ),
+                (
+                    "fs_write_root",
+                    IoGrants {
+                        fs_write: vec![FsWriteGrant {
+                            root: PathBuf::from(root),
+                        }],
+                        ..IoGrants::none()
+                    },
+                ),
+                (
+                    "kv_root",
+                    IoGrants {
+                        kv: vec![KvGrant {
+                            namespace: "n".to_owned(),
+                            root: PathBuf::from(root),
+                        }],
+                        ..IoGrants::none()
+                    },
+                ),
+                (
+                    "kv_write_root",
+                    IoGrants {
+                        kv_write: vec![KvWriteGrant {
+                            namespace: "n".to_owned(),
+                            root: PathBuf::from(root),
+                        }],
+                        ..IoGrants::none()
+                    },
+                ),
+            ];
+            for (category, grants) in cases {
+                let err = grants
+                    .validate()
+                    .expect_err("an empty or relative root is refused");
+                assert_eq!(err.category, category, "root {root:?}");
+            }
+        }
+        let root = absolute_root();
+        assert_eq!(
+            fs_grants(root.to_str().expect("the temp dir is UTF-8")).validate(),
+            Ok(())
+        );
+    }
+}
+
+#[cfg(test)]
+mod entry_caps_tests {
+    use super::{CapGrant, EntryCapsMismatch, IoGrants};
+
+    fn granting(types: &[&str]) -> IoGrants {
+        IoGrants {
+            caps: types
+                .iter()
+                .map(|name| CapGrant {
+                    type_name: (*name).to_owned(),
+                })
+                .collect(),
+            ..IoGrants::none()
+        }
+    }
+
+    fn names(types: &[&str]) -> Vec<String> {
+        types.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// HB-01: an entry's capability types and the host's grants are compared by NAME, in both
+    /// directions. One grant of another type is no grant even though the counts agree — the
+    /// shape the audit measured, a `Harmless` grant filling a `Declassify` parameter.
+    #[test]
+    fn entry_caps_are_matched_by_type_name_in_both_directions() {
+        assert_eq!(
+            granting(&["Harmless"]).entry_caps_mismatch(&names(&["Declassify"])),
+            Some(EntryCapsMismatch {
+                ungranted: names(&["Declassify"]),
+                unrequested: names(&["Harmless"]),
+            }),
+            "equal counts, different names"
+        );
+        assert_eq!(
+            granting(&["Declassify"]).entry_caps_mismatch(&names(&["Declassify"])),
+            None
+        );
+        assert_eq!(
+            granting(&["Declassify"]).entry_caps_mismatch(&names(&["DeclassifyCT", "Declassify"])),
+            Some(EntryCapsMismatch {
+                ungranted: names(&["DeclassifyCT"]),
+                unrequested: Vec::new(),
+            }),
+            "an under-grant names what is missing"
+        );
+        assert_eq!(
+            granting(&["Declassify"]).entry_caps_mismatch(&[]),
+            Some(EntryCapsMismatch {
+                ungranted: Vec::new(),
+                unrequested: names(&["Declassify"]),
+            }),
+            "a grant for a type the entry does not take is refused too"
+        );
+        assert_eq!(IoGrants::none().entry_caps_mismatch(&[]), None);
+    }
+
+    /// A type taken by several parameters is one agreement: one grant covers it, and a repeated
+    /// grant changes nothing — as `sigil forge`'s `--grant-cap` gate, which compares type sets.
+    #[test]
+    fn a_type_taken_twice_needs_one_grant() {
+        let declared = names(&["DeclassifyCT", "Declassify", "DeclassifyCT"]);
+        assert_eq!(
+            granting(&["Declassify", "DeclassifyCT"]).entry_caps_mismatch(&declared),
+            None
+        );
+        assert_eq!(
+            granting(&["DeclassifyCT", "Declassify", "Declassify"]).entry_caps_mismatch(&declared),
+            None
+        );
     }
 }

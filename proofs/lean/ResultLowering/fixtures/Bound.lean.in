@@ -1,0 +1,34 @@
+import Guests
+import ResultOrigin.Audit
+open Fallible ResultOrigin
+set_option maxRecDepth 16384
+set_option maxHeartbeats 5000000
+def recordedCompiler := "sha256:6078926210b1848f7df436821a536c060c090941a014ecc8134f7c37728dfa7f"
+def libraryFirstOwner : List Nat := [0, 0, 1, 1438, 1486]
+theorem libraryFirst_bound :
+    accepts .libraryFirst recordedCompiler libraryFirstOwner libraryFirstNew libraryFirstNewGuest
+      (dependencies .libraryFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨libraryFirstNewGuest_literal, libraryFirst_checked.checked⟩⟩
+theorem libraryFirst_result (xs : Input) (h : xs.length ≤ 4096) (b m : Nat) :
+    ∃ t, ResultWasm.Simulation .libraryFirst .aligned xs b m t ∧
+      (∀ s, denote .libraryFirst libraryFirstNew s xs = some (encodeAnswer xs (typedRun xs))) ∧
+      ResultWasm.publish xs t (ResultWasm.pending .aligned xs b m) =
+        if (classify xs).credits ≤ b ∧ ResultLowering.need xs ≤ m then some (requested xs) else none :=
+  ResultOrigin.contract libraryFirst_bound xs h b m
+#print axioms libraryFirst_bound
+#print axioms libraryFirst_result
+def toolFirstOwner : List Nat := [1, 5, 6, 1438, 1486]
+theorem toolFirst_bound :
+    accepts .toolFirst recordedCompiler toolFirstOwner toolFirstNew toolFirstNewGuest
+      (dependencies .toolFirst .aligned) = true :=
+  Bool.and_eq_true_iff.mpr ⟨by decide +kernel,
+    Bool.and_eq_true_iff.mpr ⟨toolFirstNewGuest_literal, toolFirst_checked.checked⟩⟩
+theorem toolFirst_result (xs : Input) (h : xs.length ≤ 4096) (b m : Nat) :
+    ∃ t, ResultWasm.Simulation .toolFirst .aligned xs b m t ∧
+      (∀ s, denote .toolFirst toolFirstNew s xs = some (encodeAnswer xs (typedRun xs))) ∧
+      ResultWasm.publish xs t (ResultWasm.pending .aligned xs b m) =
+        if (classify xs).credits ≤ b ∧ ResultLowering.need xs ≤ m then some (requested xs) else none :=
+  ResultOrigin.contract toolFirst_bound xs h b m
+#print axioms toolFirst_bound
+#print axioms toolFirst_result

@@ -1,0 +1,7 @@
+#[ring(outer)] #[trusted] module tool;
+extern "C" fn fs_write(path: i32, n: i32, body: i32, count: i32) -> i64 ! { FFI, Unsafe };
+
+pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { FsIO, FFI, Unsafe } {
+    let code: i64 @Internal = fs_write(input_ptr, 8, input_ptr + 8, input_len - 8);
+    return code;
+}

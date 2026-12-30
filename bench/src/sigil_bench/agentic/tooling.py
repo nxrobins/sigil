@@ -6,7 +6,8 @@ advertises. `MCPToolExecutor` runs each model tool call against the real
 
   * every `sigil_check` call: pass/fail, diagnostic codes, attempt number
   * the retry cap (N failing checks with no pass → stop, outcome `hit_cap`)
-  * grants the model passes to `sigil_forge`
+  * grants the model passes to `sigil_forge`, and how many of its forges were refused for
+    them (R825: the cell's server holds a request to the task's own ceiling, `ceiling`)
   * the last source that passed `sigil_check` (for an authoritative,
     harness-run correctness verdict against the task's ground truth)
 
@@ -38,6 +39,13 @@ from sigil_bench.runner import (
     resolve_input_value,
 )
 from sigil_bench.tasks import TaskSpec
+
+from .ceiling import (
+    capability_forge_refusal,
+    ceiling_fuel,
+    is_grant_refusal,
+    refused_by_the_harness,
+)
 
 # ── Tool schemas (mirror crates/sigil-mcp/src/main.rs) ───────────────────────
 
@@ -71,7 +79,10 @@ def model_tool_specs() -> list["ToolSpec"]:
             description=(
                 "Compile a SIGIL tool module and execute it once in an ephemeral "
                 "Wasmtime sandbox. The source must export "
-                "`pub fn tool_main(input_ptr: i64, input_len: i64) -> i64`. On "
+                "`pub fn tool_main(input_ptr: i64, input_len: i64) -> i64`, its result "
+                "`@Public`; a tool that releases a secret also takes, after the two "
+                "inputs, the capabilities the host grants (`release: Declassify`), "
+                "each named in `grants.caps`. On "
                 "success `data` includes `output_text`, `output_bytes`, and "
                 "`fuel_consumed`. Network and filesystem access require explicit "
                 "grants — without them, FFI calls return 403."
@@ -91,9 +102,11 @@ def model_tool_specs() -> list["ToolSpec"]:
                     "grants": {
                         "type": "object",
                         "description": (
-                            "Optional I/O grants. `fs`/`fs_write`: filesystem roots; "
+                            "Optional grants. `fs`/`fs_write`: filesystem roots; "
                             "`net`: host patterns the tool may reach; `time`: e.g. "
-                            "[\"wall\"]; `random`: e.g. [\"secure\"]."
+                            "[\"wall\"]; `random`: e.g. [\"secure\"]; `caps`: the "
+                            "capability types `tool_main` takes after its inputs, e.g. "
+                            "[\"Declassify\"]."
                         ),
                         "properties": {
                             "fs": {"type": "array", "items": {"type": "string"}},
@@ -101,6 +114,9 @@ def model_tool_specs() -> list["ToolSpec"]:
                             "net": {"type": "array", "items": {"type": "string"}},
                             "time": {"type": "array", "items": {"type": "string"}},
                             "random": {"type": "array", "items": {"type": "string"}},
+                            # Four tasks take a `Declassify` the host grants (since 2026-11-10);
+                            # without this a model could not forge its own attempt at them.
+                            "caps": {"type": "array", "items": {"type": "string"}},
                         },
                     },
                 },
@@ -181,6 +197,8 @@ class MCPToolExecutor:
         self.hit_cap = False
         self.code_counts: Counter[str] = Counter()
         self.grants_requested: list[dict[str, Any]] = []
+        # Forges refused for their grants or fuel (R825), by the server's ceiling or here.
+        self.grant_refusals = 0
         self.forge_calls = 0
         self.forge_fuel_consumed = 0
         self.lookup_calls = 0
@@ -297,7 +315,13 @@ class MCPToolExecutor:
         if not isinstance(forge_input, str):
             forge_input = str(forge_input)
         composed = self._compose(source)
-        env = self._mcp.forge(composed, input=forge_input, fuel=fuel, grants=resolved)
+        refusal = self._cli_forge_refusal(resolved, fuel)
+        if refusal is not None:
+            env = refused_by_the_harness(refusal)
+        else:
+            env = self._mcp.forge(composed, input=forge_input, fuel=fuel, grants=resolved)
+        if is_grant_refusal(env):
+            self.grant_refusals += 1
         status = env.get("status")
         output_text = env.get("data", {}).get("output_text") if status == "ok" else None
         if status == "ok":
@@ -310,6 +334,24 @@ class MCPToolExecutor:
             )
         )
         return self._envelope_text(env), ExecControl()
+
+    def _cli_forge_refusal(self, asked: dict[str, list[str]] | None, fuel: int) -> str | None:
+        """Why a model's forge that would run on the `sigil` CLI is refused, or `None`.
+
+        A forge that carries an entry capability (`caps`) leaves the server for the CLI
+        (`SigilMCP.forge`), and the CLI has no grant ceiling. Every other forge goes to the
+        cell's server, whose ceiling decides it, and is not this method's business.
+
+        Failure direction: REFUSED, by `capability_forge_refusal` for the grants and here for
+        fuel over what the task's ceiling allows, before anything runs.
+        """
+        if not asked or not asked.get("caps"):
+            return None
+        most = ceiling_fuel(self._task, self._fuel)
+        if fuel > most:
+            return f"fuel {fuel} is over the most this task's forges may ask for, {most}"
+        declared = resolve_grants(self._task.required_grants.to_mcp(), self._repo_root)
+        return capability_forge_refusal(asked, declared)
 
     def _do_lookup(self, args: dict[str, Any]) -> tuple[str, ExecControl]:
         code = args.get("code")

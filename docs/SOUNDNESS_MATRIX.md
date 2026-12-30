@@ -26,17 +26,33 @@ Status meanings:
   state, and by string literals and f-strings as reads of shared static data (switches S1–S11,
   all on except S3, each `pub const` and measurable off). A pointer that reaches a sink UNREAD
   (a tool returning its output buffer to the host) carries the M6 region taint, raised by every
-  raw write for every operand that is a regioned local, by a callee through the parameter slots
-  it can write through, and by a closure body at its construct site; the region facts are
-  joined at every control-flow merge (loop back-edges, `if`/`match` arms, block shadows), so a
-  pointer rebound on one path is attributed to every candidate region at the store.
+  raw write for every region its address may point into — every parameter and capture is
+  regioned at entry and `regions_of` is total over the expression kinds (round 9) — by a callee
+  through the parameter slots it can write through, by a write no region can name (inline, or
+  `writes_unregioned` across a call) through the UNKNOWN pseudo-region every regioned pointer
+  folds, and by a closure body at its construct site; the region facts are joined at every
+  control-flow merge (loop back-edges, `if`/`match` arms, block shadows), so a pointer rebound
+  on one path is attributed to every candidate region at the store.
 - **Trusted assumptions:** Typed-AST labels and actor signatures are correct; all relevant typed
   expression and statement variants are visited; runtime behavior preserves the checked boundary.
   Host shims write guest memory only into fresh bump-pointer cells (SR-024: censused, with an
   anti-stub, rather than assumed).
 - **Independent oracle/model:** The Lean taint calculus proves its own trace property;
-  `selfhost/taint_check.sigil` differentially covers a curated scalar/record/closure subset. The
-  Lean gate has no memory cell, so the heap floors are Rust-only (SR-022).
+  `selfhost/taint_check.sigil` differentially covers the scalar/record surface under production's
+  control-flow join model and M6 region model (SHP-5a), its intraprocedural heap floors
+  (SHP-5c-1), its call-site summaries (SHP-5c-2) and its slot and region rules (SHP-5c-3, a
+  region body by the scalar-only rule), with closures curated. The Lean gate
+  has no memory cell, so the heap floors are Rust-only (SR-022): the shadow is a second
+  executable implementation of them, not a mechanisation. One known shadow
+  divergence outside the subset: the shadow treats a call as an extern call when its bare name
+  matches an extern declared anywhere in the program (`tt_collect_externs`), while the compiler
+  does so only when the call resolves to an extern declaration. On a call to a local function
+  that shares an extern's name, the shadow therefore applies the FFI boundary (arguments at most
+  `@Internal`, result `@Internal`) where the compiler applies the function's declared labels, and
+  the two can diverge in either direction. A module-qualified call to the module's own extern
+  (`m::f(...)`) is a method node to the shadow, which applies no FFI boundary to it where the
+  compiler does, so the shadow is the weaker side there. No differential corpus holds either
+  shape.
 - **Negative canary:** @test:implicit_flow_secret_guarded_break_leak,
   @test:direct_call_rejects_secret_into_public_parameter,
   @test:abortive_effect_clause_preserves_secret_parameter_taint,
@@ -70,39 +86,58 @@ Status meanings:
   precision is address-blind: no floor knows WHICH cell a store hit, so the coarse rules' false
   positives are pinned as counted costs
   (@test:named_callee_reading_its_own_fresh_array_after_callers_secret_store_is_a_counted_false_positive).
-  Three heap channels stay OPEN, each pinned as an exact accept so it cannot drift silently: the
-  sink-INSIDE-callee form of the interprocedural load direction (S3 closes it at a measured corpus
-  cost and is kept off; @test:helper_sinking_a_raw_read_inside_itself_after_callers_ffi_is_the_interprocedural_boundary,
+  The round-9 region rules are address-blind on the returned-pointer sink in the same way: an
+  unattributed write taints every buffer the function holds, and an integer parameter read after
+  one folds the same label — counted costs
+  (@test:secret_stored_at_a_constant_address_beside_an_unrelated_buffer_is_a_counted_false_positive,
+  @test:integer_parameter_read_after_an_unattributed_secret_store_is_a_counted_false_positive).
+  Two heap channels stay OPEN, and one shape of a third, each pinned as an exact accept so it
+  cannot drift silently: the sink-INSIDE-callee form of the interprocedural load direction (S3
+  closes it at a measured corpus cost and is kept off;
+  @test:helper_sinking_a_raw_read_inside_itself_after_callers_ffi_is_the_interprocedural_boundary,
   @test:closure_sinking_an_aggregate_read_inside_itself_after_a_secret_write_is_open), the
   allocation-size channel through the bump pointer
-  (@test:secret_allocation_size_observed_through_the_bump_pointer_is_open), and the UNREGIONED
-  pointer through the returned-pointer sink: the M6 region model regions only locals bound to
-  `alloc`, or to `+`/`-` arithmetic over `alloc` calls and regioned locals (`alloc(8)`,
-  `alloc(8) + k`, `out + i`), so a raw write through any other pointer expression — a parameter
-  (including a tool's own `input_ptr`, the host's buffer), a callee's result, arithmetic other
-  than `+`/`-`, a pointer reloaded from memory or read out of an aggregate or a state field — is
-  attributed to no region and the returned buffer carries the secret unlabeled
-  (@test:secret_stored_through_the_parameter_pointer_then_returned_is_open,
-  @test:pointer_smuggled_through_an_array_element_then_stored_through_is_open,
-  @test:secret_stored_through_a_record_field_pointer_then_returned_is_open). The region bounds
-  neither the packed LENGTH the host reads — an over-long length on a clean neighbouring buffer
-  exposes the tainted region beside it — nor a `+`/`-` offset that leaves its buffer, so the
-  returned-pointer sink is open on those two shapes as well (disclosed, not pinned). A sink
-  violation inside an assignment place's index reports I013 rather than T001 (SR-023).
+  (@test:secret_allocation_size_observed_through_the_bump_pointer_is_open), and — of the
+  UNREGIONED pointer through the returned-pointer sink, closed in round 9 (every parameter and
+  capture regioned at entry; `regions_of` total over the expression kinds; the UNKNOWN
+  pseudo-region for a pointer the function cannot attribute; `writes_unregioned` across a call:
+  @test:secret_stored_through_the_parameter_pointer_then_returned_is_t001,
+  @test:pointer_smuggled_through_an_array_element_then_stored_through_is_t001,
+  @test:secret_stored_through_a_record_field_pointer_then_returned_is_t001) — the one shape
+  left: a sink pointer that is a bare constant no local ever holds
+  (@test:secret_stored_at_a_constant_address_then_the_constant_returned_is_open; SR-039). The
+  region bounds neither the packed LENGTH the host reads — an over-long length on a clean
+  neighbouring buffer exposes the tainted region beside it — nor a `+`/`-` offset that leaves
+  its buffer, so the returned-pointer sink is open on those two shapes as well (disclosed, not
+  pinned). A sink violation inside an assignment place's index reports I013 rather than T001
+  (SR-023).
 - **Self-host status:** Curated parity only. Control joins, early-exit continuation taint, match
   guards, actor/spawn boundaries, and closure-value taint emit an explicit unsupported verdict,
-  which the composed self-host pipeline rejects. The heap floors have no self-host shadow.
+  which the composed self-host pipeline rejects. The intraprocedural heap floors (SHP-5c-1),
+  the call-site summaries (SHP-5c-2) and the slot and region rules (SHP-5c-3) are shadowed; a
+  call the shadow cannot name or decide, and a region body outside the scalar-only rule,
+  refuse. The round-9 provenance rules — regioned parameters, attribution total over the
+  expression kinds, the UNKNOWN pseudo-region — are oracle-only: the shadow keeps the SHP-5a
+  region model, and the differential's fixtures stay inside it.
 - **Status:** `bounded`
 - **Residual risk:** SR-017 for stronger source-to-runtime correspondence; SR-022 (heap floors are
-  Rust-only), SR-023, SR-024; SR-025, SR-026, SR-027 for the three open heap channels (#764).
+  Rust-only), SR-023, SR-024; SR-025, SR-026 and SR-039 for the open heap channels (#764;
+  SR-027, the unregioned pointer, is closed).
 
 ### SND-CT-001 [P0]
 
 - **Claim:** `SecretCT` cannot drive supported source-level variable-time control, address,
   division, shift-amount, FFI, actor-boundary, or allocation operations.
 - **Enforcement:** `crates/sigil-compiler/src/taint_check.rs` emits T020-T034 (T033 is the `str`
-  content compare, CT018; T034 the shift AMOUNT, CT008 — the shifted value is exempt);
-  `crates/sigil-compiler/tests/taint_ct_audit.rs` checks emitted Wasm patterns.
+  content compare, CT018; T034 the shift AMOUNT, CT008 — the shifted value is exempt; since
+  2026-10-29 CT006 reads the pointer's BITS, `address_label`, not the contents its buffer holds,
+  and CT005 covers a slice bound); `crates/sigil-compiler/src/formal.rs` keeps the dynamic-access
+  T025 class on an empty window for an aggregate base (`AirDynamicBase`, the payload label as a
+  record's) and the CT-source class on every producer of a `@SecretCT`-contracted value (a phi
+  included); `crates/sigil-compiler/src/air.rs` (`index_base_and_bounds`) reads a `[T; N]`'s length
+  as the constant `N` at the index bounds check (since 2026-10-29), so the check's trap over a
+  `@SecretCT` array is a public branch; `crates/sigil-compiler/tests/taint_ct_audit.rs` checks
+  emitted Wasm patterns.
 - **Trusted assumptions:** The source-to-Wasm lowering preserves the audited operation classes and
   host imports do not add secret-dependent behavior.
 - **Independent oracle/model:** Curated self-host T-code parity plus a separate Wasm byte audit.
@@ -111,15 +146,28 @@ Status meanings:
   @test:ct008_shl_by_secret_ct_amount_rejected,
   @test:closure_parameter_taint_is_enforced_inside_body,
   @test:direct_call_rejects_non_ct_secret_into_secretct_parameter,
-  @test:spawn_secretct_cap_is_rejected_t028.
+  @test:spawn_secretct_cap_is_rejected_t028, @test:ct005_slice_with_secret_ct_start_rejected,
+  @test:secret_ct_derived_address_is_t025, @test:pointer_selected_by_a_secret_ct_condition_is_t025,
+  @test:secret_ct_array_indexed_by_a_secret_ct_variable_is_t024,
+  @test:for_in_over_a_secret_ct_array_is_t022_at_the_taint_pass.
 - **Composition coverage:** @test:ct012_closure_capturing_secret_ct_branch_rejected and the
-  `taint_constant_time_phase_b` generic/closure corpus.
+  `taint_constant_time_phase_b` generic/closure corpus;
+  @test:v9_reads_and_writes_a_secret_ct_array_at_proven_indices,
+  @test:v9_reads_and_writes_a_secret_ct_array_at_a_variable_index and
+  @test:v9_accepts_a_secret_ct_local_carried_around_a_loop for `@SecretCT` buffers and loops
+  through the formal gate.
 - **Known exclusions:** Microarchitectural, OS, host, speculative, cache, power, and EM channels.
+  Any index into a `@SecretCT` slice is refused by the kernel's bounds-check trap, a slice's length
+  being dynamic (open, pinned exact:
+  @test:secret_ct_slice_indexed_is_refused_by_the_kernels_bounds_trap_is_open); a `@SecretCT`
+  array indexed by a variable verifies since 2026-10-29.
 - **Self-host status:** Curated T020-T032 parity (T028 demoted as actor-only); T033 (CT018) and
   T034 (CT008) are oracle-only — the shadow has no `str ==` or shift rule, and the differential
   filters both sides to its 13-code core set, so the shadow lags the oracle there rather than
-  disagreeing; actor and unsupported control distinctions reject explicitly rather than widening
-  the parity claim.
+  disagreeing; so are the M6 ADDRESS LABEL rules (the shadow reads the conflated label at CT006
+  and at a `let`, floors every intrinsic, and has no slice-bound rule — the differential's
+  fixtures stay inside that model); actor and unsupported control distinctions reject explicitly
+  rather than widening the parity claim.
 - **Status:** `bounded`
 - **Residual risk:** SR-017 for stronger source-to-runtime correspondence.
 
@@ -227,8 +275,13 @@ Status meanings:
   intrinsic performing the registered `Alloc` effect, exempt there and E001 in the outer ring
   (@test:inner_ring_alloc_is_exempt_outer_fires_e001) — so inner-ring allocation is simply never
   charged to a declared row. The host-boundary assumption rests on two fences: R003 (inner-ring
-  `extern` call, @test:inner_ring_extern_call_is_fenced_by_r003) and R004 (direct inner→outer call;
-  only `grant` crosses, @test:inner_to_outer_cross_ring_call_is_fenced_by_r004). E003
+  `extern` call, @test:inner_ring_extern_call_is_fenced_by_r003, also inside a `grant` body,
+  @test:inner_ring_grant_body_calling_an_extern_is_fenced_by_r003) and R004 (every call across the
+  ring boundary, in both directions, @test:inner_to_outer_cross_ring_call_is_fenced_by_r004,
+  @test:outer_to_inner_cross_ring_call_is_fenced_by_r004). `grant` is not a crossing: its closure
+  runs in the caller's ring, so a cross-ring call inside a `grant` body is R004 too
+  (@test:inner_ring_grant_body_calling_the_outer_ring_is_fenced_by_r004; control
+  @test:inner_ring_grant_without_a_cross_ring_call_compiles). E003
   (@test:inner_ring_privilege_row_is_fenced_by_e003) is row hygiene, not a host-boundary fence: it
   rejects `FFI`/`Unsafe` NAMED in a declared row, so it does not reach a row-less inner-ring `handle
   Unsafe` block, and its validator walks free `FnDef` items only, leaving inner-ring impl methods
@@ -236,7 +289,12 @@ Status meanings:
 - **Independent oracle/model:** `selfhost/effect_check.sigil` parity for E001/E002 and Lean
   `effect_safety` (synthesized rows) plus the `Chk` checking judgment
   (`Chk.effect_safety_declared`, `Chk.app_latent_bounded` in `EffectRows.lean`) for declared-row
-  and latent-row containment.
+  and latent-row containment. One known divergence: the shadow treats a call as an extern call
+  when its bare name matches an extern declared anywhere in the program, while the compiler does
+  so only when the call resolves to an extern declaration. On a call to a local function that
+  shares an extern's name, the shadow therefore applies the extern exemption (ET-EFF-1: an extern
+  call is not charged to the caller's row) where the compiler charges the function's effects, so
+  the shadow is the weaker side.
 - **Negative canary:** @test:sh_effect_reject_matches_oracle and effect-handler E004 residue tests;
   instance routing: @test:inner_first_outer_generic_fn_is_effect_checked,
   @test:inner_first_outer_generic_impl_method_is_effect_checked and
@@ -245,30 +303,27 @@ Status meanings:
   the instance was filed under the first module and an inner-ring first module exempted it), with
   @test:nongeneric_twins_prove_the_detectors_fire as the SC-P4 control;
   @test:use_imported_generic_is_checked_under_definer_trust pins that a `use`-imported generic's
-  instance (named after the CALLING module) is E002-checked under a meet that includes the
-  untrusted DEFINER, with @test:nongeneric_and_same_module_twins_prove_e002_fires as its control;
+  instance is E002-checked under its untrusted DEFINER's trust, with
+  @test:nongeneric_and_same_module_twins_prove_e002_fires as its control;
   @test:closure_lifted_in_an_instance_is_checked_under_definer_trust pins the same for a `handle
-  Unsafe` wrapped in a closure inside that generic (the closure carries the caller's name prefix),
-  with @test:closure_trust_twins_prove_e002_fires_through_a_closure as its control;
-  @test:review_repros_borrowing_a_trusted_modules_authority_are_e002 pins the remaining round-2
-  review repros as exact E002 (a trusted caller sorting first, a `handle Unsafe` two closures
-  deep, a closure lifted after a nested trusted instance's re-check, and a trusted definer
-  sorting first whose `handle Unsafe` names the untrusted caller's shadowing helper), each beside
-  a non-generic control on the same layout. The meet's
-  other half — the definer alone is NOT the authority — is pinned by
-  @test:trusted_generic_instantiated_from_untrusted_caller_is_e002 and
-  @test:trusted_generic_closure_instantiated_from_untrusted_caller_is_e002 (a trusted generic
-  instantiated from an untrusted module holds no trust; trusted-caller control accepted),
-  @test:caller_scope_helper_under_trusted_generic_handle_is_e002 (a trusted generic's `handle
-  Unsafe` would run the untrusted caller's same-named helper),
-  @test:impl_method_use_scope_fallback_is_governed_by_the_meet (a trusted generic impl method's
-  `handle Unsafe` reaching an untrusted module through the caller's `use` scope; non-generic twin
-  exactly T062), and
-  @test:inner_ring_generic_leak_is_exempt_only_when_every_governing_module_is_inner /
-  @test:inner_ring_generic_handle_unsafe_is_exempt_only_when_every_governing_module_is_inner (an
-  inner-ring generic instantiated from an outer module is walked: E001 for an FFI chain, which is
-  therefore uncertified, E002 for an untrusted outer module discharging FFI in either module
-  order; the outer-ring definer on the same layout is the SC-P4 control).
+  Unsafe` wrapped in a closure inside that generic, with
+  @test:closure_trust_twins_prove_e002_fires_through_a_closure as its control;
+  @test:review_repros_borrowing_a_trusted_modules_authority_are_e002 pins the round-2 review
+  repros as exact E002 (a trusted caller sorting first, a `handle Unsafe` two closures deep, a
+  closure lifted after a nested trusted instance's re-check), each beside a non-generic control
+  on the same layout. The other half — the DEFINER alone is the authority, LG-4 — is pinned by
+  @test:trusted_generic_handle_unsafe_is_accepted_from_an_untrusted_caller and
+  @test:trusted_generic_closure_is_accepted_from_an_untrusted_caller (a trusted generic's
+  `handle Unsafe`, bare or in a closure, is accepted from an untrusted module, as its twin is),
+  @test:trusted_generic_method_handle_unsafe_is_accepted_whoever_instantiates_it,
+  @test:caller_scope_helper_never_reaches_a_generic_body (the trusted generic's `handle Unsafe`
+  runs the definer's own helper; with no such helper the caller's same-named one is T062),
+  @test:impl_method_body_resolves_only_in_its_definers_scope (a generic impl method's body
+  resolves through its definer's `use` scope only: T062 like the twin, accepted once the definer
+  itself imports), and @test:inner_ring_generic_exemption_follows_its_definer /
+  @test:inner_ring_generic_handle_unsafe_follows_its_definer (an inner-ring generic is exempt
+  wherever it is instantiated and emitted in the inner ring; an outer module reaches it only by
+  `use`, and that call is R004; the outer-ring definer on the same layout is the SC-P4 control).
 - **Composition coverage:** @test:sh_effect_stdlib_clean_parity_and_floor plus
   `generic_impl_effects.rs`, `effect_handlers.rs` and `effect_ring_routing.rs`.
 - **Known exclusions:** the Lean⇄Rust relation is a reviewed correspondence by shared fixture id
@@ -290,39 +345,30 @@ Status meanings:
   @test:inner_ring_closure_apply_is_exempt_outer_fires_e001,
   @test:inner_ring_alloc_is_exempt_outer_fires_e001 and
   @test:inner_ring_handle_unsafe_is_exempt_outer_fires_e002.
-  GENERIC CODE (BUG-5b, closed in this tree): monomorphized generic instances are filed under the
-  program's first module regardless of their defining module (`type_check/mod.rs`, the `else { 0 }`
-  owner arm), and on `main` at `ae026aec` the effect and ring checks keyed on the filing module's
-  ring. Three directions were measured there, all against a first module carrying the opposite ring
-  from the generic's own: (1) with an inner-ring first module an outer-ring generic fn or generic
-  impl method escaped the effect check entirely, and R001 and R002 with it; (2) with an outer-ring
-  first module an inner-ring generic escaped R003 (the ring-code side of both directions, with
-  R004/R006 as unaffected controls, is pinned under SND-RING-001); (3) with an outer-ring first
-  module an inner-ring generic WAS effect-checked: E001 and E002 fired on inner-ring source whose
-  byte-identical non-generic twin compiled clean (fail-closed, a scope surprise rather than a hole).
-  The governing meet closes all three. NON-generic inner-ring functions stay exempt from the effect
-  walk by design (the inner ring has no effect rows, E003), so the claim is an outer-ring property.
-  For generic code the meet decides, and it only ever removes privileges relative to any single
-  governing module: an instance is exempt only when EVERY governing module is inner-ring, i.e. an
-  inner-ring generic instantiated from inner-ring code, which the effect checker then treats
-  exactly as its non-generic twin (exempt; the pre-routing compiler rejected that layout with
-  E001/E002 only because the instance was filed under an unrelated outer first module, direction
-  (3)), and it holds E002 authority only when every governing module is trusted. The meet decides
-  the checking, not the emission: the instance of direction (3) is still emitted in the outer ring
-  of the first module it is filed under, so the AIR-level placement gate refuses its inner caller's
-  call with exactly R007 (SR-018) and that layout does not compile until instances are emitted into
-  their governing ring (issue #768; landed this way by the
-  author's decision of 2026-10-01). `effect_ring_routing.rs` pins each such meet-accepted layout
-  at two layers: the checker layer (before AIR) accepts it, the pipeline is exactly {R007}.
-  Consequently a trusted generic that
-  uses `handle Unsafe`, bare or in a closure, is rejected when instantiated from an untrusted
-  module, in every module order, although its non-generic twin is accepted; that over-rejection is
-  the price of the fail-closed rule and is SR-019's follow-up. The meet is consulted by
-  `check_effects` and `check_rings` only. The type-check pass's generic call-site row check
-  (`bind_and_check_effect_rows`, the second E001 emitter) reads no module, no ring and no trust, so
-  the meet neither enables nor suppresses it: an effectful closure passed to a generic callee's
-  concrete row inside an all-inner generic stays exactly E001, as in its non-generic twin, with a
-  pure-closure control accepted
+  GENERIC CODE (BUG-5b, closed by the governing meet 2026-09-30, then by LG,
+  `docs/specs/lexical-generics.md`, 2026-11-03): on `main` at `ae026aec` monomorphized instances
+  were filed under the program's first module regardless of their defining module and the effect
+  and ring checks keyed on that module's ring. Three directions were measured there, all against a
+  first module carrying the opposite ring from the generic's own: (1) with an inner-ring first
+  module an outer-ring generic fn or generic impl method escaped the effect check entirely, and
+  R001 and R002 with it; (2) with an outer-ring first module an inner-ring generic escaped R003
+  (the ring-code side of both directions, with R004/R006 as unaffected controls, is pinned under
+  SND-RING-001); (3) with an outer-ring first module an inner-ring generic WAS effect-checked:
+  E001 and E002 fired on inner-ring source whose byte-identical non-generic twin compiled clean
+  (fail-closed, a scope surprise rather than a hole). The governing meet closed all three but,
+  because a free-fn body was still re-checked in its CALLER's scope, had to take every module that
+  scope reached and over-rejected (SR-019). LG-2/LG-3 check the body in its DEFINER's scope, so the
+  governing module is the definer alone (LG-4): an instance is exempt iff its definer is
+  inner-ring, holds E002 authority iff its definer is `#[trusted]`, and gets its non-generic twin's
+  verdict wherever it is instantiated and whatever module sorts first; LG-5 emits it in the
+  definer's ring, so the layouts the meet accepted but the placement gate refused at emission
+  (R007, SR-018's bound, #768) compile end to end. NON-generic inner-ring functions stay exempt from
+  the effect walk by design (the inner ring has no effect rows, E003), so the claim is an
+  outer-ring property. The definer is consulted by `check_effects` and `check_rings` only. The
+  type-check pass's generic call-site row check (`bind_and_check_effect_rows`, the second E001
+  emitter) reads no module, no ring and no trust, so the definer neither enables nor suppresses it:
+  an effectful closure passed to a generic callee's concrete row inside an inner-ring generic stays
+  exactly E001, as in its non-generic twin, with a pure-closure control accepted end to end
   (@test:inner_ring_definer_accept_does_not_reach_the_ring_blind_row_check). The certificate's
   `effects_required` (a program-wide union of declared rows) was unaffected throughout. The
   self-host shadow (ET-EFF-5) does not cover generic code by construction: it skips inner modules
@@ -348,58 +394,80 @@ SCOPE OF THE EXEMPTION, STATED
   scoped by the ring skip, having its single emitter in `effect_check.rs`.
 - **Self-host status:** Curated E001/E002 parity and a stdlib clean floor.
 - **Status:** `bounded`: the bound this status names is the per-function row guarantee, which holds
-  for non-generic code in the outer ring and, for generic code, under the governing meet (Known
-  exclusions; SR-019); an instance filed in another ring than its caller is refused at emission
-  (R007, #768) rather than checked-and-emitted.
+  for non-generic code in the outer ring and, for generic code, under the DEFINER's ring and trust
+  (LG-4; Known exclusions; SR-019).
 - **Residual risk:** SR-017 for stronger source-to-runtime correspondence; SR-019 records why a
-  generic instance needs a governing meet and the follow-up that would retire it. The first-module
-  routing gap formerly tracked in `../tests/attack/KNOWN_GAPS.md` ("Effect-check ring routing") is
-  closed by the meet; that entry keeps the measurements as history.
+  generic instance once needed a governing meet and the follow-up (LG) that retired it. The
+  first-module routing gap formerly tracked in `../tests/attack/KNOWN_GAPS.md` ("Effect-check ring
+  routing") is closed; that entry keeps the measurements as history.
 
 ### SND-RING-001 [P1]
 
-- **Claim:** Outer-ring code cannot own capabilities and inner-ring code cannot directly exercise
-  foreign authority outside the declared crossing rules.
+- **Claim:** Outer-ring code cannot own capabilities, inner-ring code cannot directly exercise
+  foreign authority outside the declared crossing rules, and only a `#[trusted]` outer-ring module
+  can bind a host function by declaring an `extern` (R008,
+  @test:outer_ring_extern_without_trusted_is_fenced_by_r008). An `extern` call in generic code
+  reaches only the generic's own module's extern, held to that module's trust (LG-2/LG-4:
+  @test:generic_body_cannot_reach_an_instantiators_extern,
+  @test:generic_qualified_extern_call_is_refused_by_privacy,
+  @test:r008_call_half_holds_an_untrusted_definers_own_extern), and a call is an extern call
+  only when it resolves to an extern declaration
+  (@test:a_local_function_named_like_an_extern_elsewhere_stays_a_local_call). Outer-ring code
+  cannot message, spawn, or restrict, split, draw or mint a capability, because the outer module
+  has no host import for them. None of these reaches emission: R009 refuses, before emission, each
+  one the earlier checks (R001, R014) do not
+  (@test:outer_ring_capability_operations_are_refused,
+  @test:gate_refuses_exactly_the_air_the_emitter_cannot_encode; SR-033). An actor cannot be
+  declared in an outer-ring module, which the actor runtime never hosts (R014,
+  @test:outer_ring_actor_is_refused_at_its_declaration, @test:outer_ring_actor_send_is_refused;
+  SR-036).
 - **Enforcement:** `crates/sigil-compiler/src/ring_check.rs`, type-check crossing rules, and
-  ring-specific Wasm memories/import sets.
+  ring-specific Wasm memories/import sets; the AIR-level R009 gate
+  `ring_check::check_air_outer_ring_imports` reads the emitter's own import table.
 - **Trusted assumptions:** Every module/function has the correct ring and the emitted import/memory
   partition matches the checked program. For the R001-R003 walk, a monomorphized instance (and a
-  closure lifted while one is re-checked) is governed by the MEET of its defining module and every
-  module whose scope resolved names in its body: it is held to the outer-ring rules (R001/R002) if
-  ANY governing module is outer-ring and to R003 if ANY is inner-ring, so an instance straddling
-  both rings gets both rule sets; a non-instance is governed by its filing module. For the two-ring
-  Wasm partition the ring is still the FILING module's, and an instance is filed under
-  `modules[0]`, so the emitted ring of an instance defined in a later module of the other ring is
-  NOT a checked ring; every lowered call between such an instance and a caller emitted in the other
-  ring is refused at emission with exactly R007, so those layouts do not compile, even where the
-  meet accepts them, until instances are emitted into their governing ring
-  (issue #768). The two-ring emitter formerly indexed calls
+  closure lifted while its body is checked) is governed by its DEFINING module (LG-4,
+  `docs/specs/lexical-generics.md`): its body is checked in the definer's scope (LG-2/LG-3), so the
+  definer's ring is the one ring whose rules apply; a non-instance is governed by its filing module,
+  its own. For the two-ring Wasm partition the ring is the FILING module's, and an instance is filed
+  into the first module of its definer's ring (LG-5), so the emitted ring IS the checked ring and a
+  same-ring generic call never lowers to a cross-ring call; the AIR-level gate (R007) remains as
+  the backstop for a lowering-inserted call (#772) and hand-built AIR. (Until LG-5 the instance was
+  filed under `modules[0]`, so the emitted ring of an instance defined in a later module of the
+  other ring was NOT a checked ring, and every lowered call between such an instance and a caller
+  in the other ring was refused with R007 — SR-018's bound, #768.) The two-ring emitter formerly
+  indexed calls
   by global FuncId inside a per-ring
   index space and sized each ring's `call_indirect` table compactly; that pre-existing emitter
   defect is closed as SR-018 (per-ring `FuncId -> index` maps, a program-spanning table, and the
   AIR-level R007 gate `ring_check::check_air_ring_placement` for a monomorph-induced cross-ring
   call), so this row no longer carries a branch reference for it.
-- **Independent oracle/model:** `selfhost/ring_check.sigil` differential parity on R001/R003 and
-  runtime host/import tests.
+- **Independent oracle/model:** `selfhost/ring_check.sigil` differential parity on R001/R003 over
+  its curated corpus, and runtime host/import tests. One known divergence outside that corpus: the
+  shadow treats a call as an extern call when its bare name matches an extern declared anywhere in
+  the program (`rc_collect_externs`), while the compiler does so only when the call resolves to an
+  extern declaration. On an inner-ring call to a local function that shares an extern's name, the
+  shadow therefore reports R003 and the compiler does not, so the shadow is the stronger side.
+  A module-qualified call to the module's own extern (`m::f(...)`, which compiles since the
+  extern call took the extern's declared name) is a method node to the shadow, never an extern
+  call: an inner-ring `m::f(...)` is R003 in the compiler and silent in the shadow, so there the
+  shadow is the weaker side. No differential corpus holds either shape.
 - **Negative canary:** @test:sh_ring_reject_matches_oracle; instance routing:
   @test:outer_first_inner_generic_extern_call_is_r003 pins that an inner-ring generic's instance
   calling an extern is R003 with an outer-ring module sorting first (before the routing fix the
   instance was checked under the outer module it was filed in), with
-  @test:nongeneric_twins_prove_the_detectors_fire as the SC-P4 control; and
-  @test:outer_generic_resolving_an_inner_callers_extern_is_r003 pins the meet's ring half: an
-  inner-ring module that routes an `extern` through an OUTER-ring generic (whose body resolves the
-  extern in the inner caller's scope) is exactly R003 in both module orders — the definer's ring
-  alone applied only the outer rules and accepted it; and
-  @test:outer_ring_cap_rules_follow_the_governing_context_for_generics pins that R001 and R002
-  read the same governing context: an outer-ring generic owning a cap, or returning a
-  cap-reference type, is exactly R001 / R002 with an inner-ring module sorting first (main
-  `ae026aec`: accepted), each beside its non-generic twin; an inner-ring generic instantiated from
-  its own module with an outer module first passes the ring check as its twin does (main: R001 /
-  R002, a filing artifact) and is refused at emission with exactly R007, its instance being filed
-  in the outer ring (both layers pinned; #768); and an inner generic owning a cap, or returning a
-  cap-reference type,
-  instantiated from an OUTER caller with the inner definer sorting first is exactly R001 / R002
-  under the meet (main: accepted; the non-generic twins do not even resolve there, exactly T062).
+  @test:nongeneric_twins_prove_the_detectors_fire as the SC-P4 control;
+  @test:outer_generic_cannot_reach_an_inner_callers_extern pins that an inner-ring module cannot
+  route an `extern` through an OUTER-ring generic: by bare name the generic is not in scope (T062),
+  with `use` the call is R004, in both module orders, as the twin (the meet pinned R003 here, its
+  verdict on a body that resolved the inner caller's extern); and
+  @test:outer_ring_cap_rules_follow_the_definer_for_generics pins that R001 and R002 read the
+  definer: an outer-ring generic owning a cap, or returning a cap-reference type, is exactly R001 /
+  R002 with an inner-ring module sorting first (main `ae026aec`: accepted), each beside its
+  non-generic twin; an inner-ring generic instantiated from its own module with an outer module
+  first passes the ring check as its twin does (main: R001 / R002, a filing artifact) and compiles
+  end to end (p2b/tworing: R007, #768); and an inner generic reached from an OUTER module is T062
+  by bare name and R004 when `pub` and imported, as its twin is.
 - **Composition coverage:** `ring_cap_aggregate_smuggle.rs`, `effect_ring_routing.rs` and runtime
   host-boundary tests.
 - **Known exclusions:** R002 is pre-empted by a type error in the differential corpus; R004 is
@@ -422,61 +490,113 @@ SCOPE OF THE EXEMPTION, STATED
   binding). (4) The mirror of each was fail-CLOSED on legal generics: an outer-ring `#[trusted]`
   generic calling an `extern` was exactly {R003} after an inner-ring first module, and after an
   outer-ring first module an inner-ring generic owning a cap was exactly {R001} and one returning a
-  cap-reference closure type exactly {R002}, where each twin is clean. Under the governing meet
-  (Trusted assumptions above) all four directions now give the twin's verdict, and the pins that
-  recorded the escapes were flipped in the landing that merged the meet: (1) is exactly {R001}
+  cap-reference closure type exactly {R002}, where each twin is clean. Under the definer rule
+  (Trusted assumptions above; first by the governing meet, then by LG-4) all four directions give
+  the twin's verdict, and the pins that recorded the escapes were flipped in the landing that
+  merged the meet: (1) is exactly {R001}
   (@test:ring_routing_r001_outer_generic_after_inner_first_module_matches_its_twin), (2) exactly
   {R002} (@test:ring_routing_r002_outer_generic_after_inner_first_module_matches_its_twin), and (3)
   exactly {R003} (@test:ring_routing_r003_inner_generic_after_outer_first_module_matches_its_twin).
-  The legal generics of (4) pass the ring check like their twins, but each instance is filed in the
-  other ring than its caller, so the pipeline refuses each at emission with exactly {R007}
-  (@test:ring_routing_mirror_direction_rejects_legal_generics; twins clean): still fail-closed on
-  legal code, now by the stated R007 bound rather than a misapplied ring code, until #768 emits
-  instances into their governing ring. NOT AFFECTED,
-  measured the same way: R004 (raised by the type checker against the DEFINING module's ring, both
-  call directions) and R006 (a module attribute) give identical sets for a generic and its twin in
-  both orders (@test:ring_routing_r004_and_r006_do_not_escape_for_generics). R005 is registered but
-  never emitted; R010-R013 are AIR-level invariants with no ring key. An UNINSTANTIATED generic
-  yields no typed function at all (the type checker builds functions for templates only through
-  their instances), so it has nothing to check or emit and is not an escape. R004 does not reach
-  GENERIC free-fn calls at all: a generic free fn resolves program-wide by bare name, so inner-ring
-  code can call an outer-ring generic with no `use` and no `grant` (pinned as it stands by
-  @test:known_gap_generic_free_fn_call_bypasses_use_and_r004; recorded in
-  `../tests/attack/KNOWN_GAPS.md`). The meet above bounds what such an instance may do; it does not
-  make the call itself a checked crossing. End to end, the emission gate refuses that call with
-  R007 when the instance happens to be filed in the outer ring (the outer definer sorting first);
-  with the inner caller first the instance is filed in the caller's ring and the call compiles,
-  so R007 is a by-product of filing there, not a fence for the gap.
+  The legal generics of (4) pass the ring check like their twins and, since LG-5 files each
+  instance into the first module of its definer's ring, compile end to end
+  (@test:ring_routing_mirror_direction_accepts_legal_generics; twins clean) — p2b/tworing refused
+  each at emission with exactly {R007} while the instance was filed in the other ring than its
+  caller (#768). NOT AFFECTED, measured the same way: R004 (raised by the type checker, both call
+  directions) and R006 (a module attribute) give identical sets for a generic and its twin in both
+  orders (@test:ring_routing_r004_and_r006_do_not_escape_for_generics). That test defines and
+  calls each generic in one module. R004 is judged against the ring of the module being checked,
+  which for a generic body is its DEFINER (LG-2): an outer-ring generic's call into an inner-ring
+  module is R004 wherever the generic is instantiated, exactly as its twin's is, and an
+  instantiator's call INTO a generic in the other ring is R004 at that call site (LG-1), also
+  through another generic (@test:r004_in_a_generic_body_follows_the_definer). Until LG-2 the body
+  was judged against the instantiating module's ring, which made an outer generic instantiated
+  from an inner module an R004 ESCAPE reachable only through the bare-name gap below; both are
+  closed. A generic METHOD was never split: a method call resolves only among modules in the
+  caller's ring, and another ring's generic method is exactly T132 from either side (same test).
+  R005 is registered but never emitted; R010-R013 are AIR-level invariants with no ring key. An
+  UNINSTANTIATED generic yields no typed function at all (the type checker builds functions for
+  templates only through their instances), so it has nothing to check or emit and is not an
+  escape. R004 reaches GENERIC free-fn calls as it reaches every call (LG-1,
+  `docs/specs/lexical-generics.md`): a generic resolves through the caller's own module, its `use`
+  imports or a qualified path, with T062, T155, N008 and R004 exactly as its twin
+  (@test:generic_free_fn_call_obeys_use_and_r004 and the `lg1_*` tests of `lexical_generics.rs`;
+  until LG-1 it resolved program-wide by bare name, so inner-ring code could call an outer-ring
+  generic with no `use` — the first vector of the `../tests/attack/KNOWN_GAPS.md` entry, closed).
+  A generic body resolves in its DEFINER's scope (LG-2), so it cannot call its instantiator's
+  PRIVATE functions: T062 bare, T155 qualified, as the twin
+  (@test:generic_body_resolves_in_its_definers_scope,
+  @test:lg2_generic_body_cannot_reach_its_instantiators_private_fns; the second vector of the
+  same entry, closed).
 - **Self-host status:** Curated R001/R003 parity only.
 - **Status:** `bounded`: the R001, R002 and R003 clauses hold for non-generic code and, for generic
   code, under the governing meet (SR-019), with an instance filed in another ring than its caller
   refused at emission (R007, SR-018, #768); R004 and R006 are unaffected by the generic routing,
   and R004 does not reach generic free-fn calls (Known exclusions).
-- **Residual risk:** None within the declared ring subset beyond the generic-call R004 gap above;
+- **Residual risk:** None within the declared ring subset beyond the generic-call R004 gap and the
+  generic-body visibility gap above;
   the re-check-context asymmetry that makes the governing meet necessary is recorded as SR-019, and
   the two-ring emission index defect is closed as SR-018 (R007).
 
 ### SND-REFINE-001 [P0]
 
-- **Claim:** Accepted refinements in the declared integer/bitvector fragment hold at checked
-  construction, assignment, parameter, return, and capability-guard sinks.
-- **Enforcement:** Production type-check refinement dispatchers, `z3_capability.rs`, fragment guard,
+- **Claim:** In a build with the `solver` feature, accepted refinements in the declared
+  integer/bitvector fragment hold at checked construction, whole-record assignment, field store,
+  parameter, return, and capability-guard sinks, for a value whose fact describes it. A fact ends
+  with the binding it was recorded for: a `mut` binding carries none, nor does a binding whose
+  name the scope may still assign or an actor state field the body may write, and a binding that
+  shadows a name starts with none (DBC-0a). A store into a refined record's field is a checked
+  sink keyed on the place's record type, so a read of the field may take the record's clause as
+  its fact (DBC-0b); a store into a field that a cross-field or `length()` clause joins to a
+  sibling is refused rather than checked. Every build decides every obligation it collects: the
+  native decider over the mathematical integers in both, and Z3 beside it in a solver build,
+  where a disagreement refuses the program with I014 (DBC-1).
+- **Enforcement:** Production type-check refinement dispatchers, `refinement_decide.rs` in every
+  build, the DBC1-3 differential beside `z3_capability.rs` in solver builds, fragment guard,
   deterministic rlimits, and fail-closed timeout/Unknown verdicts.
 - **Trusted assumptions:** Z3 is correct; query encoding matches source semantics; refinements are
-  preserved by every supported lowering and mutation path.
+  preserved by every supported lowering path; every store site in the typed AST is one the
+  collector's walker reaches (the walker is total over `TypedStmt` and `TypedExprKind`, with no
+  catch-all arm).
 - **Independent oracle/model:** Known-answer wide-integer tests, order-independent corpus runs, and
-  structural fragment-inventory tests; there is no independent formal refinement model.
+  structural fragment-inventory tests; the native decider is an independent decision procedure,
+  cross-checked against Z3 on the spec's §8 grid (`dbc1_native_decider_agrees_with_z3`, 4266
+  cells) and on every solver-build compile; there is no formal refinement model.
 - **Negative canary:** @test:u256_refinement_violating_rejected_t210 and the solver corpus fixture
-  `100_refinement_guards_cap_sink.sigil`.
+  `100_refinement_guards_cap_sink.sigil`; for the binding rule, the spec's probes P4, P8, P10, P12
+  and P13 refused in both builds (@test:refinement_fact_dies_with_its_mutable_binding,
+  @test:refined_parameter_fact_stops_at_a_binding_that_shadows_it,
+  @test:narrowing_fact_stops_at_a_binding_that_shadows_its_name,
+  @test:narrowing_stops_at_a_binding_that_shadows_its_name and the solver corpus fixtures
+  `101_dbc0_narrowed_then_assigned.sigil` to `105_dbc0_let_shadows_refined_parameter.sigil`; the
+  second review's sites, a binding reusing an assignable name and an assignable state field,
+  @test:a_binding_that_reuses_an_assignable_name_carries_no_fact and
+  @test:an_assignable_state_field_carries_no_fact), beside
+  @test:an_immutable_binding_keeps_its_fact; for the field store, probe P11 and its siblings
+  refused at the store (@test:a_field_store_is_a_refinement_sink,
+  @test:a_store_into_a_state_fields_record_is_a_refinement_sink,
+  @test:a_field_store_without_a_fact_for_the_clause_is_refused,
+  @test:a_store_into_a_cross_field_clauses_field_is_refused and the solver corpus fixtures
+  `106_dbc0_field_store_literal_fail.sigil` to `109_dbc0_field_store_through_mut_param_fail.sigil`),
+  beside the stores that keep the invariant in the same tests and in
+  `110_dbc0_field_store_pass.sigil`; for the solver-off build, every violating corpus fixture
+  refused with its declared code (@test:dbc1_solver_off_decides_z3_corpus_refinements) and a
+  planted backend disagreement refused with I014
+  (@test:anti_stub_a_planted_native_disagreement_is_i014_beside_z3s_verdict).
 - **Composition coverage:** @test:wide_value_truncation_witness_t210,
   `refinement_cross_module_parity.rs`, and capability/refinement solver fixtures.
 - **Known exclusions:** The grammar deliberately rejects unsupported compound, generic-function, and
   symbolic forms. The v2 pipeline is the sole production discharge path, but it is not an
-  independent oracle.
+  independent oracle. A store into a field that a cross-field or `length()` clause joins to a
+  sibling is refused (T216), not checked, and a compound store is refused (T211), not checked:
+  the user reconstructs the record, where the clause is checked. A solver-off build's
+  certificate is still not solver-verified, because its capability-flow proofs did not run, so
+  `run` and `forge` refuse the artifact unless unverified certificates are explicitly allowed;
+  its refinement verdicts are the native decider's alone, with no Z3 cross-check.
 - **Self-host status:** Refinements are absent from the self-hosted checker, as declared in
   `CLAIMS.md` HB-3.
 - **Status:** `bounded`
-- **Residual risk:** SR-017 for stronger source-to-runtime correspondence.
+- **Residual risk:** SR-017 for stronger source-to-runtime correspondence (SR-037, the fact
+  that outlived its value, and SR-038, the solver-off build that decided nothing, are Closed).
 
 ### SND-MEM-001 [P0]
 
@@ -490,7 +610,11 @@ SCOPE OF THE EXEMPTION, STATED
   implementations; no formal memory model is connected to codegen.
 - **Negative canary:** @test:out_of_bounds_write_traps,
   @test:get_out_of_bounds_traps_with_in_bounds_control,
-  @test:rejects_alloc_i32_max_before_growing_guest_memory.
+  @test:rejects_alloc_i32_max_before_growing_guest_memory,
+  @test:array_write_traps_out_of_bounds_at_every_index_width,
+  @test:slice_range_traps_out_of_bounds_at_every_index_width,
+  @test:byte_at_traps_out_of_bounds_at_every_index_width. The last three run every index width
+  the type checker admits; SR-030 records the 4-byte signed index these checks once let through.
 - **Composition coverage:** Collection, range-loop, arena, actor-state, and hostile-host-argument
   suites.
 - **Known exclusions:** Unsafe host/native code and arbitrary Wasm outside SIGIL's verified path.
@@ -508,7 +632,9 @@ SCOPE OF THE EXEMPTION, STATED
   inserted checks.
 - **Independent oracle/model:** Runtime state-machine properties and static worst-case-cost tests.
 - **Negative canary:** @test:declared_fuel_budget_stops_an_overrunning_tool and
-  @test:hostile_wasm_infinite_loop_is_bounded_by_fuel_backstop.
+  @test:hostile_wasm_infinite_loop_is_bounded_by_fuel_backstop; a raised per-call wasm
+  budget (SELF-4's fuel side) is still a bound, @test:wasm_fuel_budget_ceiling_and_plumbing
+  (refused above its ceiling, a trap below the need).
 - **Composition coverage:** @test:nested_bounded_loops_multiply and
   @test:call_in_bounded_loop_multiplies_callee_cost.
 - **Known exclusions:** Fuel is a bound/failure mechanism, not a guarantee that every accepted
@@ -596,7 +722,20 @@ SCOPE OF THE EXEMPTION, STATED
 - **Claim:** Self-hosted components agree with the Rust oracle only on each differential suite's
   declared corpus and projection.
 - **Enforcement:** Differential suites for lexer, parser, name resolution, type checking, ring,
-  effect, taint, ownership, capability workloads/verdicts, AIR, monomorphization, and emit bytes.
+  effect, taint, ownership, capability workloads/verdicts, AIR, monomorphization, and emit bytes;
+  beyond the curated corpora, the SHP-0 gate runs the committed seed against production over the
+  parity-manifest roots, the Z3 corpus, `tools/` and the programs embedded in test sources, hands
+  the seed the program production compiled (its source and every ambient stdlib module production
+  added, in production's order, with production's stages, the effect desugar included, shown
+  compiling that text to production's modules), and requires the same module or a refusal on each,
+  with the divergence set pinned empty (@test:shp_divergence_is_exactly_the_pinned_set,
+  @test:shp3_the_seed_is_handed_the_program_production_compiled,
+  @test:shp3_production_stages_include_the_effect_desugar); programs of every construct class
+  SHP-0b fixed or fenced are pinned by name (@test:shp0b_fences_hold_on_the_committed_seed), and
+  likewise for SHP-1 (@test:shp1_fences_hold_on_the_committed_seed) and SHP-2b's two-ring emission
+  (@test:shp2_fences_hold_on_the_committed_seed). A two-ring program's answer carries both modules,
+  each compared to production's, and the classifier is shown rejecting an outer module whose call
+  uses the global function index (@test:shp2_classifier_reads_the_two_ring_form).
 - **Trusted assumptions:** Corpus generation is non-vacuous, projections preserve distinguishing
   information, and both sides do not share the same bug or parser loss.
 - **Independent oracle/model:** Rust and SIGIL implementations are structurally diverse but share
@@ -609,11 +748,13 @@ SCOPE OF THE EXEMPTION, STATED
   across annotations, returns, calls, and multiple type parameters;
   @test:hb2_checked_byte_capstone runs the seven-gate chain over the certified artifact itself.
 - **Known exclusions:** These are curated relations, not full-language equivalence; the executed gate
-  chain enforces only each gate's parity-covered code subset, and the with-driver artifact's own
-  driver still runs the emit lane rather than the gates.
+  chain enforces only each gate's parity-covered code subset. On the SHP-0 corpora the seed emits
+  production's module or refuses (SR-029, closed); a program production compiles with injected
+  ambient stdlib modules is answered for a different input (pinned apart until SHP-3); programs
+  outside those corpora are unmeasured.
 - **Self-host status:** This row describes the bounded status itself.
 - **Status:** `bounded`
-- **Residual risk:** SR-009.
+- **Residual risk:** SR-009, SR-029.
 
 ### SND-FORMAL-001 [P1]
 

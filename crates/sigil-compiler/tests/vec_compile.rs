@@ -156,9 +156,10 @@ fn free_fn_vec_new_arg_infers() {
 
 #[test]
 fn assoc_fn_i32_overflow_rejected() {
-    // CF-I3: the assoc-fn path (1D) now has a per-arg width check.
+    // CF-I3: the assoc-fn path (1D) now has a per-arg width check: since remediation defect
+    // AF-1 (car C5), the free function's argument rule, which reports the literal once.
     let src = "module tool;\nrecord Q<T> { v: i64 }\nimpl Q<T> {\n  pub fn mk(n: i32) -> Q<T> { return Q { v: 0 }; }\n}\nfn caller() -> i64 {\n  let q: Q<i64> = Q::mk(2147483648);\n  return 0;\n}\n";
-    assert_has(src, "assoc_overflow", "T071");
+    assert_eq!(codes_of(src, "assoc_overflow"), vec!["T071"]);
 }
 
 // ── Generic-construction inference (GAP 1 + GAP 2) ────────────────────────

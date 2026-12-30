@@ -220,6 +220,75 @@ fn generic_method_concrete_row_is_enforced() {
     );
 }
 
+/// Remediation defect AF-1's second round (car C5, its first review's B2): a generic impl's
+/// ASSOCIATED function (no `self`) holds a function-typed argument to its parameter's effect row
+/// as a generic function's call does (`bind_and_check_effect_rows`: exactly E001), where the
+/// instance's fit, which compares layouts and never rows, let a closure performing `Log` through
+/// for `f: Fn(i64) -> i64 ! { }`. Beside it the generic free twin (exactly E001) and the impl's
+/// pure-closure control (accepted); each program is the review's witness verbatim (row3 to row5).
+/// A closure-typed local's row is held too (C5's last review, N5): the closure bound by `let`
+/// and then passed, the review's outer_row7 verbatim beside its free twin outer_row8 (each
+/// exactly E001; outer_row7 was accepted before the second round) and the local pure closure.
+#[test]
+fn generic_impl_associated_function_concrete_row_is_enforced() {
+    let src = |def: &str, call: &str| {
+        format!(
+            "module app;\neffect Log;\nfn logs() -> i64 ! {{ Log }} {{ return 0; }}\nrecord R {{ n: i64 }}\nrecord Bx<T> {{ val: T }}\n{def}\nfn caller() -> i64 ! {{}} {{ return {call}; }}\n"
+        )
+    };
+    let free = "fn h<T>(f: Fn(i64) -> i64 ! { }, x: T) -> i64 { return f(1); }";
+    let assoc = "impl Bx<T> { fn h(f: Fn(i64) -> i64 ! { }, x: T) -> i64 { return f(1); } }";
+    let effectful = "fn(x: i64) -> i64 { return logs(); }";
+    let pure = "fn(x: i64) -> i64 { return x; }";
+    assert_eq!(
+        compile_module_codes(&src(free, &format!("h({effectful}, 1)"))),
+        vec!["E001"],
+        "the generic free twin"
+    );
+    assert_eq!(
+        compile_module_codes(&src(assoc, &format!("Bx::h({effectful}, 1)"))),
+        vec!["E001"],
+        "a generic impl's associated function must reject the row-contravariance violation"
+    );
+    assert_eq!(
+        compile_module_codes(&src(assoc, &format!("Bx::h({pure}, 1)"))),
+        Vec::<String>::new(),
+        "the pure closure is accepted"
+    );
+    let local_assoc = "#[ring(outer)]
+module app;
+effect Log;
+fn logs() -> i64 ! { Log } { return 0; }
+record Bx<T> { val: T }
+impl Bx<T> { fn h(f: Fn(i64) -> i64 ! { }, x: T) -> i64 ! { } { return f(1); } }
+fn caller() -> i64 ! {} { let g = fn(x: i64) -> i64 { return logs(); }; return Bx::h(g, 1); }
+";
+    let local_free = "#[ring(outer)]
+module app;
+effect Log;
+fn logs() -> i64 ! { Log } { return 0; }
+fn h<T>(f: Fn(i64) -> i64 ! { }, x: T) -> i64 ! { } { return f(1); }
+fn caller() -> i64 ! {} { let g = fn(x: i64) -> i64 { return logs(); }; return h(g, 1); }
+";
+    assert_eq!(
+        compile_module_codes(local_free),
+        vec!["E001"],
+        "a closure-typed local, the generic free twin"
+    );
+    assert_eq!(
+        compile_module_codes(local_assoc),
+        vec!["E001"],
+        "a closure-typed local passed to a generic impl's associated function"
+    );
+    let local_pure = local_assoc.replacen("{ return logs(); }; return", "{ return x; }; return", 1);
+    assert_ne!(local_pure, local_assoc, "the control's edit applied");
+    assert_eq!(
+        compile_module_codes(&local_pure),
+        Vec::<String>::new(),
+        "a pure closure-typed local is accepted"
+    );
+}
+
 /// Same pin for the non-generic method path.
 #[test]
 fn nongeneric_method_concrete_row_is_enforced() {

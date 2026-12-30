@@ -1,0 +1,451 @@
+{
+  "tools": {
+    "Cargo.lock": "e358c462ac1537f2345dd977c4d026f31c96e1ae3c84161287ae9918d993bf1e",
+    "Cargo.toml": "183520bb15774166fca212fcf43572800c8a28c3391fb2ee1a1224f1beb47daa",
+    "crates/sigil-cli/Cargo.toml": "29bf9a432c87fe6194f4881f7268b662bc98ab91357253cc10a0852168d0b79b",
+    "crates/sigil-cli/src/args.rs": "a016373d1fe0b48ab670e8bc15a59aaa56f335aff806638a8c1a908068935ac4",
+    "crates/sigil-cli/src/cert_gate.rs": "7aa2d9ede55a3a483d30450663d598e049625d2672c39b679b2180e927684729",
+    "crates/sigil-cli/src/cert_provenance.rs": "9f2d1dd3695249f5e639ca56f275ea7dce5a5dad29f13ea536a4431d60f90446",
+    "crates/sigil-cli/src/check_run.rs": "410294e982bab5a7a15d7c8be45f45a18fb30eecb884c8697cf653204f307860",
+    "crates/sigil-cli/src/forge.rs": "27aaa52eef6dc8b7b8f386b4931b194f02ecaf8e8620675d6bb96f3efec2c009",
+    "crates/sigil-cli/src/info.rs": "55df9b9ad93ebfaa70d4b4ac1a887ccf7b50af210005c59d1740050dc3500840",
+    "crates/sigil-cli/src/json_envelope.rs": "e98a2c25c78e0141eb60f1a27a5b6f2ecd7229d17bdbf36d7c30150ae1c944be",
+    "crates/sigil-cli/src/main.rs": "ebbc685473eb850beb7f9663a6d0bd47638290c3deb58441d086b75040aedd88",
+    "crates/sigil-cli/src/package_artifacts.rs": "ebf93b5852192f7ab8b310cada3e6ec51acb35bdaac65d20f79c8ffcbda5b25b",
+    "crates/sigil-cli/src/registry_cmd.rs": "92d04ba4c51428b09fd710d9ee2755318a08f706052ae0f2e03695cfca3ef0cf",
+    "crates/sigil-cli/src/translate.rs": "036e611155ea4459d90fb23660da1faf782836e87bab73ef98ef32cba5bf3f39",
+    "crates/sigil-frontends/Cargo.toml": "c07f80fce6cd8569df33077a685f971bcc7376204b4ff58a2b0bb62db6815784",
+    "crates/sigil-frontends/src/lib.rs": "52eee52e5bfb76c274769ba80855c93835975714a8bcc0dd9ad608b23cb29a0e",
+    "crates/sigil-frontends/src/rust/check.rs": "d94787ec83e47a9802cb2a2f348727752a3020d0ba1df03fe41e4e32a9c1c9fd",
+    "crates/sigil-frontends/src/rust/emit.rs": "55283e0103caf848725e1ed50a2a981deb3f0b7a9d2134321ad185f70ddbe8c9",
+    "crates/sigil-frontends/src/rust/lexer.rs": "4f9976fec8451d27b3220bcf44170eafcf819ec1f30bf9a1b2d3ba253645d367",
+    "crates/sigil-frontends/src/rust/mod.rs": "361ee06c3fd8f0c58f1eed36690a286d1dc21ca9486ae7bc3309c9af63bcb641",
+    "crates/sigil-frontends/src/rust/parser.rs": "b7d385493f147fd5ebd58b1fc49c6f507002670b58118dd9c25aed2a8548ffed",
+    "crates/sigil-frontends/src/solidity/check.rs": "a98ebfe8fd0fb0b54ec707a4846c37c1d5c7d1df81d01390ff779c8384e656a4",
+    "crates/sigil-frontends/src/solidity/check/lower.rs": "b72fcb29a8267b49fef44f60dfb6e8bd4e594ee31a53fef8906636661ea6d015",
+    "crates/sigil-frontends/src/solidity/desugar.rs": "f632959672dea0eed5697b40dbfbdd04969bf2befe9e98920f7c56d170a6838d",
+    "crates/sigil-frontends/src/solidity/desugar/cap_guards.rs": "481fb82c69c787d26b304329fdef27bd4ef99ec8f5322570bb95652076b88f4e",
+    "crates/sigil-frontends/src/solidity/desugar/inlining.rs": "609a58c7b7a8392e0a83c14e04ba654934ff8ba5df002923ebdad59834c5780b",
+    "crates/sigil-frontends/src/solidity/desugar/lowering.rs": "cd17957c62e10760ca8cb28afc110cdc0c55f617f45da831d10c211f0a053681",
+    "crates/sigil-frontends/src/solidity/desugar/preprocess.rs": "2bcfa84d0a74eeab02261af3a6e245630b10caa6f8e925db98ec0a5232761d60",
+    "crates/sigil-frontends/src/solidity/desugar/storage.rs": "852f2c3e3df25207822aed4d7f324b25ae1108e324f438fba130b7af84139595",
+    "crates/sigil-frontends/src/solidity/desugar/transfers.rs": "08955fa53f046d7560d705712fa3831f715d1abd05e7f1ceacd502c453b9972b",
+    "crates/sigil-frontends/src/solidity/emit.rs": "bc0877dea93c1505e26fdb61fac7fc7ecca915d3f909a64276326608878850bd",
+    "crates/sigil-frontends/src/solidity/flatten.rs": "f5a1e5368a2c760bcbc894585cca0c6ba6242b58987f9d46cc829fd39c60f033",
+    "crates/sigil-frontends/src/solidity/lexer.rs": "95a649b283510d3357409edbad622327002d3f5ce4db47202c1b416208844327",
+    "crates/sigil-frontends/src/solidity/mod.rs": "6fbcf08e7fd03bdc8ea39a9632b8dbcc7877bed440f163f86665716114e0eda5",
+    "crates/sigil-frontends/src/solidity/parser.rs": "241d8808fd5c41e957aba517b48534f9573c1fe8d453b4be4e37f0806d9dd98b",
+    "crates/sigil-frontends/src/solidity/project.rs": "e336ffee50d7ebc9ec1e9fd2a9902a5617f5ab430c6e4473d40e71cb5cdefa9f",
+    "crates/sigil-frontends/src/typescript/check.rs": "b471ca2187c460cc5a1ed5869b56c884f3f383f9de65d68f2ec17b9500a9928f",
+    "crates/sigil-frontends/src/typescript/desugar.rs": "1308aeb4985756ff060baab43eca0ead2242fcab5b7fd2a934124b16c39e2437",
+    "crates/sigil-frontends/src/typescript/emit.rs": "1172bb8f10cafe6d9d3278ed8a2f64cb11ec272d354589b59071a585cfe2402f",
+    "crates/sigil-frontends/src/typescript/lexer.rs": "196534cf6430124ab6bafff440f74be2c6ec8f9757193f0343e922c725461130",
+    "crates/sigil-frontends/src/typescript/mod.rs": "ca982008cb13dcab50b1e23b7d33a74323284f0c42c8175ee1edb2f27cadc3d0",
+    "crates/sigil-frontends/src/typescript/parser.rs": "16191aafa97483a8dc11b6e23942eb6118af2513bff10b3dbe8acdcbe3c8405a",
+    "crates/sigil-registry/Cargo.toml": "37f693c46f7080620841764c08b1a852ce93832412712247e5e3684c0b862044",
+    "crates/sigil-registry/src/lib.rs": "6f5a592726f99e31268169680cb5753ed2a54e41d8154cf4082e5a1dfd0b98f2",
+    "rust-toolchain.toml": "e5b0e9869e8ce437ba3ddaec34ffee3e86278dbf42e5515e61bf840cf3e41907",
+    "tools/functional_evidence/audit.py": "af9728dea3a5f57b4cebd310b962dc9f6d5a483960f8804917c50ab12a6df3d4",
+    "tools/functional_evidence/record.py": "c7a258bd89628f6d0a25982edf196f21aeb71a18e0f889da9e5d70e68f38a7ed",
+    "tools/functional_evidence/service.py": "b8105f3dea48418d1adb412a88596ac1c4df14259ff414f2e9557dc9333cb55a",
+    "tools/functional_evidence/supervise.py": "681833ae5c934cee8fef6eeaaf8c92726c8a4cb957c10f1338df05eaedaed122",
+    "tools/functional_evidence/transport.py": "0c6c74bb107c4a9045c293b0762d52af2332dd54953c326263cc15c872deb018"
+  },
+  "inputs": {
+    "ActorBatches/Audit.lean": "a3f2bd1912be14cbddabfd4bce3dfa6f3949e95406ed0aa3cb3b8cd9204b45c1",
+    "ActorBatches/Check.lean": "caaab011a25a3c92db530c62d5840b3b02fb6e8f2a16e604648296be2aa5b49c",
+    "ActorBatches/Clients.lean": "706dcf4f9191d2a98f95ebdd96db77b59cf67dd7f60f6fc61405d7366091ac13",
+    "ActorBatches/Coherence.lean": "f94024260e9046ff71e08804240769c73062da5c15c0d94ba8907ce3be682ceb",
+    "ActorBatches/Compare.lean": "dbf43742444f535ca8fa04afddae73b41b7fa3fbef3315669126de427d109424",
+    "ActorBatches/Controls.lean": "7451257fba6f37e33922e0e9c9cb53c3ca2363b1479f60b6db02f93b567c7072",
+    "ActorBatches/Cursor.lean": "d8ac93cdf7a2fecb2858351be7ba9f18eef7603b0fa00fd366db2a99fbc03edf",
+    "ActorBatches/Drain.lean": "3dab03879db16e8b6fe490d1ef56f2a91585cb3d10957b08e1bb1e2958330653",
+    "ActorBatches/Guarantee.lean": "b15759a030fbe0750f1659507542622b74e330d6901e7bc56ac3fb3072de33eb",
+    "ActorBatches/Prefix.lean": "35a1b744009931199bd89ad245d70a52ba00cae091166a24c9bcd826007852fe",
+    "ActorBatches/Progress.lean": "6bdbd1a07835699dbe8b4321110602b8a8fbb7ede13e229d08edaa867639ba89",
+    "ActorBatches/Queue.lean": "a3df826572681601f34978cd894ff07fd2bbbd644a234230447e7b5e6bda295a",
+    "ActorBatches/Replay.lean": "b49f83eced321226c26c61aad1fd1fb673a5cb0ecdeb82966d9e2d2ceb628d6f",
+    "ActorBatches/Retention.lean": "9f9c6e24eb053d1a7a722a99fa31e7f7704caa33d5b6e28ed3c17fbdfac49014",
+    "ActorBatches/Run.lean": "4a6652fae29aa70196d053a6901716c9735c067bc8f54ad4977d4380aa43f7ef",
+    "ActorBatches/Schedule.lean": "32a110121ea6240ac844ea4036bcf56dc8202daf3a66a001add8da5ffc191b89",
+    "ActorBatches/Turn.lean": "8de05c8308113c456f04cd8ca4dd34673fab8a1a4814f0ebaabca7d83edca71a",
+    "ActorBatches/Witness.lean": "859c13e7abc2644b84db31d4f835a36ad9b7e9af984aa49fcb171954d7f15ca7",
+    "ActorBatches/probe.rs": "bc495fe3814058a962c040857be43841e31b8aa731e1141a6c13c5186cafd639",
+    "ActorCounter/Audit.lean": "31ee26034e51fc7c39b9d19d48fb74c95172f6a0185983df4b82c9cb7b459194",
+    "ActorCounter/AuditLog.lean": "72b14ff0ea3ab118ce28278781991b59a5a229ecfe4bd4e3d0e463b772dc1e73",
+    "ActorCounter/Check.lean": "9201329ecdba3c9f16b16c96231908e4c730ecb8d96e86743ef5b4e84651ce91",
+    "ActorCounter/Controls.lean": "d26a366646f87deabfaf6f64613e13928cc992bd396cd6d177558531f1eafae9",
+    "ActorCounter/Dispatch.lean": "802e6131cb4cb02ad4044dff5b0b11991fc6ea95ecd28582d1d5c848a92b189e",
+    "ActorCounter/History.lean": "23d3e1acbc767be2c32128f7528baff913c3212eab062c86dd51e54957a97f02",
+    "ActorCounter/Image.lean": "9ce3ffd706d4d9976e065a2860721e5dd5a60ddb72cb18c5f3d03d5c1dd5a9ab",
+    "ActorCounter/Iteration.lean": "a08291da2da187f924867da918f65e14f4b7d239a1bc32c17161c2453489a623",
+    "ActorCounter/Loop.lean": "259031c5b075d94df6257f99be4b54426f74e2b7ef6630006b3975d9d5797516",
+    "ActorCounter/Machine.lean": "bccb8679b3a29c20dca6b9dd65b0b2a050c563abcba83b989231bae54c52d4e2",
+    "ActorCounter/Mailbox.lean": "d462c7bda9b2f5381cb59c82043ea9e8a08f47abba1b917d1096719c1d496d02",
+    "ActorCounter/Progress.lean": "602c4afaa54a85ed61cd8b6e8334888d0bd0f51c5c69bd57d2c45cd3d66a3a21",
+    "ActorCounter/Run.lean": "6450ccbdabda0df14a2c458aca0b16bf53c31e69572ace428217bfacf91c9782",
+    "ActorCounter/Wire.lean": "0dc94367121750a5dcfb162f7f33e01a336d67ab744fb7508f4fc1352d11f76f",
+    "ActorCounter/Witness.lean": "48696671d83f621f750fcc3dbd34a06cb4c8ae421b4c87da37d2da87a3d5b045",
+    "ActorCounter/counter.sigil": "bd378458aeeb4632d8712699e729c1d0457653d909423e14af32519021f028e4",
+    "ActorCounter/probe.rs": "4fd2f844d0c9a777be489277594838db9367a5ddcc150023156769f7389010f1",
+    "ActorTransfer/Audit.lean": "9b2da0253d322a9711ab5800cbce1e58c97ab7eb4a148b6124219dcf0b8acd2a",
+    "ActorTransfer/AuditLog.lean": "75549d6cc7d6167cf36bff79aa47f4e8cd1f14033f8eb712903c14acf7335d7d",
+    "ActorTransfer/Boot.lean": "5ad4e3b9fe74c9b111c3d637ddd6e2cbe9c5fa1355e77b8390aaf4cecfdff656",
+    "ActorTransfer/Check.lean": "5f8706745afecfd8d32654efe8cbf1045c57f6491f0387e710fd77feb054bbe0",
+    "ActorTransfer/Controls.lean": "162ac9aac702f58ebb0d5ff679de49c616422b47310eaee7624ed9d91261c4a6",
+    "ActorTransfer/Image.lean": "61d95e8ebb7aabf6a5023c9f3c6470dedf347a8d485cf8bc3e15b9107a8436c0",
+    "ActorTransfer/Ledger.lean": "fcfb765c7d3919f34317916becf6882e32f73440a8e0d2b9b167a765b0db223e",
+    "ActorTransfer/Progress.lean": "145cb997878ce09894528254d207aecc81f8d448ae87f87731f792a4491e4bd3",
+    "ActorTransfer/Run.lean": "469d704bd8c2f5880adaa21b2b317c4c74393860fdd0bf4d07c18e33304b60b0",
+    "ActorTransfer/Schedule.lean": "e6e6005767f1df6331774adb265a498cd68b5ba0b142dbe027f9b5e05501baa4",
+    "ActorTransfer/Service.lean": "9ca5068ef11f008052567ee2ba83ab1618d32a03695738dffea76ae31c5d44e1",
+    "ActorTransfer/Start.lean": "1e3a2a1e66b2b332905e6b503e452fe36b6230eb0d565bb3cd9d908c7969dbb8",
+    "ActorTransfer/Witness.lean": "09b06db543b200b273b4808698002a03a3323cb7edece615035709465a1174bc",
+    "ActorTransfer/Worker.lean": "74275cb193e3fcbc90601345ec3de0625c457988891ce05fad87d5b86a75c889",
+    "ActorTransfer/probe.rs": "d3e5aca3b20498e9168e36e32ce667439ee3ead741ff21dcfd976ad00864ef14",
+    "ActorTransfer/transfer.sigil": "eb8d1e6ef7ce8cae768a0f9d8c367713af8d6a5132da98ce52089feaeada8ed9",
+    "Functional/Air.lean": "88cd05088083615f6498e9fa0a6d431c4573a0559748abe83a96a95d8777d861",
+    "Functional/Lowering.lean": "e64529b4046ba8f1851878d772e2262335182ff407ca21892df4d92296c3a1b0",
+    "Functional/Machine.lean": "364bb063d3438ae062d133c4a107e3bef50397139b5fc9fd158d4b7b99636227",
+    "Functional/Pilot/Check.lean": "0118e75a27a3e9666fb980c5523c7a2f418349aa5ab314aba3864aea93b1a666",
+    "Functional/Pilot/Echo.lean": "55489b9febba2b18499017e10aa123e138b3f448a738771053862d8c4c45efee",
+    "Functional/Pilot/Line.lean": "2cc153ad9f8065f36e6051eb9059b30c5b240429997699b3041c349bfdcf85bb",
+    "Functional/Pilot/Rules.lean": "50b8e829361fc78813b8c0119375009328cb64a39baae38b24715aac40c3377d",
+    "Functional/Pilot/Scan.lean": "51b6e91a110b19a40e9e0c2bb96bea0fe8b19cd247265252591cd05f3665b360",
+    "Functional/Wasm/Binary.lean": "0ec5083d434e1aade007781428815eea3f79af0673d24cab6c8463ea4521e683",
+    "SourceCore/Reach.lean": "f88867645aa0a15f8ed51c72fb366e41ab8ec74d983e6f41072587d8a62a4723",
+    "lean-toolchain": "72681913b978b3f7c2f48229836771f736f6e97d833917726b2263afbc6108ed"
+  },
+  "deps": [
+    "Functional/Air",
+    "Functional/Machine",
+    "Functional/Pilot/Echo",
+    "Functional/Pilot/Rules",
+    "Functional/Pilot/Scan",
+    "Functional/Pilot/Line",
+    "Functional/Pilot/Check",
+    "Functional/Lowering",
+    "Functional/Wasm/Binary",
+    "SourceCore/Reach"
+  ],
+  "suites": {
+    "counter": {
+      "files": "5dbd6977e9c22e5073489f29a133cb960aab93fcce2a12e17d3626b077ae2f95",
+      "modules": [
+        "Wire",
+        "Image",
+        "Machine",
+        "Loop",
+        "Iteration",
+        "Dispatch",
+        "Mailbox",
+        "History",
+        "Progress",
+        "AuditLog",
+        "Check",
+        "Witness",
+        "Controls"
+      ],
+      "expected": {
+        "counter.wasm": "0259f0a0fa65fe35d34e5fee5be6c567553bfc7a5f68693e35286cb24e8d7bbe",
+        "double.wasm": "ad688133e87bcbad456c5e7ca54e466345406c425639e866f7964f11f1963337",
+        "counter.json": "292be68a2ac8234570935f6e23fd701d5eb9e82d8c0749c8ef8d5d983dcf85ad",
+        "double.json": "d6b97402ddd8d957b90bee9ea428ff392e59ed6669cb9a44cfc6daeef48a5571",
+        "host.jsonl": "5c4a67f14e14c5196a7afd6523ffca5392dbc6a3e1b9ca9cbbf1f29e9ca9bbde",
+        "machine.jsonl": "e3927563e8743c0a622cc9f4d5f9376e48c579f2faa6cdd1e9a71d6735b63577",
+        "counter-statements.jsonl": "15ef42c29c2483c142cec39e1914694ade71558efd9f1c182972a93be2f369e3",
+        "counter-closures.jsonl": "643d5df67da30a08a9f36936a001e2f3a5e7eb90240e3106f8d38750a34c63a2",
+        "counter-dependencies.jsonl": "8b0a18d0bb0e7ac180ad0b51e056e3de4446d469a23c5fe26e8e6953d815e4a2",
+        "Bad.lean": "52a3cf374264ef6a37653e8d30239d0342c0ac56b6b6461f9cf6775cbee8d264",
+        "audit.log": "e47107801063c2f80512791ea39e50bd3fc713423e019becfd4f32d7aa38bceb",
+        "bad.log": "4c1ec1047e0ccfe2921c03fdf8693eed450a11d88ed45304d8276433a78d752d"
+      },
+      "proof": {
+        "version": "actor-counter-v1",
+        "status": "research-only",
+        "policy_review": "pending",
+        "authorizes_execution": false,
+        "subject": {
+          "mode": "actor",
+          "entry": "Main__Tick",
+          "function": 8,
+          "handler": 635662282,
+          "actor": 1,
+          "cap": 0,
+          "state_bytes": 8,
+          "grant": 136,
+          "queue": 65536,
+          "audit": 100000
+        },
+        "proof": {
+          "theorems": 67,
+          "declarations": 2723,
+          "edges": 33258
+        },
+        "observations": {
+          "matching_boots": 3,
+          "stale_refusals": 6,
+          "rows": 3934,
+          "boot": 7,
+          "success": 372,
+          "exhaustion": 202,
+          "stale": 273,
+          "image_edits": 3336
+        },
+        "assumptions": [
+          "trusted compiler projection and descriptor capture, fixed single entry actor and no outer module",
+          "faithful serial external commands, 64-bit host, successful initialization, memory growth, storage and engine resources",
+          "fixed Wasm block semantics and call convention, cooperative debit, no earlier independent engine interruption"
+        ],
+        "pending": [
+          "runtime and engine correspondence, native execution and external authentication",
+          "multi-actor transfer, nested calls, supervision, replay and interacting schedules",
+          "production admission, disclosure review and release"
+        ]
+      },
+      "connections": {
+        "Witness.accepted": "Witness.linked valid_check correspondence simulation actual execute_exact loop_exact frame_slot compare returning memory_step guard_step",
+        "Witness.guarantee": "all_cuts every_prefix preserve authorized count_step charge_bound retention sequence",
+        "Witness.refuses_double": "check accepts Witness.image",
+        "Witness.linked": "binary declarations body updateCode guardCode",
+        "fair_cut": "wait_bound checked history",
+        "next_after_failure": "authorized dequeue",
+        "prefix_exact": "no_back_edge take_edge memory_step frame_ready",
+        "same_input": "checked",
+        "successful": "exact_reply dispatch parse",
+        "partial_commit": "routed parse_pack decode_emit"
+      }
+    },
+    "transfer": {
+      "files": "cdeebe3d931313002b4e5ed7eb2839b79570b1e58cb3269dba0a1bad3d51b332",
+      "modules": [
+        "Worker",
+        "Ledger",
+        "Image",
+        "Start",
+        "Boot",
+        "Service",
+        "Schedule",
+        "Progress",
+        "AuditLog",
+        "Check",
+        "Witness",
+        "Controls"
+      ],
+      "expected": {
+        "transfer.wasm": "eda58749f5f93aee52437110720e80f4409426a9953f07e09d51cad519bce9a0",
+        "extra.wasm": "579cc5d712087977da9883613f93dcff07e06c500ff663e68434e53bfc33ca8b",
+        "transfer.json": "170c9f3e1ce722bfe018ac8208e08722146dfcecb846122c0ca67b458c9cc55f",
+        "extra.json": "134b1ab95db3d14407f4cfd662ceee1b410f19cdc9a4892a8e4cf2add8251fd7",
+        "host.jsonl": "8c9ae0eb7eb6851ef4e30dd14256555724dcc1e5cd66ef198cc4afae335b0f98",
+        "machine.jsonl": "d1272dc29660dcfb62221fb578cfbf07ace72ed636f04eff742b9f36e6389024",
+        "transfer-statements.jsonl": "51258aa8b6518038ec3efc0faa9040c272bb4c92dbb68888ce6ed152ae037b2d",
+        "transfer-closures.jsonl": "251009c696c3f8a3561b2cec4f6ff9096fb6e66e53d2dd56052696b1c3cc454d",
+        "transfer-dependencies.jsonl": "6b54e97bf4a5f721bedfb67901620b74b525c1bdedd2b71bbee543d57393b1a1",
+        "Bad.lean": "02cacdf780e5cf2ffca304b96c445ea42f8ab0483420819ee5c391c55662f4fe",
+        "audit.log": "0c36fe55df3c7629a2a599a530fc553eb687a0dc22b2ba9703104828039dbab8",
+        "bad.log": "f5f31aca1b39ec73d77a0601a9ff1ecec788c5fd8fa3f089b279a30cfedf5e10"
+      },
+      "proof": {
+        "version": "actor-transfer-v1",
+        "status": "research-only",
+        "policy_review": "pending",
+        "authorizes_execution": false,
+        "subject": {
+          "mode": "actor",
+          "entry": "Main__Start",
+          "exports": [
+            "Main__Start",
+            "Worker__init",
+            "Worker__Tick"
+          ],
+          "functions": [
+            8,
+            9,
+            10
+          ],
+          "handlers": [
+            3796193677,
+            519326623
+          ],
+          "actors": [
+            1,
+            2
+          ],
+          "caps": [
+            0,
+            1
+          ],
+          "state_bytes": [
+            8,
+            8
+          ],
+          "grant": 192,
+          "split": 5,
+          "max_restarts": 2,
+          "queue": 65536,
+          "audit": 100000
+        },
+        "proof": {
+          "theorems": 55,
+          "declarations": 3002,
+          "edges": 35431
+        },
+        "observations": {
+          "matching_boots": 3,
+          "stale_refusals": 6,
+          "rows": 5856,
+          "boot": 24,
+          "accepted": 2880,
+          "idle": 48,
+          "restart": 48,
+          "success": 1845,
+          "exhaustion": 762,
+          "stale": 249,
+          "image_edits": 7136
+        },
+        "assumptions": [
+          "trusted compiler projection and descriptor capture, one Main and one Worker and no outer module",
+          "a single bootstrap Start, faithful serial Worker submissions and one-message pumps, 64-bit host, successful initialization, memory growth, storage and engine resources",
+          "fixed Wasm block semantics and call convention, cooperative debit, no earlier independent engine interruption"
+        ],
+        "pending": [
+          "runtime and engine correspondence, native execution and external authentication",
+          "arbitrary protocols, reusable entry, general replay effects, unbounded concurrency",
+          "production admission, disclosure review and release"
+        ]
+      },
+      "connections": {
+        "Witness.accepted": "Witness.linked sound_check matches_contract correspondence simulation implemented tick_exact completes atTest update translated resetFrame atReturn start_exact launch instr call replayInit tick",
+        "Witness.guarantee": "all_cuts serial_prefix history preserve unique_move transfer_exact split_exact retention sequence",
+        "Witness.refuses_extra": "check accepts Witness.image",
+        "Witness.linked": "binary declarations startCode setup question initCode",
+        "progress": "rank_bound checked history",
+        "no_amplification": "unique_move history",
+        "no_rollback": "implemented deliver settle",
+        "startup_prefix": "before_handoff start_exact",
+        "no_cycle": "wait_direction",
+        "no_second_start": "check admitted decodeJob"
+      }
+    },
+    "batches": {
+      "files": "5dd93f4197dc0e0efdf90a2035d24c86fa816e2e792e17eb0fb651b8adf49c8c",
+      "modules": [
+        "Drain",
+        "Prefix",
+        "Clients",
+        "Cursor",
+        "Turn",
+        "Queue",
+        "Schedule",
+        "Replay",
+        "Progress",
+        "Retention",
+        "Compare",
+        "Check",
+        "Guarantee",
+        "Coherence",
+        "Witness",
+        "Controls"
+      ],
+      "expected": {
+        "transfer.wasm": "eda58749f5f93aee52437110720e80f4409426a9953f07e09d51cad519bce9a0",
+        "extra.wasm": "579cc5d712087977da9883613f93dcff07e06c500ff663e68434e53bfc33ca8b",
+        "transfer.json": "170c9f3e1ce722bfe018ac8208e08722146dfcecb846122c0ca67b458c9cc55f",
+        "extra.json": "134b1ab95db3d14407f4cfd662ceee1b410f19cdc9a4892a8e4cf2add8251fd7",
+        "host.jsonl": "1d17c0df8160e8fc9c5d31c07c603610a58020756417b4df9ab243cb75bb3458",
+        "machine.jsonl": "446acae7a08688074bc7112c4074b253c30a47f29a9e693e3c1825abba15b5ba",
+        "batches-statements.jsonl": "d10e19a00fe96233a8a217aac55b37d473121783a5e0b9f7dfc74b2e2dbde3a0",
+        "batches-closures.jsonl": "097456ec4601346fc30955cb535d2266bf78e5e72d3c7bde20545e3b9e2c7115",
+        "batches-dependencies.jsonl": "528c40a7f2935c8fc8296c3aefdaa42e1d70578c0b40529e20947fe695ab90de",
+        "Bad.lean": "622c8178b7162b6bf22b92ef32a63957b9ad9aa7f4f541f48c6b456a16245ef9",
+        "audit.log": "37d1cc4423a1fa3430e7f1499760f523035cb717083625cf2e4daf5206757d7e",
+        "bad.log": "8b2d78cc9426579eb62f8cd24701aa6451ada2200861608a5b5026fee684429b"
+      },
+      "proof": {
+        "version": "actor-batches-v1",
+        "status": "research-only",
+        "policy_review": "pending",
+        "authorizes_execution": false,
+        "subject": {
+          "mode": "actor",
+          "entry": "Main__Start",
+          "exports": [
+            "Main__Start",
+            "Worker__init",
+            "Worker__Tick"
+          ],
+          "functions": [
+            8,
+            9,
+            10
+          ],
+          "handlers": [
+            3796193677,
+            519326623
+          ],
+          "actors": [
+            1,
+            2
+          ],
+          "caps": [
+            0,
+            1
+          ],
+          "state_bytes": [
+            8,
+            8
+          ],
+          "grant": 192,
+          "split": 5,
+          "max_restarts": 2,
+          "queue": 65536,
+          "audit": 100000
+        },
+        "proof": {
+          "theorems": 72,
+          "declarations": 3619,
+          "edges": 45990
+        },
+        "observations": {
+          "matching_boots": 3,
+          "stale_refusals": 6,
+          "rows": 11072,
+          "boot": 32,
+          "accepted": 6272,
+          "drain_success": 4025,
+          "attempts": 6304,
+          "recoveries": 64,
+          "exhaustion": 386,
+          "stale": 357,
+          "errors_after_progress": 646,
+          "pressure_drains": 2,
+          "pressure_dropped": 100001
+        },
+        "assumptions": [
+          "trusted compiler projection and descriptor capture, one Main and one Worker and no outer module",
+          "a single bootstrap Start, trusted coordinator preserving each client's input and serializing Worker posts and drains, 64-bit host, successful initialization, memory growth, storage and engine resources",
+          "fixed Wasm block semantics and call convention, cooperative debit, no earlier independent engine interruption"
+        ],
+        "pending": [
+          "runtime and engine correspondence, native execution and external authentication",
+          "general protocols and replay effects, reusable entry, host scheduling and thread semantics",
+          "production admission, disclosure review and release"
+        ]
+      },
+      "connections": {
+        "invariant": "refinement projected once numbers no_duplicate log_exact",
+        "executable": "checked actual_exact step_exact batched fast_loop loop_exact exact_fields same_log same_service same_turn",
+        "schedule_prefix": "invariant limits inside slice",
+        "interior": "refinement compose linearize batch_exact",
+        "refinement": "checked inputs offered post_exact scan_iff indexed",
+        "first_failure": "batch_exact cons_explains",
+        "response_bound": "append_history sufficient positive",
+        "eventual": "segment_split append_history sufficient positive",
+        "coherent": "invariant segment_split append_history",
+        "Witness.refuses_extra": "refinement"
+      },
+      "parent": "Witness.guarantee Witness.linked sound_check matches_contract correspondence simulation implemented tick_exact completes start_exact launch replayInit all_cuts serial_prefix history preserve unique_move transfer_exact split_exact retention"
+    }
+  }
+}

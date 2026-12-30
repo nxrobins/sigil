@@ -73,8 +73,9 @@ pub mod codes {
     /// An in-subset TS expression/statement is ill-typed (H2 spine); the
     /// translator's own sound checker rejects rather than emit a T-code.
     pub const FE301_ILL_TYPED: &str = "FE301";
-    /// A record construction omits a declared field (H1; compiler accepts it
-    /// silently, so the translator must enforce all-fields-present).
+    /// A record construction omits a declared field (H1). The compiler refuses such a
+    /// literal too (T284, since the IR-04 fix of 2026-11-10); the translator keeps its
+    /// own all-fields-present check so the mismatch names the TypeScript source.
     pub const FE302_MISSING_FIELD: &str = "FE302";
     /// An `if`/`while` condition is not statically `bool` (H4; no truthiness).
     pub const FE303_TRUTHY_CONDITION: &str = "FE303";
@@ -93,7 +94,8 @@ pub mod codes {
     pub const FE309_NON_BOOL_NEGATION: &str = "FE309";
     /// A cross-interface use relying on TS structural (not nominal) typing (H17).
     pub const FE310_STRUCTURAL_MISMATCH: &str = "FE310";
-    /// Relational `< <= > >=` on non-i64, or `==`/`!=` on unequal types (M7).
+    /// Relational `< <= > >=` on non-i64, or `==`/`!=` on unequal types (M7) or on two
+    /// records, which the compiler has no equality for (SD-1).
     pub const FE311_OPERAND_TYPE: &str = "FE311";
     /// A TS feature outside the FE2 subset (optional fields, methods, index
     /// sigs, extends, unions, interface generics, `/`/`%`, …) — fail-closed (H20).
@@ -241,9 +243,10 @@ pub mod codes {
     // ── FE4 (Solidity → SIGIL, SOL-STRUCT: `struct` → SIGIL records) ─────────────
     /// A struct CONSTRUCTION whose argument set does not EXACTLY match the declared
     /// fields (missing / extra / duplicate / wrong-arity / wrong field-type), OR a field
-    /// access of a field the struct does not declare. The trusted compiler FAILS OPEN on
-    /// record completeness (a record literal missing a field is silently accepted), so
-    /// the frontend is the SOLE gate — a mismatch would silently zero-fill / mis-shape.
+    /// access of a field the struct does not declare. The trusted compiler refuses a record
+    /// literal that omits or repeats a field (T284) or names one the record does not declare
+    /// (T120) since the IR-04 fix of 2026-11-10; the frontend keeps this check so the
+    /// mismatch is reported against the Solidity source, not the emitted SIGIL.
     pub const FE460_STRUCT_FIELD_MISMATCH_SOL: &str = "FE460";
     /// An unsupported struct SHAPE: a self-referential struct (a field whose type is the
     /// struct itself, directly or transitively — an infinite-size record), an empty
@@ -445,8 +448,9 @@ pub mod codes {
     // ── FE6 (Rust → SIGIL, RS3: structs → records) ──────────────────────────
     /// A struct construction whose fields do not EXACTLY match the declaration
     /// (a missing / unknown / duplicate field, or a field-value type mismatch).
-    /// The trusted compiler FAILS OPEN on record completeness (a record literal
-    /// missing a field is silently accepted), so the frontend is the SOLE gate.
+    /// The trusted compiler refuses a record literal that omits, repeats or adds a
+    /// field (T284 / T120) since the IR-04 fix of 2026-11-10; the frontend keeps this
+    /// check so the mismatch is reported against the Rust source.
     pub const FE640_STRUCT_FIELD_MISMATCH_RS: &str = "FE640";
     /// An unsupported struct SHAPE: a tuple struct (`struct P(i64)`), a unit
     /// struct (`struct U;`), an empty struct (`struct E {}`), or a generic struct

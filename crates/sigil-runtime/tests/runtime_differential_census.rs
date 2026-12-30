@@ -49,14 +49,17 @@ enum VerdictClass {
     NoEntry,
 }
 
-/// TOTAL over `ToolError`'s 3 variants (ephemeral.rs:68-72). A new variant fails to COMPILE here
-/// until classified — the walker_fence precedent (PR #558).
+/// TOTAL over `ToolError`'s 5 variants (ephemeral.rs). A new variant fails to COMPILE here
+/// until classified — the walker_fence precedent (PR #558). An entry with fewer than its two
+/// inputs is no entry the forge can call; an entry whose capability parameters the host did
+/// not grant is the host refusing to run it (2026-10-29), not the guest trapping.
 fn classify_tool(r: Result<ToolResult, ToolError>) -> VerdictClass {
     match r {
         Ok(_) => VerdictClass::Completed,
         Err(ToolError::FuelExhausted { .. }) => VerdictClass::FuelExhausted,
         Err(ToolError::Trapped { .. }) => VerdictClass::GuestTrap,
-        Err(ToolError::NoEntryPoint) => VerdictClass::NoEntry,
+        Err(ToolError::NoEntryPoint) | Err(ToolError::EntryArity { .. }) => VerdictClass::NoEntry,
+        Err(ToolError::EntryCapsUngranted { .. }) => VerdictClass::HostRejected,
     }
 }
 

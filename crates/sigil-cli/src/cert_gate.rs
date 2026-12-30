@@ -578,9 +578,19 @@ pub(crate) enum GateFailure {
         missing_in_runtime: Vec<String>,
         extra_in_runtime: Vec<String>,
     },
+    /// R822: bidirectional capability-grant mismatch between the compiled
+    /// entry's capability parameters (`CompileResult::entry_caps`, by type)
+    /// and the `--grant-cap` flags. `missing_in_runtime`: the entry takes a
+    /// type no flag grants; `extra_in_runtime`: a flag grants a type the
+    /// entry does not take. Unconditional — it does not wait for `--cert`.
+    CapsMismatch {
+        missing_in_runtime: Vec<String>,
+        extra_in_runtime: Vec<String>,
+    },
     /// R817: the cert asserts `solver_verified: false` — the Z3 flow-
-    /// sensitive proofs (capability flow, refinement discharge) never ran
-    /// for this artifact, so only the structural half was checked. The
+    /// sensitive capability-flow proofs never ran for this artifact
+    /// (refinement contracts are decided natively in every build since
+    /// DBC-1b), so the capability-flow half is unverified. The
     /// gate fails closed rather than accept an artifact whose security
     /// obligations were never discharged. Overridable for dev/CI via
     /// `SIGIL_ALLOW_UNVERIFIED_CERT=1`.
@@ -610,6 +620,7 @@ impl GateFailure {
             Self::WasmInnerMismatch { .. } => codes::R814,
             Self::WasmOuterMismatch { .. } => codes::R815,
             Self::EffectsMismatch { .. } => codes::R816,
+            Self::CapsMismatch { .. } => codes::R822,
             Self::SolverUnverified => codes::R817,
             Self::FormalEvidenceMismatch { .. } => codes::R819,
             Self::ProvenanceMismatch { .. } => codes::R820,
@@ -675,14 +686,34 @@ impl GateFailure {
                 }
                 format!("effect set mismatch: {}", parts.join("; "))
             }
+            Self::CapsMismatch {
+                missing_in_runtime,
+                extra_in_runtime,
+            } => {
+                let mut parts = Vec::new();
+                if !missing_in_runtime.is_empty() {
+                    parts.push(format!(
+                        "tool_main takes but no --grant-cap grants: [{}]",
+                        missing_in_runtime.join(", ")
+                    ));
+                }
+                if !extra_in_runtime.is_empty() {
+                    parts.push(format!(
+                        "--grant-cap grants but tool_main does not take: [{}]",
+                        extra_in_runtime.join(", ")
+                    ));
+                }
+                format!("capability grant mismatch: {}", parts.join("; "))
+            }
             Self::SolverUnverified => {
                 "artifact is not solver-verified (solver_verified: false): the Z3 \
-                 flow-sensitive proofs (capability flow, refinement discharge) did NOT run \
-                 for this artifact — this toolchain was built without the `solver` feature, \
-                 so refinement and capability-flow obligations were skipped, not discharged. \
-                 The gate fails closed rather than execute or accept unchecked code. Rebuild \
-                 with the `solver` feature, or set SIGIL_ALLOW_UNVERIFIED_CERT=1 to proceed \
-                 with a structural-only build deliberately."
+                 flow-sensitive capability-flow proofs did NOT run for this artifact — this \
+                 toolchain was built without the `solver` feature, so capability-flow \
+                 obligations were skipped, not discharged (refinement contracts were decided \
+                 natively). The gate fails closed rather than execute or accept unchecked \
+                 code. Rebuild with the `solver` feature, or set \
+                 SIGIL_ALLOW_UNVERIFIED_CERT=1 to proceed without the capability-flow proofs \
+                 deliberately."
                     .to_string()
             }
             Self::FormalEvidenceMismatch { reason } => {
@@ -790,7 +821,7 @@ pub(crate) fn load_cert_file_with_policy(
         .map_err(|error| map_certificate_document_error(path, error))
 }
 
-fn load_package_cert_file_with_policy(
+pub(crate) fn load_package_cert_file_with_policy(
     path: &std::path::Path,
     policy: &CertificateProvenancePolicy,
 ) -> Result<LoadedCertificate<sigil_compiler::package::PackageCertificateJson>, GateFailure> {
@@ -1060,6 +1091,35 @@ pub(crate) fn gate_forge_grants(
         Ok(())
     } else {
         Err(GateFailure::EffectsMismatch {
+            missing_in_runtime,
+            extra_in_runtime,
+        })
+    }
+}
+
+/// Bidirectional capability-grant check for `sigil forge`, by capability TYPE:
+/// the set of types the compiled entry takes after its two inputs
+/// (`CompileResult::entry_caps`, deduplicated) must equal the set the
+/// `--grant-cap` flags grant. Under-grant (the entry takes a type nobody
+/// granted) and over-grant (a flag for a type the entry does not take) are
+/// both refused, so a grant is never ambient and a flag never silent. Runs on
+/// every forge, cert or no cert: the forge has no capability table, so this
+/// gate is the whole of what "granting" an entry capability means.
+pub(crate) fn gate_forge_caps(
+    entry_caps: &[String],
+    cap_grants: &[String],
+) -> Result<(), GateFailure> {
+    let mut required: Vec<String> = entry_caps.to_vec();
+    required.sort();
+    required.dedup();
+    let mut granted: Vec<String> = cap_grants.to_vec();
+    granted.sort();
+    granted.dedup();
+    let (missing_in_runtime, extra_in_runtime) = effect_set_difference(&required, &granted);
+    if missing_in_runtime.is_empty() && extra_in_runtime.is_empty() {
+        Ok(())
+    } else {
+        Err(GateFailure::CapsMismatch {
             missing_in_runtime,
             extra_in_runtime,
         })
@@ -3120,6 +3180,59 @@ mod forge_gate_tests {
     }
 
     // ── gate_forge_grants: matched ───────────────────────────────────
+
+    // ── gate_forge_caps: the entry's capability parameters against --grant-cap ──
+
+    #[test]
+    fn gate_forge_caps_matched_types_succeed_whatever_the_counts() {
+        // Two DeclassifyCT parameters and one Declassify are three handles of two
+        // types; one flag per type grants them all.
+        let entry = vec![
+            "DeclassifyCT".to_string(),
+            "Declassify".to_string(),
+            "DeclassifyCT".to_string(),
+        ];
+        let flags = vec!["Declassify".to_string(), "DeclassifyCT".to_string()];
+        assert!(gate_forge_caps(&entry, &flags).is_ok());
+        assert!(gate_forge_caps(&[], &[]).is_ok());
+    }
+
+    #[test]
+    fn gate_forge_caps_ungranted_type_is_missing() {
+        let entry = vec!["DeclassifyCT".to_string(), "Declassify".to_string()];
+        let flags = vec!["DeclassifyCT".to_string()];
+        match gate_forge_caps(&entry, &flags) {
+            Err(GateFailure::CapsMismatch {
+                missing_in_runtime,
+                extra_in_runtime,
+            }) => {
+                assert_eq!(missing_in_runtime, vec!["Declassify".to_string()]);
+                assert!(extra_in_runtime.is_empty());
+            }
+            other => panic!("an ungranted type must be refused: {other:?}"),
+        }
+        assert_eq!(
+            gate_forge_caps(&entry, &[])
+                .expect_err("no flags at all")
+                .code(),
+            codes::R822
+        );
+    }
+
+    #[test]
+    fn gate_forge_caps_flag_for_a_type_the_entry_lacks_is_extra() {
+        let flags = vec!["Declassify".to_string()];
+        match gate_forge_caps(&[], &flags) {
+            Err(GateFailure::CapsMismatch {
+                missing_in_runtime,
+                extra_in_runtime,
+            }) => {
+                assert!(missing_in_runtime.is_empty());
+                assert_eq!(extra_in_runtime, vec!["Declassify".to_string()]);
+            }
+            other => panic!("an over-grant must be refused: {other:?}"),
+        }
+    }
 
     #[test]
     fn gate_forge_grants_empty_both_sides_succeeds() {

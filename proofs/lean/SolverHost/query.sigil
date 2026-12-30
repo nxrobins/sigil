@@ -1,0 +1,7 @@
+#[ring(outer)] #[trusted] module tool;
+
+use sigil::z3;
+
+pub fn tool_main(input_ptr: i32, input_len: i32) -> i64 ! { Z3Solve, FFI, Unsafe } {
+    return z3::check(input_ptr, input_len);
+}

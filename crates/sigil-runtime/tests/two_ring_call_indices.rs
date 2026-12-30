@@ -96,3 +96,24 @@ fn outer_first_actor_handler_calls_the_named_inner_helper() {
         .unwrap_or_else(|e| panic!("drain: {e:?}"));
     assert_eq!(delivered, 1, "the boot Start delivers without trapping");
 }
+
+/// LG-5 (`docs/specs/lexical-generics.md`, #768): a generic defined and called inside ONE ring
+/// is emitted in that ring whatever module sorts first, so the instance runs and returns the
+/// value the source names — never the same-signature decoy the other ring holds, and never a
+/// refusal. p2b/tworing refused both layouts with R007 because the instance was filed under
+/// the first module and took its ring.
+#[test]
+fn a_generic_instance_runs_in_its_callers_ring_in_both_layouts() {
+    let inner_first = "module first;\n\
+        fn decoy(x: i64) -> i64 { return 99; }\n\
+        #[ring(outer)]\nmodule tool;\n\
+        fn ident<T>(x: T) -> T { return x; }\n\
+        pub fn tool_main(i: i64, l: i64) -> i64 { let v: i64 = ident(42); return 0 - v; }\n";
+    assert_eq!(common::run_returning_negative(inner_first), 42);
+    let outer_first = "#[ring(outer)]\nmodule tool;\n\
+        fn decoy(x: i64) -> i64 { return 99; }\n\
+        module app;\n\
+        fn ident<T>(x: T) -> T { return x; }\n\
+        pub fn tool_main(i: i64, l: i64) -> i64 { let v: i64 = ident(42); return 0 - v; }\n";
+    assert_eq!(common::run_returning_negative(outer_first), 42);
+}

@@ -1,0 +1,11 @@
+// T062: a generic defined in another module is not in scope by bare name; import its module with `use` like any other function (LG-1, docs/specs/lexical-generics.md)
+// expect-error: T062
+module lib;
+pub fn ident<T>(x: T) -> T {
+    return x;
+}
+module app;
+pub fn run() -> i64 {
+    let v: i64 = ident(42); // MUTATION_SITE
+    return 42;
+}
