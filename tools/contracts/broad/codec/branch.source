@@ -1,0 +1,21 @@
+module hex;
+
+pub fn digit(x: i64) -> i64 {
+    if x < 10 { return x + 48; }
+    return x + 87;
+}
+
+module tool;
+use codec::hex;
+
+pub fn tool_main(p: i64, n: i64) -> i64 ! { Alloc } {
+    let dst = alloc(n * 2 + 1);
+    let mut i = 0;
+    while i < n {
+        let b = load8(p + i);
+        store8(dst + i * 2, hex::digit(b / 16));
+        store8(dst + i * 2 + 1, hex::digit(b % 16));
+        i += 1;
+    }
+    return dst * 4294967296 + n * 2;
+}

@@ -1,0 +1,8 @@
+module sample;
+
+pub fn count_up(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    return count_up(n - 1) + 1;
+}

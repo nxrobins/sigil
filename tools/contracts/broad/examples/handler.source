@@ -1,0 +1,12 @@
+module sample;
+
+effect LocalOffset { fn read(val: i64) -> i64; }
+
+fn plus(x: i64, y: i64) -> i64 ! { LocalOffset } {
+    let delta: i64 = perform LocalOffset.read(y);
+    return x + delta;
+}
+
+pub fn add(x: i64, y: i64) -> i64 {
+    return handle plus(x, y) { LocalOffset.read(value) => resume value };
+}

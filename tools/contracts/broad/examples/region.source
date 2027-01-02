@@ -1,0 +1,12 @@
+module sample;
+
+record Pair { first: i64, second: i64 }
+
+pub fn add(x: i64, y: i64) -> i64 ! { Alloc } {
+    let mut out: [i64; 1] = [0];
+    region scratch(64) {
+        let p: Pair = Pair { first: x, second: y };
+        out[0] = p.first + p.second;
+    };
+    return out[0];
+}

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "fees": {},
+  "heads": [
+    {
+      "state": "encode",
+      "pc": 3,
+      "locals": [[0, "p"], [1, "n"], [2, "lo"], [3, "hi"], [4, "i"]]
+    }
+  ]
+}

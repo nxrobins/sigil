@@ -1,0 +1,150 @@
+import Std
+
+/- Stage E proof target. The trusted elaborator partitions decoded straight-line
+   paths at loop headers, emits safety and heap VCs, and relates every guarded
+   segment to one or more steps of the reference. A terminal segment reports a
+   return. Within a path every cooperative debit has amount one. -/
+namespace Broad
+
+structure Edge where
+  rank : Int
+  next : Int
+  actual : Int
+  expected : Int
+  ticks : Int
+  price : Int
+  again : Bool
+
+def Good (e : Edge) : Prop :=
+  0 ≤ e.rank ∧ e.actual = e.expected ∧ 0 ≤ e.ticks ∧ e.ticks = e.price ∧
+    (if e.again then 0 ≤ e.next ∧ e.next < e.rank else e.next = -1)
+
+def Valid (rel : Edge → Prop) : Prop := ∀ e, rel e → Good e
+
+/-- Only runs following the selected successor and stopping at a return. -/
+inductive Run (rel : Edge → Prop) : Int → Int → Int → Nat → Nat → Prop
+  | done {e} : rel e → e.again = false →
+    Run rel e.rank e.actual e.expected e.ticks.toNat e.price.toNat
+  | step {e x y n k} : rel e → e.again = true → Run rel e.next x y n k →
+    Run rel e.rank x y (e.ticks.toNat + n) (e.price.toNat + k)
+
+inductive Answer
+  | stopped (paid : Nat)
+  | result (paid : Nat) (v : Int)
+
+def meter (v : Int) (n b : Nat) :=
+  if n ≤ b then Answer.result n v else Answer.stopped b
+
+def Accurate (rel : Edge → Prop) : Prop :=
+  ∀ r x y n k, Run rel r x y n k →
+    x = y ∧ n = k ∧ ∀ b, meter x n b = meter y k b
+
+theorem accurate {rel} (h : Valid rel) : Accurate rel := by
+  intro r x y n k run
+  suffices x = y ∧ n = k by
+    exact ⟨this.1,this.2,by intro; rw [this.1,this.2]⟩
+  induction run with
+  | @done e he _ =>
+    have ok := h e he
+    exact ⟨ok.2.1,by rw [ok.2.2.2.1]⟩
+  | @step e _ _ _ _ he _ _ ih =>
+    have ok := h e he
+    exact ⟨ih.1,by rw [ok.2.2.2.1,ih.2]⟩
+
+def Bounded (rel : Edge → Prop) : Prop :=
+  ∀ (path : Nat → Edge) (n : Nat),
+    (∀ i, i < n → rel (path i) ∧ (path i).again = true ∧
+       (path i).next = (path (i+1)).rank) →
+    n ≤ (path 0).rank.toNat
+
+theorem bounded {rel} (h : Valid rel) : Bounded rel := by
+  intro path n follows
+  have descending : ∀ i : Nat, i ≤ n →
+      (path i).rank.toNat + i ≤ (path 0).rank.toNat := by
+    intro i hi
+    induction i with
+    | zero => simp
+    | succ i ih =>
+      have prev := ih (by omega)
+      obtain ⟨he, more, link⟩ := follows i (by omega)
+      have dec := (h _ he).2.2.2.2
+      rw [if_pos more] at dec
+      omega
+  have last := descending n (by omega)
+  omega
+
+/-- The frontend must supply a total step on reachable, invariant-bearing
+    states. Successors here are the actual successor states of that step. -/
+structure System (S : Type) (rel : Edge → Prop) where
+  rank : S → Int
+  take : S → Edge
+  advance : S → S
+  covered : ∀ s, rel (take s)
+  here : ∀ s, (take s).rank = rank s
+  there : ∀ s, (take s).again = true → (take s).next = rank (advance s)
+
+inductive Plays {S : Type} {rel} (sys : System S rel) : S → Int → Int → Nat → Nat → Prop
+  | done {s} : (sys.take s).again = false →
+      Plays sys s (sys.take s).actual (sys.take s).expected
+        (sys.take s).ticks.toNat (sys.take s).price.toNat
+  | more {s x y a b} : (sys.take s).again = true →
+      Plays sys (sys.advance s) x y a b →
+      Plays sys s x y ((sys.take s).ticks.toNat + a) ((sys.take s).price.toNat + b)
+
+def Total (rel : Edge → Prop) : Prop :=
+  ∀ {S : Type} (sys : System S rel) (s : S), ∃ x n, Plays sys s x x n n ∧ Run rel (sys.rank s) x x n n
+
+theorem total {rel} (h : Valid rel) : Total rel := by
+  intro S sys s
+  suffices ∀ k : Nat, ∀ p, (sys.rank p).toNat ≤ k →
+      ∃ x n, Plays sys p x x n n ∧ Run rel (sys.rank p) x x n n from this _ s (Nat.le_refl _)
+  intro k
+  induction k using Nat.strongRecOn with
+  | ind k ih =>
+    intro p bound
+    have edge := sys.covered p
+    obtain ⟨_,result,_,price,dec⟩ := h _ edge
+    have here := sys.here p
+    rw [← here]
+    cases b : (sys.take p).again with
+    | false =>
+      have stop := Plays.done (sys := sys) (s := p) b
+      have done := Run.done edge b
+      rw [result,price] at stop done
+      exact ⟨_,_,stop,done⟩
+    | true =>
+      have link := sys.there p b
+      rw [if_pos b] at dec
+      obtain ⟨x,n,next,run⟩ := ih (sys.rank (sys.advance p)).toNat (by omega) (sys.advance p) (Nat.le_refl _)
+      rw [← link] at run
+      have more := Plays.more (s := p) b next
+      have step := Run.step edge b run
+      rw [price] at more step
+      exact ⟨_,_,more,step⟩
+
+/-- Framing of each byte store; composition preserves any disjoint view. -/
+abbrev Memory := Int → UInt8
+def store (m : Memory) (p : Int) (v : UInt8) : Memory := fun i => if i = p then v else m i
+def Frame (m n : Memory) (lo hi : Int) :=
+  ∀ i, i < lo ∨ hi ≤ i → n i = m i
+
+theorem store_frame (m : Memory) (p lo hi : Int) (v : UInt8) (h : lo ≤ p ∧ p < hi) :
+    Frame m (store m p v) lo hi := by
+  intro i outside
+  simp only [store, if_neg (show i ≠ p by omega)]
+
+theorem compose_frame {a b c lo hi} (h : Frame a b lo hi) (k : Frame b c lo hi) :
+    Frame a c lo hi := fun i p => (k i p).trans (h i p)
+
+theorem split_sequence {α} (xs : List α) (cut : Nat) : xs.take cut ++ xs.drop cut = xs :=
+  List.take_append_drop _ _
+
+theorem pack (p n : Int) (h : 0 ≤ p ∧ p+n ≤ 65536 ∧ 0 ≤ n) :
+    let v := p*4294967296+n
+    0 ≤ v ∧ v < 9223372036854775808 ∧ v / 4294967296 = p ∧ v % 4294967296 = n := by
+  dsimp
+  omega
+
+theorem signed (v : Int) (bound : -9223372036854775808 ≤ v ∧ v < 9223372036854775808) :
+    (v+9223372036854775808) % 18446744073709551616 - 9223372036854775808 = v := by
+  omega

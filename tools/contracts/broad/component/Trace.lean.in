@@ -1,0 +1,108 @@
+/- Cut addresses and input tuples come from the validated guest.
+   A debit that cannot be paid stops execution before any later write. -/
+structure Edit where
+  atByte : Int
+  val : Int
+  paid : Int
+
+def commitEdits (m : Memory) (b : Nat) : List Edit → Memory
+  | [] => m
+  | e :: es =>
+    if e.paid ≤ b then
+      commitEdits (store m e.atByte (UInt8.ofNat e.val.toNat)) b es
+    else m
+
+def Inside (lo hi ticks : Int) (es : List Edit) :=
+  ∀ e ∈ es, lo ≤ e.atByte ∧ e.atByte < hi ∧ 0 ≤ e.val ∧ e.val < 256 ∧
+    0 ≤ e.paid ∧ e.paid ≤ ticks
+
+theorem commit_frame {lo hi ticks es} (ok : Inside lo hi ticks es)
+    (m : Memory) (b : Nat) : Frame m (commitEdits m b es) lo hi := by
+  induction es generalizing m with
+  | nil => exact fun _ _ => rfl
+  | cons e es ih =>
+    have a := ok e (by simp)
+    simp only [commitEdits]
+    split
+    · exact compose_frame (store_frame _ _ _ _ _ ⟨a.1,a.2.1⟩)
+        (ih (fun x hx => ok x (by simp [hx])) _)
+    · exact fun _ _ => rfl
+
+abbrev Step := List Int → Int → Int → List Int → Memory → List Int → List Edit → Edge → Prop
+
+def Safe (step : Step) :=
+  ∀ {args lo hi before m after es e}, step args lo hi before m after es e →
+    Good e ∧ Inside lo hi e.ticks es
+
+def Projects (step : Step) (e : Edge) :=
+  ∃ args lo hi before m after es, step args lo hi before m after es e
+
+theorem valid_projection {step} (h : Safe step) : Valid (Projects step) := by
+  rintro e ⟨_,_,_,_,_,_,_,move⟩
+  exact (h move).1
+
+/-- Entry is [], each cut stores its pc (or -1 for a tail) and its arguments.
+    The account, region endpoints and input tuple cannot change during a call. -/
+inductive Visit (step : Step) (args : List Int) (lo hi : Int) :
+    List Int → Memory → Int → Int → Nat → Memory → Prop
+  | stop {start m es e} : step args lo hi start m [] es e → e.again = false →
+      Visit step args lo hi start m e.rank e.actual e.ticks.toNat
+        (commitEdits m e.ticks.toNat es)
+  | more {start m next es e v k out} : step args lo hi start m next es e → e.again = true →
+      Visit step args lo hi next (commitEdits m e.ticks.toNat es) e.next v k out →
+      Visit step args lo hi start m e.rank v (e.ticks.toNat + k) out
+
+theorem visit_correct {step} (h : Safe step)
+    {args lo hi start m rank v k out}
+    (run : Visit step args lo hi start m rank v k out) :
+    Frame m out lo hi ∧ Run (Projects step) rank v v k k := by
+  induction run with
+  | @stop start m es e move done =>
+    obtain ⟨g,fr⟩ := h move
+    refine ⟨commit_frame fr m _, ?_⟩
+    have p : Projects step e := ⟨_,_,_,_,_,_,_,move⟩
+    have a := Run.done p done
+    rwa [← g.2.1, ← g.2.2.2.1] at a
+  | @more start m next es e v k out move more _ ih =>
+    obtain ⟨g,fr⟩ := h move
+    refine ⟨compose_frame (commit_frame fr m _) ih.1, ?_⟩
+    have p : Projects step e := ⟨_,_,_,_,_,_,_,move⟩
+    have a := Run.step p more ih.2
+    rwa [← g.2.2.2.1] at a
+
+/-- Even a prefix ending part way through a segment preserves the frame. -/
+inductive Prefix (step : Step) (args : List Int) (lo hi : Int) :
+    List Int → Memory → Nat → Memory → Prop
+  | last {start m next es e b} : step args lo hi start m next es e →
+      b < e.ticks.toNat → Prefix step args lo hi start m b (commitEdits m b es)
+  | nextCut {start m next es e out b} : step args lo hi start m next es e →
+      e.again = true →
+      Prefix step args lo hi next (commitEdits m e.ticks.toNat es) b out →
+      Prefix step args lo hi start m (e.ticks.toNat + b) out
+
+theorem prefix_frame {step} (h : Safe step)
+    {args lo hi start m b out} (p : Prefix step args lo hi start m b out) :
+    Frame m out lo hi := by
+  induction p with
+  | last move _ => exact commit_frame (h move).2 _ _
+  | nextCut move _ _ ih => exact compose_frame (commit_frame (h move).2 _ _) ih
+
+theorem every_budget {step} (h : Safe step)
+    {args lo hi start m r v k out} (p : Visit step args lo hi start m r v k out) (b : Nat) :
+    (k ≤ b ∧ meter v k b = .result k v ∧ Frame m out lo hi) ∨
+    (b < k ∧ meter v k b = .stopped b ∧
+      ∃ heap, Prefix step args lo hi start m b heap ∧ Frame m heap lo hi) := by
+  by_cases ok : k ≤ b
+  · exact .inl ⟨ok,by simp [meter,ok],(visit_correct h p).1⟩
+  refine .inr ⟨by omega,by simp [meter,ok],?_⟩
+  have reaches : ∃ heap, Prefix step args lo hi start m b heap := by
+    induction p generalizing b with
+    | stop move _ => exact ⟨_,.last move (by omega)⟩
+    | @more start m next es e v k out move more _ ih =>
+      by_cases paid : e.ticks.toNat ≤ b
+      · obtain ⟨heap,rest⟩ := ih (b-e.ticks.toNat) (by omega)
+        rw [show b = e.ticks.toNat + (b-e.ticks.toNat) by omega]
+        exact ⟨heap,.nextCut move more rest⟩
+      · exact ⟨_,.last move (by omega)⟩
+  obtain ⟨heap,pref⟩ := reaches
+  exact ⟨heap,pref,prefix_frame h pref⟩

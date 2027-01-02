@@ -1,0 +1,160 @@
+{
+  "lock": {
+    "compiler_requires": "=0.1.0",
+    "format_version": "1",
+    "graph_hash": "sha256:3b3d7d696cb5d5f39cd1e27abced61d0c6bc062f6dbc695eea2cba590ce5c5d6",
+    "nodes": [
+      {
+        "content_hash": "sha256:5fc2d7a1027279df0ade9f7f95467a55b775ce9a05334d05f680afb098f9e542",
+        "dependencies": [],
+        "features": [],
+        "manifest_hash": "sha256:0a14f42dde3de12c5689e3503f77a5ab53d3d02e6f51cdf3f9fccacab14540d0",
+        "modules": [
+          "helper"
+        ],
+        "package": "trial/helper",
+        "source": {
+          "kind": "workspace",
+          "locator": ".sigil/deps/trial/helper/5fc2d7a1027279df0ade9f7f95467a55b775ce9a05334d05f680afb098f9e542"
+        },
+        "version": "1.0.0",
+        "yanked_observed": false
+      },
+      {
+        "content_hash": "sha256:4fd5686c993f158265250ccbf20f38bf93663b9c911415488ca76ffcd38679e7",
+        "dependencies": [
+          "trial/helper"
+        ],
+        "features": [],
+        "manifest_hash": "sha256:99eb5ec021f6b7b0d9d2c10eb18a84d586019de2ea9c33da39dc190a318e6442",
+        "modules": [
+          "tool"
+        ],
+        "package": "trial/tool",
+        "source": {
+          "kind": "workspace",
+          "locator": "."
+        },
+        "version": "1.0.0",
+        "yanked_observed": false
+      }
+    ],
+    "resolver": {
+      "contract": "sigil-resolver-v1",
+      "offline": true
+    },
+    "root": "trial/tool",
+    "root_manifest_hash": "sha256:99eb5ec021f6b7b0d9d2c10eb18a84d586019de2ea9c33da39dc190a318e6442",
+    "stdlib_hash": "sha256:55645d3dd4419b41f10dcf60b4f71260b74d3c02e2b89257dea0ac383e0cc427"
+  },
+  "nodes": [
+    {
+      "manifest": {
+        "compiler": {
+          "features": [],
+          "requires": "=0.1.0"
+        },
+        "declared": {
+          "determinism": "pure",
+          "effects": [],
+          "grant_categories": [],
+          "host_imports": [],
+          "resource_contract_ref": "tools/contracts/broad/PACKAGES.md",
+          "rings": [
+            "inner"
+          ],
+          "stable_errors": [],
+          "taint_contracts": [
+            "helper::limit(x:Public)->Public"
+          ],
+          "trap_conditions": [],
+          "trusted_surface": []
+        },
+        "dependencies": [],
+        "description": "Unpublished bounded prefix component for verification fixtures.",
+        "evidence": {
+          "api_card_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "api_contract_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "charter_hash": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "evidence_manifest_hash": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        "features": {
+          "available": {},
+          "default": []
+        },
+        "format_version": "1",
+        "license": "CC0-1.0",
+        "maturity": "contracted",
+        "modules": [
+          "helper"
+        ],
+        "name": "helper",
+        "namespace": "trial",
+        "version": "1.0.0"
+      },
+      "sources": {
+        "helper": "module helper;\npub fn limit(x: i64) -> i64 { if x < 4 { return x; } return 4; }\n"
+      }
+    },
+    {
+      "manifest": {
+        "compiler": {
+          "features": [],
+          "requires": "=0.1.0"
+        },
+        "declared": {
+          "determinism": "pure",
+          "effects": [],
+          "grant_categories": [],
+          "host_imports": [],
+          "resource_contract_ref": "tools/contracts/broad/PACKAGES.md",
+          "rings": [
+            "inner"
+          ],
+          "stable_errors": [],
+          "taint_contracts": [
+            "tool::tool_main(p:Public,n:Public)->Public"
+          ],
+          "trap_conditions": [],
+          "trusted_surface": []
+        },
+        "dependencies": [
+          {
+            "content_hash": "sha256:5fc2d7a1027279df0ade9f7f95467a55b775ce9a05334d05f680afb098f9e542",
+            "default_features": false,
+            "features": [],
+            "optional": false,
+            "package": "trial/helper",
+            "requirement": "=1.0.0",
+            "source": "workspace"
+          }
+        ],
+        "description": "Unpublished bounded prefix component for verification fixtures.",
+        "evidence": {
+          "api_card_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "api_contract_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "charter_hash": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "evidence_manifest_hash": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        "features": {
+          "available": {},
+          "default": []
+        },
+        "format_version": "1",
+        "license": "CC0-1.0",
+        "maturity": "contracted",
+        "modules": [
+          "tool"
+        ],
+        "name": "tool",
+        "namespace": "trial",
+        "version": "1.0.0"
+      },
+      "sources": {
+        "tool": "module tool;\nuse trial::helper;\npub fn tool_main(p:i64,n:i64) -> i64 { return p * 4294967296 + helper::limit(n); }\n"
+      }
+    }
+  ],
+  "root": "trial/tool",
+  "version": 1
+}

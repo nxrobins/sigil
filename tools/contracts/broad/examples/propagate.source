@@ -1,0 +1,22 @@
+module sample;
+
+fn order(x: i64, y: i64) -> Result<(i64, i64), i64> {
+    if y < x {
+        return Err(y);
+    }
+    return Ok((x, y));
+}
+
+fn first(x: i64, y: i64) -> Result<i64, i64> {
+    let pair: (i64, i64) = order(x, y)?;
+    let (lo, hi) = pair;
+    return Ok(lo);
+}
+
+pub fn smaller(x: i64, y: i64) -> i64 {
+    match first(x, y) {
+        Ok(value) => { return value; },
+        Err(other) => { return other; },
+    }
+    return 0;
+}

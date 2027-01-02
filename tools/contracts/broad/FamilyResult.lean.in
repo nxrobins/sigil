@@ -1,0 +1,52 @@
+import FamilyContract
+import Guests
+
+namespace Family.Parsing
+open Fallible ResultWasm
+
+def observed (o : Order) (v : Version) (xs : Input) (b m : Nat) (y : List Nat) :=
+  ∃ t, Simulation o v xs b m t ∧ publish xs t (pending v xs b m) = some y
+
+/-- The aligned research candidates are distinct from both the historical
+    exhibits and the current compiler output. -/
+theorem aligned (o : Order) (xs : Input) (hx : xs.length ≤ 4096) :
+    Exact (classify xs).credits (ResultLowering.need xs) (requested xs)
+      (observed o .aligned xs) := by
+  intro b m y
+  have witness : ∃ t, Simulation o .aligned xs b m t ∧
+      publish xs t (pending .aligned xs b m) =
+        if (classify xs).credits ≤ b ∧ ResultLowering.need xs ≤ m then some (requested xs) else none := by
+    cases o
+    · obtain ⟨t,h,_,k⟩ := libraryFirst_candidate xs hx b m
+      exact ⟨t,h,k⟩
+    · obtain ⟨t,h,_,k⟩ := toolFirst_candidate xs hx b m
+      exact ⟨t,h,k⟩
+  obtain ⟨t,run,ans⟩ := witness
+  constructor
+  · rintro ⟨u,other,done⟩
+    rw [other.answer,←run.answer,ans] at done
+    split at done
+    · rename_i h
+      exact ⟨h.1,h.2,(Option.some.inj done).symm⟩
+    exact nomatch done
+  · rintro ⟨paid,space,rfl⟩
+    exact ⟨t,run,ans.trans (if_pos ⟨paid,space⟩)⟩
+
+theorem orders_agree (xs : Input) (hx : xs.length ≤ 4096)
+    {b m u v : Nat} {y z : List Nat}
+    (left : observed .libraryFirst .aligned xs b m y)
+    (right : observed .toolFirst .aligned xs u v z) : y = z :=
+  agree (aligned _ xs hx) (aligned _ xs hx) left right
+
+theorem historical (o : Order) (xs : Input) (long : 2 ≤ xs.length) (hx : xs.length ≤ 4096)
+    (b m : Nat) : ¬observed o .actual xs b m (requested xs) := by
+  have witness : ∃ t, Simulation o .actual xs b m t ∧
+      publish xs t (pending .actual xs b m) ≠ some (requested xs) := by
+    cases o
+    · exact libraryFirst_ordinary.2 xs long hx b m
+    · exact toolFirst_ordinary.2 xs long hx b m
+  obtain ⟨t,run,neq⟩ := witness
+  rintro ⟨u,other,done⟩
+  exact neq (run.answer.trans (other.answer.symm.trans done))
+
+end Family.Parsing

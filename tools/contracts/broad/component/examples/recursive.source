@@ -1,0 +1,23 @@
+module indexer;
+
+pub fn middle(lo: i64, hi: i64) -> i64 {
+    return lo + (hi - lo) / 2;
+}
+
+module bounds;
+use upper::indexer;
+
+fn search(p: i64, key: i64, lo: i64, hi: i64) -> i64 {
+    if lo >= hi {
+        return lo;
+    }
+    let mid = indexer::middle(lo, hi);
+    if load8(p + mid) <= key {
+        return search(p, key, mid + 1, hi);
+    }
+    return search(p, key, lo, mid);
+}
+
+pub fn upper(p: i64, n: i64, key: i64) -> i64 {
+    return search(p, key, 0, n);
+}

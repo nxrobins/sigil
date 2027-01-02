@@ -1,0 +1,30 @@
+namespace Contracts
+
+/-- This example is checked against List.findIdx?, independently of the
+    generic checker. Offset zero denotes absence. -/
+def firstEnd (key : UInt8) (xs : List UInt8) (i : Nat) : Int :=
+  match xs.findIdx? (fun x => x == key) with
+  | some j => ↑i + ↑j + 1
+  | none => 0
+
+theorem search_reference (xs : List UInt8) (key : UInt8) (i : Nat)
+    (pair pay : Bool) (n a : Int) :
+    (meaning reference pair n key.toNat i a pay xs).result = firstEnd key xs i := by
+  induction xs generalizing i a pay with
+  | nil => simp [meaning,reference,value,firstEnd]
+  | cons x xs ih =>
+    have ch (v : Answer) : (charged pay i v).result = v.result := by cases pay <;> rfl
+    simp only [meaning,ch,firstEnd,List.findIdx?_cons]
+    by_cases e : x = key
+    · subst x
+      simp [reference,value,applyOp]
+    · have notEq : x.toNat ≠ key.toNat := fun h => e (UInt8.toNat_inj.mp h)
+      have miss : value (reference.stop n key.toNat i a x.toNat) ≠ 1 := by
+        simp [reference,value,applyOp]
+        omega
+      rw [if_neg miss, ih]
+      simp [firstEnd,e]
+      cases xs.findIdx? (fun y => y == key) <;> simp <;> omega
+
+#print axioms search_reference
+end Contracts

@@ -1,0 +1,181 @@
+namespace Inbox
+open Service
+
+abbrev State := ServiceRead.State × ServiceStorage.State
+abbrev Request := Sum ServiceRead.Request ServiceStorage.Call
+abbrev Reply := Sum ServiceRead.Reply ServiceStorage.Reply
+abbrev Trace := List (Event State Request Reply)
+
+inductive Result where
+  | read (r : ServiceRead.Reply)
+  | stopped
+  | put (r : ServiceStorage.Reply)
+  | wrongPort
+  deriving DecidableEq
+
+def key (xs : List UInt8) := (slot xs).toNat
+
+def send (p : ServiceRead.Policy) (ns : Nat) (xs : List UInt8) : ServiceStorage.Call :=
+  ⟨p.principal,.put ns (key xs) xs⟩
+
+/-- One request. Cancelled or failed reads advance the source cursor but do
+    not dispatch a write. A client must decide whether to submit more work. -/
+def copy (p : ServiceRead.Policy) (s : ServiceRead.State) (limit ns budget : Nat) :
+    Plan Request Reply Result :=
+  .ask (.inl (ServiceRead.issue p s limit)) fun
+    | .inl (.data .delivered xs) =>
+      if xs.length + 1 ≤ budget ∧ xs.length ≤ 4096 then
+        .ask (.inr (send p ns xs)) fun
+          | .inr r => .done (.put r)
+          | _ => .done .wrongPort
+      else .done .stopped
+    | .inl r => .done (.read r)
+    | _ => .done .wrongPort
+
+variable {p : ServiceRead.Policy} {db : ServiceStorage.Policy}
+  {s : ServiceRead.State} {d : ServiceStorage.State} {limit ns budget : Nat}
+  {es : Trace} {final : State}
+
+abbrev ports (p : ServiceRead.Policy) (db : ServiceStorage.Policy) :=
+  Product (ServiceRead.Allows p) (ServiceStorage.Allows db)
+
+theorem dispatch {r}
+    (ok : Finish (ports p db) (copy p s limit ns budget) (s,d) es final (.put r)) :
+    ∃ xs, let q := ServiceRead.issue p s limit
+          let a := send p ns xs
+          ServiceRead.Allows p s q final.1 (.data .delivered xs) ∧
+          xs.length+1 ≤ budget ∧ xs.length ≤ 4096 ∧
+          ServiceStorage.Allows db d a final.2 r ∧
+          es = [⟨.inl q,(final.1,d),.inl (.data .delivered xs)⟩,⟨.inr a,final,.inr r⟩] := by
+  unfold copy at ok
+  cases ok with
+  | call edge tail =>
+    cases edge with
+    | @left _ u _ _ first h =>
+      cases first with
+      | data tag xs =>
+        cases tag <;> simp only at tail
+        · split at tail
+          · rename_i paid
+            cases tail with
+            | call write done =>
+              cases write with
+              | right effect =>
+                cases done
+                exact ⟨xs,h,paid.1,paid.2,effect,rfl⟩
+          · cases tail
+        · cases tail
+        · cases tail
+      | _ => cases tail
+
+/-- Before dispatch no storage effect is possible. The returned read state
+    still reflects any committed bytes, even on a driver budget stop. -/
+theorem no_dispatch {out}
+    (ok : Finish (ports p db) (copy p s limit ns budget) (s,d) es final out)
+    (skip : ∀ r, out ≠ .put r) :
+    ∃ r, let q := ServiceRead.issue p s limit
+         ServiceRead.Allows p s q final.1 r ∧ final.2 = d ∧
+         es = [⟨.inl q,final,.inl r⟩] ∧
+         (out = .read r ∨ (out = .stopped ∧ ∃ xs, r = .data .delivered xs ∧
+           (budget < xs.length+1 ∨ 4096 < xs.length))) := by
+  unfold copy at ok
+  cases ok with
+  | call edge tail =>
+    cases edge with
+    | @left _ _ _ _ first h =>
+      cases first with
+      | data tag xs =>
+        cases tag <;> simp only at tail
+        · split at tail
+          · cases tail with
+            | call write done =>
+              cases write with
+              | right effect =>
+                cases done
+                exact False.elim (skip _ rfl)
+          · cases tail
+            exact ⟨_,h,rfl,rfl,.inr ⟨rfl,xs,rfl,by omega⟩⟩
+        · cases tail; exact ⟨_,h,rfl,rfl,.inl rfl⟩
+        · cases tail; exact ⟨_,h,rfl,rfl,.inl rfl⟩
+      | _ => cases tail; exact ⟨_,h,rfl,rfl,.inl rfl⟩
+
+/-- All dispatches, including rejected, failed and unacknowledged writes,
+    have a corresponding component run and a sufficient guest debit. -/
+theorem metered (m : Broad.Memory) {r}
+    (ok : Finish (ports p db) (copy p s limit ns budget) (s,d) es final (.put r)) :
+    ∃ xs mem, ServiceRead.Allows p s (ServiceRead.issue p s limit) final.1 (.data .delivered xs) ∧
+      ServiceStorage.Allows db d (send p ns xs) final.2 r ∧
+      laidOut mem 0 xs ∧ Broad.Frame m mem 1024 (1024+xs.length) ∧
+      Broad.Visit Broad.Move [1024,xs.length] 1024 1024 [] mem
+        (xs.length+1) (slot xs) (xs.length+1) mem ∧
+      Broad.meter (slot xs) (xs.length+1) budget = .result (xs.length+1) (slot xs) := by
+  obtain ⟨xs,rd,paid,fits,put,_⟩ := dispatch ok
+  obtain ⟨mem,input,frame⟩ := layout m 0 xs
+  have visit := (guest xs fits mem input).1
+  refine ⟨xs,mem,rd,put,input,frame,visit,?_⟩
+  rcases Broad.every_budget Broad.safe visit budget with yes|no
+  · exact yes.2.1
+  · exact False.elim ((Nat.not_lt_of_le paid) no.1)
+
+/-- An acknowledgement is justified by both interfaces, the exact metered
+    SIGIL component and the retained read cursor. No converse on lost replies. -/
+theorem published (m : Broad.Memory)
+    (ok : Finish (ports p db) (copy p s limit ns budget) (s,d) es final (.put .published)) :
+    ∃ xs root mem, p.grant = true ∧ p.principal = db.owner ∧ db.writeRoot ns = some root ∧
+      xs = (ServiceRead.rest p s).take xs.length ∧ 0 < xs.length ∧
+      final.1.received = s.received ++ xs ∧
+      ServiceStorage.read final.2 root (key xs) = some xs ∧
+      laidOut mem 0 xs ∧ Broad.Frame m mem 1024 (1024+xs.length) ∧
+      Broad.Visit Broad.Move [1024,xs.length] 1024 1024 [] mem
+        (xs.length+1) (slot xs) (xs.length+1) mem ∧
+      Broad.meter (slot xs) (xs.length+1) budget = .result (xs.length+1) (slot xs) := by
+  obtain ⟨xs,mem,rd,put,input,frame,visit,meter⟩ := metered m ok
+  obtain ⟨root,owner,grant,value⟩ := ServiceStorage.published _ _ _ _ _ _ _ put
+  have allowed := rd.1
+  simp only [ServiceRead.authorized,Bool.and_eq_true] at allowed
+  refine ⟨xs,root,mem,allowed.1,owner,grant,rd.2.2.2.2.1,rd.2.2.2.2.2.1 rfl,
+    (ServiceRead.retained rd).1,value,input,frame,visit,meter⟩
+
+def host (p : ServiceRead.Policy) (db : ServiceStorage.Policy)
+    (read : ServiceRead.Choice) (store : ServiceStorage.Env) :=
+  combine (fun s q => ServiceRead.step p s q read) (fun d a => ServiceStorage.step db d a store)
+
+theorem runs (read store) (s d limit ns budget) :
+    let plan := copy p s limit ns budget
+    let result := execute (host p db read store) plan (s,d)
+    Finish (ports p db) plan (s,d) result.1 result.2.1 result.2.2 :=
+  implements (combine_refines (ServiceRead.refines p (fun _ _ => read))
+    (fun d a => ServiceStorage.refines db d a store)) _ _
+
+namespace Example
+def source : ServiceRead.Policy := ⟨7,9,1,10,[255,2,6],3,true⟩
+def sink : ServiceStorage.Policy := ⟨7,fun _ => none,fun n => if n = 8 then some 4 else none,fun _ => false⟩
+def start : State := (⟨[],0,2⟩,⟨{},4⟩)
+def run (s : State) (r : ServiceRead.Choice) (budget : Nat := 4) (ns : Nat := 8)
+    (mode : ServiceStorage.PutPlan := .publish) :=
+  execute (host source sink r {tmp := 1,put := mode}) (copy source s.1 3 ns budget) s
+
+theorem witnesses :
+    let good := run start ⟨.delivered,3⟩
+    let cut := run start ⟨.cancelled,1⟩
+    let next := run cut.2.1 ⟨.delivered,3⟩
+    let denied := run start ⟨.delivered,3⟩ 4 9
+    let short := run start ⟨.delivered,3⟩ 3
+    let lost := run start ⟨.delivered,3⟩ 4 8 .loseReply
+    good.2.2 = .put .published ∧ ServiceStorage.read good.2.1.2 4 7 = some [255,2,6] ∧
+    cut.2 = ((⟨[255],1,1⟩,start.2),.read (.data .cancelled [255])) ∧
+    next.2.2 = .put .published ∧ next.2.1.1 = ⟨[255,2,6],2,0⟩ ∧
+    ServiceStorage.read next.2.1.2 4 8 = some [2,6] ∧
+    denied.2.2 = .put .denied ∧ denied.2.1.2 = start.2 ∧
+    short.2.2 = .stopped ∧ short.1.length = 1 ∧ short.2.1.2 = start.2 ∧
+    lost.2.2 = .put .lost ∧ ServiceStorage.read lost.2.1.2 4 7 = some [255,2,6] := by
+  decide +kernel
+end Example
+
+#print axioms dispatch
+#print axioms no_dispatch
+#print axioms metered
+#print axioms published
+#print axioms runs
+#print axioms Example.witnesses
+end Inbox

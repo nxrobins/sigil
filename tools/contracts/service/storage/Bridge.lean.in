@@ -1,0 +1,19 @@
+namespace ServiceStorage
+variable {p : Policy} {A : Type} {s t : State} {u v : Service.Plan Call Reply A}
+  {es : List (Service.Event State Call Reply)}
+
+theorem cuts (h : Service.Cut (Allows p) u s es v t) :
+    Safe p s (es.map (fun e => (e.request,e.reply))) t := by
+  apply traceSafe
+  induction h with
+  | nil => exact .nil _
+  | call edge _ ih => exact .cons edge ih
+
+theorem implements (env : State → Call → Env) (driver : Service.Plan Call Reply A) (start : State) :
+    let result := Service.execute (fun x q => step p x q (env x q)) driver start
+    Service.Finish (Allows p) driver start result.1 result.2.1 result.2.2 :=
+  Service.implements (fun x q => refines p x q (env x q)) _ _
+
+#print axioms cuts
+#print axioms implements
+end ServiceStorage

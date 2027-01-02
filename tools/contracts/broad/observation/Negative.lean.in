@@ -1,0 +1,49 @@
+namespace Records
+open Obs Stable
+
+theorem two (x y : UInt8) :
+    ∃ b, Machine.Path 4 .start (data x y) (.s1 2 2 0 y.toNat) b 5 ∧
+      b = applyAll (data x y) [(1028,0),(1029,x.toNat)] := by
+  refine ⟨_,?_,rfl⟩
+  have start : Machine.Path 4 .start (data x y) (.s0 0) (data x y) 0 :=
+    one (ws := []) rfl (by simp [Within])
+  have first : Machine.Path 4 (.s0 0) (data x y) (.s1 0 0 0 x.toNat) (data x y) 2 :=
+    one (ws := []) rfl (by simp [Within])
+  have save : Machine.Path 4 (.s1 0 0 0 x.toNat) (data x y) (.s0 2)
+      (applyAll (data x y) [(1028,0),(1029,x.toNat)]) 1 :=
+    one (ws := [(1028,0),(1029,x.toNat)]) rfl
+      (by have := x.toNat_lt; simp [Within,Machine.limit]; omega)
+  refine ((start.trans first).trans save).trans (m := 2) ?_
+  exact one (ws := []) rfl (by simp [Within])
+
+theorem rejected {x y : UInt8} {a : Heap} {len : Int} {fuel : Nat}
+    (run : Machine.Path 4 .start (data x y) (.done 1028 len) a fuel)
+    (different : len ≠ 4 ∨ read a 1028 4 ≠ encode (sorted (sample x y))) :
+    ∀ r cost, ¬ Correct (sample x y) r cost := by
+  intro r cost claim
+  have valid : Bytes (data x y) := by
+    intro i
+    have := x.toNat_lt
+    have := y.toNat_lt
+    unfold data
+    repeat' first | omega | split
+  have input : Rows (data x y) 1024 (sample x y) := ⟨rfl,rfl,rfl,rfl,by trivial⟩
+  obtain ⟨b,_,_,contents,_,all⟩ := (claim.2.2 _ valid input).2.2
+  specialize all (fuel+cost)
+  rw [if_pos (by omega)] at all
+  have actual := run.budgets rfl (fuel+cost)
+  rw [if_pos (by omega)] at actual
+  have sameLen : ((encode (sorted (sample x y))).length : Int) = 4 := by
+    rw [width_encode,same]
+    rfl
+  have eq := actual.unique all
+  have length : len = 4 := by
+    rw [← sameLen]
+    exact (Machine.State.done.inj (Option.some.inj eq.1)).2
+  rw [show answer (width (sample x y)) / 4294967296 = 1028 by
+    rw [show width (sample x y) = 4 by rfl]
+    decide +kernel] at contents
+  exact different.elim (fun ne => ne length) (fun bad => bad (by
+    rw [eq.2.1,← show (encode (sorted (sample x y))).length = 4 by omega]
+    exact contents))
+end Records

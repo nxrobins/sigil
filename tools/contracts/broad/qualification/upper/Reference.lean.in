@@ -1,0 +1,181 @@
+namespace Chunk
+open Broad
+abbrev byte (b : Int) := 0 ≤ b ∧ b ≤ 255
+
+def result (key a b c : Int) : Int :=
+  if b ≤ key then (if c ≤ key then 3 else 2) else if a ≤ key then 1 else 0
+
+def Exec (fee : Nat) := ∀ key a b c, byte key → byte a → byte b → byte c →
+  let out := result key a b c
+  Run Branch 0 out out fee fee
+
+/-- One kernel call per block. A final short block is left-padded with zeroes.
+    All keys are bytes, so each leading padding zero contributes exactly one. -/
+inductive Batches (key : Int) (fee : Nat) : List Int → Int → Nat → Prop
+  | empty : Batches key fee [] 0 0
+  | one {a x} : Run Branch 0 x (result key 0 0 a) fee fee →
+      Batches key fee [a] (x-2) fee
+  | two {a b x} : Run Branch 0 x (result key 0 a b) fee fee →
+      Batches key fee [a,b] (x-1) fee
+  | cons {a b c x xs y f} : Run Branch 0 x (result key a b c) fee fee →
+      Batches key fee xs y f → Batches key fee (a::b::c::xs) (x+y) (fee+f)
+
+def total (key : Int) (xs : List Int) : Int :=
+  (xs.filter (fun x => decide (x ≤ key))).length
+
+theorem all {fee} (exec : Exec fee) (k : Int) (hk : byte k)
+    (xs : List Int) (range : ∀ x ∈ xs, byte x) (order : xs.Pairwise (· ≤ ·)) :
+    Batches k fee xs (total k xs) (fee * ((xs.length+2) / 3)) := by
+  match xs with
+  | [] => simpa [total] using Batches.empty (key := k) (fee := fee)
+  | [a] =>
+    have seen := Batches.one (exec k 0 0 a hk (by constructor <;> omega)
+      (by constructor <;> omega) (range _ (by simp)))
+    have eq : result k 0 0 a - 2 = total k [a] := by
+      by_cases h : a ≤ k <;> simp [result,h,hk.1,total]
+    rw [eq] at seen
+    simpa using seen
+  | [a,b] =>
+    have seen := Batches.two (exec k 0 a b hk (by constructor <;> omega)
+      (range _ (by simp)) (range _ (by simp)))
+    have ab : a ≤ b := (List.pairwise_cons.mp order).1 _ (by simp)
+    have eq : result k 0 a b - 1 = total k [a,b] := by
+      by_cases h : a ≤ k <;> by_cases u : b ≤ k <;> simp [result,h,u,hk.1,total] <;> omega
+    rw [eq] at seen
+    simpa using seen
+  | a :: b :: c :: tail =>
+    obtain ⟨p,o⟩ := List.pairwise_cons.mp order
+    obtain ⟨q,o'⟩ := List.pairwise_cons.mp o
+    have ab : a ≤ b := p _ (by simp)
+    have bc : b ≤ c := q _ (by simp)
+    have step := exec k a b c hk (range _ (by simp)) (range _ (by simp)) (range _ (by simp))
+    have rest := all exec k hk tail (fun x mem => range x (by simp [mem])) (List.pairwise_cons.mp o').2
+    have seen := Batches.cons step rest
+    have eq : result k a b c + total k tail = total k (a :: b :: c :: tail) := by
+      by_cases x : a ≤ k <;> by_cases y : b ≤ k <;> by_cases z : c ≤ k <;>
+        simp [result,total,x,y,z] <;> omega
+    have dec : ((a :: b :: c :: tail).length+2)/3 = 1+(tail.length+2)/3 := by
+      simp only [List.length_cons]
+      omega
+    rw [eq] at seen
+    rw [dec,Nat.mul_add,Nat.mul_one]
+    exact seen
+
+theorem strict (lo hi : Int) (proper : lo < hi) :
+    let mid := lo+(hi-lo)/2
+    lo ≤ mid ∧ mid < hi ∧ 0 ≤ mid-lo ∧ mid-lo < hi-lo ∧
+    0 ≤ hi-(mid+1) ∧ hi-(mid+1) < hi-lo := by
+  dsimp
+  omega
+
+/-- An external driver probes the midpoint with a repeated triple. A kernel
+    answer of 3 selects [mid+1,hi), 0 selects [lo,mid). lo is the absolute
+    offset, so this also describes the tail-iterative interval updates. -/
+inductive Search (k : Int) (fee : Nat) : Int → List Int → Int → Nat → Prop
+  | empty {lo} : Search k fee lo [] lo 0
+  | left {lo l m r out cost} :
+      l.length = (l ++ m :: r).length / 2 →
+      Run Branch 0 0 (result k m m m) fee fee →
+      Search k fee lo l out cost → Search k fee lo (l ++ m :: r) out (fee+cost)
+  | right {lo l m r out cost} :
+      l.length = (l ++ m :: r).length / 2 →
+      Run Branch 0 3 (result k m m m) fee fee →
+      Search k fee (lo+l.length+1) r out cost →
+      Search k fee lo (l ++ m :: r) out (fee+cost)
+
+theorem search {fee} (exec : Exec fee) (k : Int) (hk : byte k)
+    (depth : Nat) (lo : Int) (xs : List Int) (range : ∀ x ∈ xs, byte x)
+    (order : xs.Pairwise (· ≤ ·)) (small : xs.length < 2^depth) :
+    ∃ price, price ≤ fee*depth ∧ Search k fee lo xs (lo+total k xs) price := by
+  induction depth generalizing xs lo with
+  | zero =>
+    have nil : xs = [] := List.eq_nil_of_length_eq_zero (by rw [Nat.pow_zero] at small; omega)
+    subst xs
+    exact ⟨0,Nat.zero_le _,by simpa [total] using Search.empty (k := k) (fee := fee) (lo := lo)⟩
+  | succ d ih =>
+    by_cases empty : xs = []
+    · subst xs
+      exact ⟨0,Nat.zero_le _,by simpa [total] using Search.empty (k := k) (fee := fee) (lo := lo)⟩
+    have pos : 0 < xs.length := List.length_pos_iff.mpr empty
+    have inside : xs.length / 2 < xs.length := by omega
+    let l := xs.take (xs.length/2)
+    let m := xs[xs.length/2]
+    let r := xs.drop (xs.length/2+1)
+    have cuts : l ++ m :: r = xs := by
+      dsimp [l,m,r]
+      rw [← List.drop_eq_getElem_cons inside,List.take_append_drop]
+    have middle : l.length = (l ++ m :: r).length/2 := by
+      rw [cuts]
+      simp [l,Nat.min_eq_left (Nat.le_of_lt inside)]
+    rw [Nat.pow_succ] at small
+    rw [←cuts] at order range ⊢
+    obtain ⟨ls,rs,bounds⟩ := List.pairwise_append.mp order
+    obtain ⟨rest,rr⟩ := List.pairwise_cons.mp rs
+    have hl : l.length < 2^d := by
+      simp only [l,List.length_take]
+      omega
+    have hr : r.length < 2^d := by
+      simp only [r,List.length_drop]
+      omega
+    have hm := range m (by simp)
+    have probe := exec k m m m hk hm hm hm
+    by_cases ok : m ≤ k
+    · have leftAll : l.filter (fun x => decide (x ≤ k)) = l := by
+        apply List.filter_eq_self.mpr
+        exact fun a h => decide_eq_true (Int.le_trans (bounds a h m (by simp)) ok)
+      have add : lo+total k (l ++ m :: r) = lo+l.length+1+total k r := by
+        simp [total,List.filter_append,leftAll,ok]
+        omega
+      obtain ⟨f,hf,right⟩ := ih (lo+l.length+1) r (fun a h => range a (by simp [h])) rr hr
+      have step : Run Branch 0 3 (result k m m m) fee fee := by simpa [result,ok] using probe
+      rw [add]
+      exact ⟨fee+f,by rw [Nat.mul_succ]; omega,.right middle step right⟩
+    · have none : (m::r).filter (fun x => decide (x ≤ k)) = [] := by
+        apply List.filter_eq_nil_iff.mpr
+        intro a h
+        rw [decide_eq_true_eq]
+        rcases List.mem_cons.mp h with eq | mem
+        · exact eq.symm ▸ ok
+        · exact fun le => ok (Int.le_trans (rest a mem) le)
+      have same : total k (l ++ m :: r) = total k l := by
+        unfold total
+        rw [List.filter_append,none,List.append_nil]
+      obtain ⟨f,hf,left⟩ := ih lo l (fun a h => range a (by simp [h])) ls hl
+      have step : Run Branch 0 0 (result k m m m) fee fee := by simpa [result,ok] using probe
+      rw [same]
+      exact ⟨fee+f,by rw [Nat.mul_succ]; omega,.left middle step left⟩
+
+def Qualified (fee : Nat) : Prop :=
+  Linked ∧ Valid Branch ∧ Accurate Branch ∧
+  (∀ lo hi : Int, lo < hi →
+    let mid := lo+(hi-lo)/2
+    lo ≤ mid ∧ mid < hi ∧ 0 ≤ mid-lo ∧ mid-lo < hi-lo ∧
+    0 ≤ hi-(mid+1) ∧ hi-(mid+1) < hi-lo) ∧
+  ∀ key xs, byte key → xs.length ≤ 4096 → (∀ x ∈ xs, byte x) →
+    xs.Pairwise (· ≤ ·) →
+    let out := total key xs
+    let cost := fee * ((xs.length+2)/3)
+    0 ≤ out ∧ out ≤ xs.length ∧ Batches key fee xs out cost ∧
+    (∃ price, price ≤ fee * 13 ∧ Search key fee 0 xs out price ∧
+      ∀ b, (meter out price b = .result price out ↔ price ≤ b) ∧
+           (meter out price b = .stopped b ↔ b < price)) ∧
+    ∀ b, (meter out cost b = .result cost out ↔ cost ≤ b) ∧
+         (meter out cost b = .stopped b ↔ b < cost)
+
+theorem compose {fee} (ok : Exec fee) : Qualified fee := by
+  refine ⟨linked,every,accurate every,strict,?_⟩
+  intro key xs hk cap range order
+  have h := List.length_filter_le (fun x => decide (x ≤ key)) xs
+  obtain ⟨price,bound,path⟩ := search ok key hk 13 0 xs range order (by omega)
+  rw [Int.zero_add] at path
+  refine ⟨by unfold total; omega,by unfold total; omega, all ok key hk xs range order,
+          ⟨price,bound,path,?_⟩,?_⟩
+  · intro b
+    by_cases enough : price ≤ b
+    · simp [meter,enough,Nat.not_lt.mpr enough]
+    · simp [meter,enough,Nat.lt_of_not_ge enough]
+  intro b
+  by_cases enough : fee*((xs.length+2)/3) ≤ b
+  · simp [meter,enough,Nat.not_lt.mpr enough]
+  · simp [meter,enough,Nat.lt_of_not_ge enough]
+end Chunk

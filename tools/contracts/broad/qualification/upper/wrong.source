@@ -1,0 +1,24 @@
+module indexer;
+
+pub fn middle(size: i64) -> i64 {
+    return size / 2;
+}
+
+module bounds;
+use upper::indexer;
+
+pub fn upper(key: i64, a: i64, b: i64, c: i64) -> i64 {
+    let mut size = 3;
+    let mut x = a;
+    let mut offset = 0;
+    while size > 1 {
+        let mid = indexer::middle(size);
+        if b < key {
+            x = c;
+            offset += mid + 1;
+        }
+        size = mid;
+    }
+    if x < key { return offset + 1; }
+    return offset;
+}

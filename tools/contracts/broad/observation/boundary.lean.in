@@ -1,0 +1,15 @@
+namespace Records
+open Obs
+
+theorem lostDuplicate : ∀ r cost, ¬ Correct (sample 0 0) r cost := by
+  obtain ⟨b,run,rfl⟩ := two 0 0
+  let h := applyAll (data 0 0) [(1028,0),(1029,0)]
+  let d := applyAll h [(1030,0),(1031,0)]
+  have store : Machine.Path 4 (.s1 2 2 0 0) h (.s0 4) d 1 :=
+    one (ws := [(1030,0),(1031,0)]) rfl (by simp [Within,Machine.limit] <;> omega)
+  have endRun : Machine.Path 4 (.s0 4) d (.done 1028 2) d 1 :=
+    one (ws := []) rfl (by simp [Within])
+  exact rejected ((run.trans store).trans endRun) (.inl (by omega))
+
+#print axioms lostDuplicate
+end Records

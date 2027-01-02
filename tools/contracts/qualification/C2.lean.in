@@ -1,0 +1,31 @@
+namespace Contracts
+open Expr
+
+/-- The scan computes the entire seven-bit prefix, including embedded zeros.
+    A single additional test always ends it, either at a high byte or EOF. -/
+theorem prefix_reference (xs : List UInt8) (i : Nat) (a : Int) :
+    let n : Int := ↑(i + xs.length)
+    let r := meaning reference false n 0 i a true xs
+    let k := (xs.takeWhile fun x => x.toNat < 128).length
+    r.result = ↑(i + k) ∧ r.debits.length = k + 1 := by
+  induction xs generalizing i a with
+  | nil => simp [meaning, reference, value]
+  | cons x xs ih =>
+    have add : i + (x :: xs).length = i+1+xs.length := by simp; omega
+    by_cases seven : x.toNat < 128
+    · have miss : value (reference.stop (↑(i+1+xs.length)) 0 i a x.toNat) ≠ 1 := by
+        simp [reference, value, applyOp]
+        omega
+      simp only [meaning, add, if_neg miss, charged, List.takeWhile_cons]
+      simp [seven]
+      have h := ih (i+1) (value (reference.next (↑(i+1+xs.length)) 0 i a x.toNat))
+      simp at h
+      omega
+    · have stop : value (reference.stop (↑(i+1+xs.length)) 0 i a x.toNat) = 1 := by
+        simp [reference, value, applyOp]
+        omega
+      simp only [meaning, add, if_pos stop]
+      simp [seven, charged, reference, value]
+
+#print axioms prefix_reference
+end Contracts

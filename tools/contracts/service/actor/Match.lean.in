@@ -1,0 +1,32 @@
+namespace ServiceHistory.Match
+open ServiceActors ServiceActors.BatchExample
+open ActorBatches.Witness
+def queueLeft (s : ActorTransfer.Service) := s.queue.map fun t =>
+  (t.fromParent, t.expected, t.steps)
+def queueRight (s : State Job Counter) := s.queue.map fun t =>
+  (t.sender == 2, t.payload.1, t.payload.2)
+def oldState (s : ActorTransfer.Service) :=
+  ((s.count,s.balance),s.restarts,queueLeft s)
+def newState (s : State Job Counter) := (s.data,s.restarts,queueRight s)
+def waitingCalls := submissions ++ [.service 0]
+def old := ActorBatches.predicted workload
+theorem before :
+    ActorBatches.accepts subject workload waitingCalls (old waitingCalls) = true ∧
+    oldState (old waitingCalls).final = newState waiting ∧
+    (old waitingCalls).receipts.filterMap response = [(0,0,.ok 0)] := by decide +kernel
+
+theorem during :
+    ActorBatches.accepts subject workload ActorBatches.Witness.interrupted (old ActorBatches.Witness.interrupted) = true ∧
+    oldState (old ActorBatches.Witness.interrupted).final = newState partialBatch.1 ∧
+    (old ActorBatches.Witness.interrupted).receipts.filterMap response =
+      [(0,0,.ok 0),(8,partialBatch.2.length,.error .exhausted)] := by decide +kernel
+
+theorem after :
+    ActorBatches.accepts subject workload schedule (old schedule) = true ∧
+    oldState (old schedule).final = newState nextBatch.1 ∧
+    (old schedule).receipts.filterMap response =
+      [(0,0,.ok 0),(8,partialBatch.2.length,.error .exhausted),(2,nextBatch.2.length,.ok 1)] := by decide +kernel
+end ServiceHistory.Match
+#print axioms ServiceHistory.Match.before
+#print axioms ServiceHistory.Match.during
+#print axioms ServiceHistory.Match.after

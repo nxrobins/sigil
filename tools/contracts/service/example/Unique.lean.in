@@ -1,0 +1,41 @@
+namespace Inbox.Determinism
+open Broad Inbox
+
+theorem sameEdge {args lo hi start m next es e next' es' e'}
+    (a : Move args lo hi start m next es e) (b : Move args lo hi start m next' es' e') :
+    next = next' ∧ es = es' ∧ e = e' := by
+  cases a <;> cases b <;> simp_all <;> omega
+
+theorem unique {args lo hi start m rank v k out rank' v' k' out'}
+    (a : Visit Move args lo hi start m rank v k out)
+    (b : Visit Move args lo hi start m rank' v' k' out') :
+    rank = rank' ∧ v = v' ∧ k = k' ∧ out = out' := by
+  induction a generalizing rank' v' k' out' with
+  | stop edge done =>
+    cases b with
+    | stop edge' _ =>
+      obtain ⟨_,rfl,rfl⟩ := sameEdge edge edge'
+      exact ⟨rfl,rfl,rfl,rfl⟩
+    | more edge' again _ =>
+      obtain ⟨_,_,rfl⟩ := sameEdge edge edge'
+      simp [done] at again
+  | more edge again _ ih =>
+    cases b with
+    | stop edge' done =>
+      obtain ⟨_,_,rfl⟩ := sameEdge edge edge'
+      simp [done] at again
+    | more edge' _ rest =>
+      obtain ⟨rfl,rfl,rfl⟩ := sameEdge edge edge'
+      obtain ⟨_,rfl,rfl,rfl⟩ := ih rest
+      exact ⟨rfl,rfl,rfl,rfl⟩
+
+theorem onlySlot (xs : List UInt8) (fits : xs.length ≤ 4096) (m : Memory)
+    (input : laidOut m 0 xs) {rank v k out}
+    (any : Visit Move [1024,xs.length] 1024 1024 [] m rank v k out) :
+    v = slot xs ∧ k = xs.length+1 ∧ out = m :=
+  (unique any (guest xs fits m input).1).2
+end Inbox.Determinism
+
+#print axioms Inbox.Determinism.sameEdge
+#print axioms Inbox.Determinism.unique
+#print axioms Inbox.Determinism.onlySlot

@@ -1,0 +1,17 @@
+module tool;
+
+fn contractfn_saturate(request: i64) -> i64 {
+    if (request > 64) {
+        return 64;
+    } else {
+        return request;
+    }
+}
+
+pub fn service_level(x: i64, y: i64) -> i64 {
+    if (x < y) {
+        return contractfn_saturate(y);
+    } else {
+        return contractfn_saturate(x);
+    }
+}

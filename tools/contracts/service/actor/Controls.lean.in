@@ -1,0 +1,58 @@
+namespace ServiceActors.Controls
+open Example
+
+def pause : Service.Plan (Request Nat) (Reply Nat Nat) Unit := .done ()
+def driver := Service.Plan.ask (.pump 2 : Request Nat) fun (_ : Reply Nat Nat) => pause
+
+def midway := (run policy (start policy) (calls.take 8)).1
+def actual : Observation Nat Nat := ⟨.pump 2, partialState, .attempted c 7 .fault⟩
+def forged : Observation Nat Nat := {actual with reply := .attempted c 7 .delivered}
+def rolledBack : Observation Nat Nat := {actual with after := {partialState with data := 2}}
+def rerouted : Observation Nat Nat := {actual with request := .pump 1}
+
+theorem actual_checked : Service.replay (check policy) driver midway [actual] =
+    some (pause, partialState) := by rfl
+
+theorem declined :
+    Service.replay (check policy) driver midway [forged] = none ∧
+    Service.replay (check policy) driver midway [rolledBack] = none ∧
+    Service.replay (check policy) driver midway [rerouted] = none := by
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- An explicit infinite fair schedule for a responsive supervisor. -/
+def alternate (n : Nat) : Request Nat :=
+  if n % 2 = 0 then .resume 2 else .pump 2
+
+private theorem segment_cons (offset n : Nat) :
+    segment alternate offset (n + 1) =
+      alternate offset :: segment alternate (offset + 1) n := by
+  simp [segment, List.ofFn_succ, Nat.succ_add, Nat.add_assoc]
+
+private theorem cycles (offset count : Nat) (ready : Bool) (even : offset % 2 = 0) :
+    opportunities policy ready (segment alternate offset (2 * count)) = count := by
+  induction count generalizing offset ready with
+  | zero => rfl
+  | succ n ih =>
+    have odd : (offset + 1) % 2 = 1 := by omega
+    have next : (offset + 1 + 1) % 2 = 0 := by omega
+    rw [Nat.mul_succ, segment_cons, segment_cons,
+      show alternate offset = .resume 2 by simp [alternate, even],
+      show alternate (offset + 1) = .pump 2 by simp [alternate, odd]]
+    change 0 + (1 + opportunities policy false (segment alternate (offset + 1 + 1) (2 * n))) = n + 1
+    rw [ih _ false next]
+    omega
+
+theorem fair : Fair policy alternate := by
+  intro offset count ready
+  by_cases even : offset % 2 = 0
+  · exact ⟨2 * count, Nat.le_of_eq (cycles offset count ready even).symm⟩
+  have next : (offset + 1) % 2 = 0 := by omega
+  refine ⟨2 * count + 1, ?_⟩
+  rw [segment_cons, opportunities, cycles _ _ _ next]
+  omega
+
+end ServiceActors.Controls
+
+#print axioms ServiceActors.Controls.actual_checked
+#print axioms ServiceActors.Controls.declined
+#print axioms ServiceActors.Controls.fair

@@ -1,0 +1,95 @@
+namespace Records
+open Obs Stable
+
+def key (x : Row) : Int := x.1.val
+def value (x : Row) : Int := x.2.toNat
+theorem bounds (x : Row) : 0 ≤ key x ∧ key x < 8 ∧ 0 ≤ value x ∧ value x < 256 := by
+  have := x.2.toNat_lt
+  unfold key value
+  omega
+
+def encode (xs : List Row) : List Int := xs.flatMap fun x => [key x,value x]
+@[simp] theorem size (xs : List Row) : (encode xs).length = 2*xs.length := by
+  induction xs <;> simp_all [encode,Nat.mul_succ]
+
+def width (xs : List Row) : Int := 2*xs.length
+@[simp] theorem width_nil : width [] = 0 := rfl
+@[simp] theorem width_cons (x : Row) (xs : List Row) :
+    width (x :: xs) = width xs + 2 := by simp [width]; omega
+@[simp] theorem width_append (xs ys : List Row) :
+    width (xs ++ ys) = width xs + width ys := by simp [width]; omega
+@[simp] theorem width_rev (xs : List Row) : width xs.reverse = width xs := by simp [width]
+@[simp] theorem width_single (x : Row) : width [x] = 2 := rfl
+@[simp] theorem width_encode (xs : List Row) : ((encode xs).length : Int) = width xs := by
+  simp [width]
+theorem nonneg (xs : List Row) : 0 ≤ width xs := by unfold width; omega
+theorem same (xs : List Row) : width (sorted xs) = width xs := by
+  unfold width
+  rw [(preserved xs).1.length_eq]
+
+abbrev Rows (h : Heap) (p : Int) (xs : List Row) := Holds h p (encode xs)
+variable {a b : Heap} {p n : Int} {xs ys : List Row} {x : Row}
+
+theorem join : Rows a p (xs ++ ys) ↔ Rows a p xs ∧ Rows a (p+width xs) ys := by
+  unfold Rows encode
+  rw [List.flatMap_append, Obs.append]
+  exact (by rw [show ((xs.flatMap fun r => [key r,value r]).length : Int) = width xs
+    from width_encode xs])
+
+theorem singleton : Rows a p [x] ↔ a p = key x ∧ a (p+1) = value x := by
+  simp [Rows,encode,Holds]
+
+theorem keep (h : Rows a p xs) (f : ∀ i, p ≤ i → i < p+width xs → b i = a i) :
+    Rows b p xs := h.keep (by rw [width_encode]; exact f)
+
+def pair (p : Int) (x : Row) : Writes := [(p,key x),(p+1,value x)]
+theorem safe {lo hi : Int} (x : Row) (l : lo ≤ p) (u : p+1 < hi) :
+    Within lo hi (pair p x) := by
+  have := bounds x
+  simp [Within,pair]; omega
+
+theorem placed (a : Heap) (p : Int) (xs : List Row) (x : Row) (h : Rows a p xs) :
+    Rows (applyAll a (pair (p+width xs) x)) p (xs ++ [x]) := by
+  apply join.mpr
+  constructor
+  · exact keep h (by intro i l u; simp [applyAll,pair,write,show i ≠ p+width xs by omega,
+      show i ≠ p+width xs+1 by omega])
+  · rw [singleton]
+    simp [applyAll,pair,write]; omega
+
+theorem current (run : Machine.Path n .start a s b cost) (room : width xs+1 < n)
+    (input : Rows a 1024 (xs ++ [x])) :
+    b (1024 + width xs) % 8 = key x ∧ b (1024 + (width xs+1)) = value x := by
+  have hv := singleton.mp (join.mp input).2
+  have r := run.frame
+  have := bounds x
+  rw [r _ (.inl (by omega)), r _ (.inl (by omega)), hv.1,
+    show (1024 : Int)+(width xs+1) = 1024+width xs+1 by omega, hv.2]
+  exact ⟨Int.emod_eq_of_lt (by omega) (by omega),rfl⟩
+
+/-- The same serialized stable ordering is required for every implementation.
+    The separate frozen witness must agree on packed result and debit total. -/
+def Correct (xs : List Row) (rank : Int) (cost : Nat) : Prop :=
+  let packed := answer (width xs)
+  issued xs rank cost ∧ packed % 4294967296 = ((encode (sorted xs)).length : Int) ∧
+  ∀ h, Bytes h → Rows h 1024 xs →
+    Machine.Output (width xs) h (packed / 4294967296) (encode (sorted xs)) cost
+
+theorem finish {r : Int} {cost : Nat} (lim : xs.length ≤ 256)
+    (bill : issued xs r cost)
+    (result : ∀ h, Rows h 1024 xs → ∃ h',
+      Machine.Path (width xs) .start h (.done (1024+width xs) (width xs)) h' cost ∧
+        Rows h' (1024+width xs) (sorted xs)) :
+    Correct xs r cost := by
+  have range : 0 ≤ width xs ∧ width xs ≤ 512 := by unfold width; omega
+  have pointer : answer (width xs) / 4294967296 = 1024+width xs := by unfold answer; omega
+  refine ⟨bill,?_,fun a valid input => ?_⟩
+  · rw [width_encode,same]
+    unfold answer
+    omega
+  rw [pointer]
+  obtain ⟨b,path,content⟩ := result a input
+  refine ⟨by unfold Machine.domain width; omega,valid, Obs.output (b := b) ?_ rfl content⟩
+  rw [width_encode,same]
+  exact path
+end Records

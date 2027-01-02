@@ -1,0 +1,26 @@
+module tool;
+
+fn operation(p: i64) -> i64 {
+    return load8(p);
+}
+
+pub fn tool_main(p: i64, n: i64) -> i64 ! { Alloc } {
+    let tag = operation(p);
+    if tag == 0 {
+        return (p + 1) * 4294967296 + (n - 1);
+    }
+    if n == 2 { return 0; }
+    let right = load8(p + 1);
+    let left = load8(p + 2);
+    let mut value = left + left - right;
+    if value < 0 { value = 0; }
+    if tag == 2 { if value > 255 { value = 255; } }
+    let dst = alloc(n - 2);
+    store8(dst, value);
+    let mut i = 3;
+    while i < n {
+        store8(dst + (i - 2), load8(p + i));
+        i += 1;
+    }
+    return dst * 4294967296 + (n - 2);
+}

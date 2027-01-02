@@ -1,0 +1,54 @@
+namespace Dispatch
+open Stable Obs Records
+
+def first (xs : List Row) (k : Nat) : Int := (served xs k).length
+theorem nextFirst (xs : List Row) (k : Key) :
+    first xs (k.val+1) = first xs k.val + (groupRows xs k).length := by
+  simp [first,step]
+theorem monotone (xs : List Row) {i j : Nat} (le : i ≤ j) (cap : j ≤ 8) :
+    first xs i ≤ first xs j := by
+  induction j with
+  | zero => have : i = 0 := by omega
+            subst i; omega
+  | succ j ih =>
+    by_cases eq : i = j+1
+    · rw [eq]; omega
+    · have := ih (by omega) (by omega)
+      rw [nextFirst xs ⟨j,by omega⟩]
+      dsimp only
+      omega
+theorem endFirst (xs : List Row) : first xs 8 = xs.length := by
+  rw [first,complete,(permutation xs).length_eq]
+
+theorem inRange (xs : List Row) (k : Key) :
+    0 ≤ first xs k.val ∧ first xs k.val + (groupRows xs k).length ≤ xs.length := by
+  have := monotone xs (i := k.val+1) (j := 8) (by omega) (by omega)
+  rw [endFirst,nextFirst] at this
+  exact ⟨by unfold first; omega,this⟩
+
+theorem widthFirst (xs : List Row) (k : Nat) : width (served xs k) = 2*first xs k := rfl
+
+def Correct (xs : List Row) (initial : Int) (cost : Nat) : Prop :=
+  let packed := answer (width xs)
+  packed % 4294967296 = ((encode (dispatch xs)).length : Int) ∧
+  1024+width xs + width (dispatch xs) ≤ Machine.limit (width xs) ∧
+  ∀ h, Bytes h → Rows h 1024 xs → issued xs initial cost ∧
+    Machine.Output (width xs) h (packed / 4294967296) (encode (dispatch xs)) cost
+
+theorem conclude {xs : List Row} {r : Int} {cost : Nat} (lim : xs.length ≤ 256)
+    (capacity : 1024+width xs+width xs ≤ Machine.limit (width xs))
+    (proof : ∀ a, Rows a 1024 xs → issued xs r cost ∧ ∃ b,
+      Machine.Path (width xs) .start a (.done (1024+width xs) (width xs)) b cost ∧
+      Rows b (1024+width xs) (dispatch xs)) : Correct xs r cost := by
+  have same : width (dispatch xs) = width xs := by unfold width; rw [(permutation xs).length_eq]
+  have small : 0 ≤ width xs ∧ width xs ≤ 512 := by unfold width; omega
+  refine ⟨?_,by rw [same]; exact capacity,fun a valid input => ?_⟩
+  · rw [width_encode,same]
+    unfold answer
+    omega
+  obtain ⟨bill,b,path,content⟩ := proof a input
+  rw [show answer (width xs) / 4294967296 = 1024+width xs by unfold answer; omega]
+  refine ⟨bill,by unfold Machine.domain; omega,valid,Obs.output (b := b) ?_ rfl content⟩
+  rw [width_encode,same]
+  exact path
+end Dispatch

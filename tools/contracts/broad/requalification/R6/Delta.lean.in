@@ -1,0 +1,142 @@
+namespace Delta
+open Broad
+
+/-- Pointwise specification on the entire initial memory. -/
+def difference (m : Memory) (x : Int) : UInt8 :=
+  UInt8.ofNat ((((m x).toNat : Int) - (m (x-1)).toNat) % 256).toNat
+
+def encoded (m : Memory) (lo hi : Int) : Memory :=
+  fun x => if lo+1024 < x ∧ x < hi+1024 then difference m x else m x
+
+/-- The guest adds 256 to avoid negative signed remainder. -/
+theorem rem (m : Memory) (i : Int) :
+    UInt8.ofNat (((((m (i+1023)).toNat : Int) + 256) - (m (i+1022)).toNat) % 256).toNat =
+    difference m (i+1023) := by
+  unfold difference
+  rw [show i+1023-1 = i+1022 by omega]
+  congr 2
+  omega
+
+/-- Encoding the last position leaves the two source bytes for every
+    remaining position untouched. -/
+theorem advance (m : Memory) (lo i : Int) (h : lo+1 < i) :
+    encoded (store m (i+1023) (difference m (i+1023))) lo (i-1) = encoded m lo i := by
+  funext x
+  unfold encoded
+  by_cases atLast : x = i+1023
+  · subst x
+    rw [if_neg (by omega),if_pos (by omega)]
+    simp [store]
+  · by_cases inside : lo+1024 < x ∧ x < i+1024
+    · rw [if_pos (by omega),if_pos inside]
+      simp only [difference,store,if_neg atLast,if_neg (show x-1 ≠ i+1023 by omega)]
+    · rw [if_neg (by omega),if_neg inside]
+      simp [store,atLast]
+
+/-- Every edit itself excludes the leading byte, even if its value
+    would have remained unchanged. -/
+theorem strict {args a z start m next es e} (step : Move args a z start m next es e) :
+    Inside (a+1) z e.ticks es := by
+  cases step <;> simp [Inside] <;> omega
+
+theorem interrupted {args a z start m b out} (p : Prefix Move args a z start m b out) :
+    Frame m out (a+1) z := by
+  induction p with
+  | last move _ => exact commit_frame (strict move) _ _
+  | nextCut move _ _ ih => exact compose_frame (commit_frame (strict move) _ _) ih
+
+def cost (lo i : Int) : Nat := (i-lo-1).toNat + 1
+
+theorem loop (m : Memory) (n lo hi i : Int)
+    (dom : 0 ≤ lo ∧ lo ≤ i ∧ i ≤ hi ∧ hi ≤ n ∧ n ≤ 256) :
+    Visit Move [1024,n,lo,hi] (lo+1024) (hi+1024) [3,i] m
+      (i-lo) (n+4398046511104) (cost lo i) (encoded m lo i) := by
+  by_cases h : lo+1 < i
+  · have hb := (m (i+1023)).toNat_lt
+    have hp := (m (i+1022)).toNat_lt
+    have e := Move.path2 m n lo hi i (m (i+1023)).toNat (m (i+1022)).toNat
+    repeat' specialize e (by omega)
+    have next := loop (store m (i+1023) (difference m (i+1023))) n lo hi (i-1) (by omega)
+    rw [advance _ _ _ h] at next
+    rw [show cost lo i = (1:Int).toNat + cost lo (i-1) by unfold cost; omega]
+    refine Visit.more e rfl ?_
+    simpa only [commitEdits, if_pos (show (1:Int) ≤ (1:Int).toNat by decide), rem, show i + -1 = i - 1 by omega] using next
+  · have e := Move.path1 m n lo hi i
+    repeat' specialize e (by omega)
+    have unchanged : encoded m lo i = m := by
+      funext x
+      unfold encoded
+      rw [if_neg (by omega)]
+    rw [unchanged,show cost lo i = 1 by unfold cost; omega]
+    exact Visit.stop e rfl
+termination_by (i-lo).toNat
+decreasing_by omega
+
+theorem all_inputs (m : Memory) (n lo hi : Int)
+    (dom : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ n ∧ n ≤ 256) :
+    let price := cost lo hi
+    let ptrLen := n+4398046511104
+    let out := encoded m lo hi
+    Visit Move [1024,n,lo,hi] (lo+1024) (hi+1024) [] m (hi-lo+1) ptrLen price out ∧
+    Run Branch (hi-lo+1) ptrLen ptrLen price price ∧
+    ptrLen / 4294967296 = 1024 ∧ ptrLen % 4294967296 = n ∧
+    Frame m out (lo+1024+1) (hi+1024) ∧ (hi ≤ lo+1 → out = m) ∧
+    (∀ b heap, Prefix Move [1024,n,lo,hi] (lo+1024) (hi+1024) [] m b heap →
+      Frame m heap (lo+1024+1) (hi+1024)) ∧
+    ∀ b, (price ≤ b ∧ meter ptrLen price b = .result price ptrLen) ∨
+          (b < price ∧ meter ptrLen price b = .stopped b ∧
+            ∃ heap, Prefix Move [1024,n,lo,hi] (lo+1024) (hi+1024) [] m b heap ∧
+              Frame m heap (lo+1024+1) (hi+1024)) := by
+  dsimp only
+  have entry := Move.path0 m n lo hi
+  repeat' specialize entry (by omega)
+  have seen : Visit Move [1024,n,lo,hi] (lo+1024) (hi+1024) [] m (hi-lo+1)
+      (n+4398046511104) (cost lo hi) (encoded m lo hi) := by
+    simpa [commitEdits] using Visit.more entry rfl (loop m n lo hi hi (by omega))
+  refine ⟨seen,(visit_correct safe seen).2,by omega,by omega,?_,?_,
+    fun _ _ p => interrupted p,?_⟩
+  · intro x outside
+    unfold encoded
+    rw [if_neg (by omega)]
+  · intro h
+    funext x
+    unfold encoded
+    rw [if_neg (by omega)]
+  · intro b
+    rcases every_budget safe seen b with ⟨enough,success,_⟩ | ⟨short,stop,heap,p,_⟩
+    · exact .inl ⟨enough,success⟩
+    · exact .inr ⟨short,stop,heap,p,interrupted p⟩
+
+#print axioms strict
+#print axioms all_inputs
+end Delta
+
+namespace Counterexamples
+open Broad Delta
+
+/-- One store of the delta computed from current memory. -/
+def update (m : Memory) (x : Int) : Memory :=
+  store m x (UInt8.ofNat ((((m x).toNat : Int) + 256 - (m (x-1)).toNat) % 256).toNat)
+
+/-- Hand-expanded mutant traces. The fixed tests also compile both
+    altered guests and require the original contract to reject them. -/
+theorem examples :
+    let a : Memory := fun x => if x = 1024 then 255 else 0
+    let b : Memory := fun x => if x = 1024 then 4 else 7
+    let forward := update (update a 1025) 1026
+    let inclusive := update b 1025
+    forward 1025 = 1 ∧ forward 1026 = 255 ∧ encoded a 0 3 1026 = 0 ∧
+      inclusive 1025 = 3 ∧ encoded b 0 1 1025 = 7 ∧
+      forward ≠ encoded a 0 3 ∧ inclusive ≠ encoded b 0 1 := by
+  dsimp only
+  refine ⟨by decide +kernel,by decide +kernel,by decide +kernel,
+    by decide +kernel,by decide +kernel,?_,?_⟩
+  · intro h
+    have equal := congrFun h 1026
+    simp [encoded,update,difference,store] at equal
+  · intro h
+    have equal := congrFun h 1025
+    simp [encoded,update,store] at equal
+
+#print axioms examples
+end Counterexamples

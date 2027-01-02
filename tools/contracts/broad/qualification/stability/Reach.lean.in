@@ -1,0 +1,25 @@
+namespace Stable
+open Broad
+
+def Reach (r t : Int) (paid : Nat) : Prop :=
+  ∀ v b, Run Branch t v v b b → Run Branch r v v (paid+b) (paid+b)
+
+theorem oneStep {r t : Int} {paid : Nat}
+    (edge : Branch ⟨r,t,0,0,paid,paid,true⟩) : Reach r t paid := by
+  intro v b run
+  simpa using Run.step edge rfl run
+
+theorem compose {r t u : Int} {a b : Nat} (p : Reach r t a) (q : Reach t u b) :
+    Reach r u (a + b) := by
+  intro v n run
+  simpa only [Nat.add_assoc] using p v _ (q v n run)
+
+theorem reflexive (r : Int) : Reach r r 0 := by
+  intro v n run
+  simpa using run
+
+def answer (n : Int) := 4294967296 * (n+1024) + n
+def issued (xs : List Row) (r : Int) (fuel : Nat) : Prop :=
+  let v := answer (2 * xs.length)
+  Linked ∧ Run Branch r v v fuel fuel ∧
+    ∀ b, meter v fuel b = if fuel ≤ b then Answer.result fuel v else Answer.stopped b

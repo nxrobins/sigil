@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "entry": "tool_main",
+  "kind": "scan",
+  "input": "plain",
+  "output": "prefix",
+  "helpers": [],
+  "width": 1,
+  "stride": 1,
+  "fold": {
+    "stop": [
+      "==",
+      0,
+      1
+    ],
+    "hit": 0,
+    "next": [
+      "if",
+      [
+        "<",
+        "b",
+        128
+      ],
+      [
+        "+",
+        "a",
+        1
+      ],
+      "a"
+    ],
+    "finish": "a"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "entry": "tool_main",
+  "fold": {
+    "finish": "n",
+    "hit": "i",
+    "next": 0,
+    "stop": [
+      "!=",
+      "b",
+      0
+    ]
+  },
+  "input": "plain",
+  "kind": "scan",
+  "output": "suffix",
+  "revision": 1,
+  "version": 1
+}

@@ -1,0 +1,67 @@
+/- Independent algorithm lemma only. The frozen checker does not instantiate
+   the full-domain tool or identify a recursive memory summary. -/
+namespace Upper
+
+def find (xs : Nat → Nat) (key lo hi : Nat) : Nat → Nat
+  | 0 => lo
+  | t+1 =>
+    if lo < hi then
+      let mid := lo + (hi-lo)/2
+      if xs mid ≤ key then find xs key (mid+1) hi t else find xs key lo mid t
+    else lo
+
+theorem shrinks (lo hi : Nat) (h : lo < hi) :
+    let mid := lo + (hi-lo)/2
+    lo ≤ mid ∧ mid < hi ∧ hi-(mid+1) < hi-lo ∧ mid-lo < hi-lo := by
+  dsimp
+  omega
+
+theorem done (xs : Nat → Nat) (key n lo hi : Nat)
+    (ok : lo ≤ hi ∧ hi ≤ n)
+    (left : ∀ j, j < lo → xs j ≤ key)
+    (right : ∀ j, hi ≤ j → j < n → key < xs j)
+    (eq : lo = hi) : lo ≤ n ∧ ∀ j, j < n → (j < lo ↔ xs j ≤ key) := by
+  refine ⟨by omega, ?_⟩
+  intro j jn
+  exact ⟨left j, fun h => by
+    by_cases l : j < lo
+    · exact l
+    · have := right j (by omega) jn
+      omega⟩
+
+theorem split (xs : Nat → Nat) (key n : Nat)
+    (ordered : ∀ i j, i ≤ j → j < n → xs i ≤ xs j)
+    (t lo hi : Nat) (ok : lo ≤ hi ∧ hi ≤ n ∧ hi - lo ≤ t)
+    (left : ∀ j, j < lo → xs j ≤ key)
+    (right : ∀ j, hi ≤ j → j < n → key < xs j) :
+    let k := find xs key lo hi t
+    k ≤ n ∧ ∀ j, j < n → (j < k ↔ xs j ≤ key) := by
+  induction t generalizing lo hi with
+  | zero => exact done xs key n lo hi (by omega) left right (by omega)
+  | succ t ih =>
+    by_cases h : lo < hi
+    · let mid := lo + (hi-lo)/2
+      obtain ⟨a,b,c,d⟩ := shrinks lo hi h
+      simp only [find, if_pos h]
+      by_cases val : xs mid ≤ key
+      · rw [if_pos val]
+        refine ih (mid+1) hi (by unfold mid; omega) ?_ right
+        intro j jmid
+        exact Nat.le_trans (ordered j mid (by omega) (by unfold mid; omega)) val
+      · rw [if_neg val]
+        refine ih lo mid (by unfold mid; omega) left ?_
+        intro j jm jn
+        exact Nat.lt_of_lt_of_le (by omega : key < xs mid) (ordered mid j jm jn)
+    · rw [find, if_neg h]
+      exact done xs key n lo hi (by omega) left right (by omega)
+
+theorem upper_bound (xs : Nat → Nat) (key n : Nat)
+    (ordered : ∀ i j, i ≤ j → j < n → xs i ≤ xs j) :
+    let k := find xs key 0 n n
+    k ≤ n ∧ ∀ j, j < n → (j < k ↔ xs j ≤ key) := by
+  exact split xs key n ordered n 0 n (by omega)
+    (fun _ h => by omega) (fun _ h k => by omega)
+
+#print axioms shrinks
+#print axioms upper_bound
+end Upper

@@ -1,0 +1,63 @@
+namespace ServiceActors
+
+/- Lift the deterministic mailbox to an interactive interface. An
+   arbitrary continuation can choose its next request from the last reply. -/
+abbrev Observation (α σ : Type) := Service.Event (State α σ) (Request α) (Reply α σ)
+
+variable {α σ A : Type} [DecidableEq α]
+
+def interface (p : Policy α σ) : Service.Interface (State α σ) (Request α) (Reply α σ) :=
+  fun s r f answer => step p s r = (f, answer)
+
+theorem responds (p : Policy α σ) : Service.Refines (interface p) (step p) := by
+  intro s r
+  rfl
+
+variable {p : Policy α σ} {s f : State α σ} {es : List (Observation α σ)}
+  {driver rest : Service.Plan (Request α) (Reply α σ) A}
+
+theorem linearize (path : Service.Cut (interface p) driver s es rest f) :
+    run p s (es.map Service.Event.request) = (f, es.map Service.Event.reply) := by
+  induction path with
+  | nil => rfl
+  | call edge _ ih =>
+    unfold interface at edge
+    simp only [List.map_cons, run, edge, ih]
+
+theorem cut_safe (v : Valid p s) (path : Service.Cut (interface p) driver s es rest f) :
+    Valid p f ∧ Ordered s f (es.map Service.Event.reply) := by
+  have h := safety v (es.map Service.Event.request)
+  rw [linearize path] at h
+  exact h
+
+variable [DecidableEq σ]
+
+def check (p : Policy α σ) (s : State α σ) (r : Request α) (f : State α σ) (answer : Reply α σ) :
+    Bool := decide (step p s r = (f, answer))
+
+theorem checked :
+    Service.replay (check p) driver s es = some (rest, f) ↔
+      Service.Cut (interface p) driver s es rest f := by
+  apply Service.replay_iff
+  intro st q z r
+  simp [check, interface]
+
+theorem replay_safe (v : Valid p s)
+    (h : Service.replay (check p) driver s es = some (rest, f)) :
+    Valid p f ∧ Ordered s f (es.map Service.Event.reply) :=
+  cut_safe v (checked.mp h)
+
+theorem reject_forged {request : Request α} {after : State α σ} {reply : Reply α σ}
+    {k : Reply α σ → Service.Plan (Request α) (Reply α σ) A}
+    (wrong : step p s request ≠ (after, reply)) :
+    Service.replay (check p) (.ask request k) s (⟨request, after, reply⟩ :: es) = none := by
+  simp [Service.replay, check, wrong]
+
+end ServiceActors
+
+#print axioms ServiceActors.responds
+#print axioms ServiceActors.linearize
+#print axioms ServiceActors.cut_safe
+#print axioms ServiceActors.checked
+#print axioms ServiceActors.replay_safe
+#print axioms ServiceActors.reject_forged

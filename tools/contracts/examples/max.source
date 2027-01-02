@@ -1,0 +1,13 @@
+module tool;
+
+fn contractfn_pick(l: i64, r: i64) -> i64 {
+    return r;
+}
+
+pub fn maximum(x: i64, y: i64) -> i64 {
+    if (x <= y) {
+        return contractfn_pick(x, y);
+    } else {
+        return x;
+    }
+}

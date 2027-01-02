@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "revision": 1,
+  "abi": "borrowed",
+  "params": [
+    [
+      "n",
+      0,
+      4096
+    ],
+    [
+      "key",
+      0,
+      255
+    ]
+  ],
+  "writes": [],
+  "body": [
+    "charge",
+    [
+      "fee",
+      "start"
+    ],
+    [
+      "next",
+      "search",
+      [
+        0,
+        "n"
+      ]
+    ]
+  ],
+  "states": {
+    "search": {
+      "params": [
+        "lo",
+        "hi"
+      ],
+      "rank": [
+        "-",
+        "hi",
+        "lo"
+      ],
+      "invariant": [
+        "and",
+        [
+          "<=",
+          0,
+          "lo"
+        ],
+        [
+          "<=",
+          "lo",
+          "hi"
+        ],
+        [
+          "<=",
+          "hi",
+          "n"
+        ]
+      ],
+      "body": [
+        "if",
+        [
+          "<",
+          "lo",
+          "hi"
+        ],
+        [
+          "charge",
+          2,
+          [
+            "let",
+            "mid",
+            [
+              "+",
+              "lo",
+              [
+                "/",
+                [
+                  "-",
+                  "hi",
+                  "lo"
+                ],
+                2
+              ]
+            ],
+            [
+              "if",
+              [
+                "<=",
+                [
+                  "byte",
+                  "mid"
+                ],
+                "key"
+              ],
+              [
+                "next",
+                "search",
+                [
+                  [
+                    "+",
+                    "mid",
+                    1
+                  ],
+                  "hi"
+                ]
+              ],
+              [
+                "next",
+                "search",
+                [
+                  "lo",
+                  "mid"
+                ]
+              ]
+            ]
+          ]
+        ],
+        [
+          "charge",
+          [
+            "fee",
+            "stop"
+          ],
+          [
+            "return",
+            "lo"
+          ]
+        ]
+      ]
+    }
+  }
+}

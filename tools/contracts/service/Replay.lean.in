@@ -1,0 +1,28 @@
+import Std
+namespace ServiceRead
+open Service
+
+def verifies (p : Policy) (fuel : Nat) (qs : List Request)
+    (events : List (Event State Request Reply)) (t : State) (rs : List Reply) : Bool :=
+  match replay (accepts p) (script qs) ⟨[],0,fuel⟩ events with
+  | some (.done replies, final) => decide (replies = rs ∧ final = t)
+  | _ => false
+
+theorem verifies_iff (p fuel qs events t rs) :
+    verifies p fuel qs events t rs = true ↔
+      Finish (Allows p) (script qs) ⟨[],0,fuel⟩ events t rs := by
+  unfold verifies Finish
+  rw [← replay_iff (checked p)]
+  cases replay (accepts p) (script qs) (State.mk [] 0 fuel) events with
+  | none => simp
+  | some pair => obtain ⟨plan,final⟩ := pair; cases plan <;> simp
+
+theorem integrity {p fuel qs events t rs} (h : verifies p fuel qs events t rs = true) :
+    events.map Event.request = qs ∧ events.map Event.reply = rs ∧ Valid p t := by
+  have path := (verifies_iff ..).mp h
+  have shape := script_trace path
+  exact ⟨shape.1,shape.2,safety (by exact ⟨p.bytes,rfl⟩) path⟩
+
+#print axioms verifies_iff
+#print axioms integrity
+end ServiceRead

@@ -1,0 +1,48 @@
+end Stable
+namespace Dispatch
+open Stable
+
+/-- An explicit lane list, independent of the implementation's arithmetic. -/
+def order : List Key := [3,4,2,5,1,6,0,7]
+def lane (k : Key) : Key := order[k.val]'(by have : order.length = 8 := rfl; omega)
+def rank (id : Key) : Key := (⟨[6,4,2,0,1,3,5,7][id.val]'(by simp),
+    by have : ∀ i : Key, [6,4,2,0,1,3,5,7][i.val]'(by simp) < 8 := by decide +kernel
+       exact this id⟩)
+theorem inverse : (∀ k, rank (lane k) = k) ∧ (∀ i, lane (rank i) = i) := by decide +kernel
+def project (i : Int) := if i < 4 then 6-2*i else 2*i-7
+theorem arithmetic : ∀ i : Key, project i.val = (rank i).val := by decide +kernel
+
+def groupRows (xs : List Row) (k : Key) := bucket (lane k) xs
+def served (xs : List Row) (m : Nat) :=
+  ((List.finRange 8).take m).flatMap (groupRows xs)
+def dispatch (xs : List Row) := order.flatMap (fun k => bucket k xs)
+
+theorem start (xs : List Row) : served xs 0 = [] := rfl
+theorem step (xs : List Row) (k : Key) :
+    served xs (k.val+1) = served xs k.val ++ groupRows xs k := by
+  unfold served
+  rw [List.take_succ_eq_append_getElem (by simp),List.flatMap_append,List.getElem_finRange]
+  simp
+  rfl
+
+theorem complete (xs : List Row) : served xs 8 = dispatch xs := by
+  have h : (List.finRange 8).map lane = order := by decide +kernel
+  unfold dispatch
+  rw [← h,List.flatMap_map]
+  unfold served
+  rw [List.take_of_length_le (by simp)]
+  rfl
+
+theorem permutation (xs : List Row) : (dispatch xs).Perm xs := by
+  have h : order.Perm (List.finRange 8) := by decide +kernel
+  exact (List.Perm.flatMap_right (fun k => bucket k xs) h).trans (preserved xs).1
+
+theorem growth (xs : List Row) (x : Row) (k : Key) :
+    groupRows (xs ++ [x]) k =
+      if rank x.1 = k then groupRows xs k ++ [x] else groupRows xs k := by
+  have eq : x.1 = lane k ↔ rank x.1 = k :=
+    ⟨fun h => by rw [h,inverse.1],fun h => by rw [← h,inverse.2]⟩
+  by_cases e : rank x.1 = k <;> simp [groupRows,bucket,List.filter_append,eq,e]
+
+#print axioms permutation
+end Dispatch

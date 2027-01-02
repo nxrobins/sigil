@@ -1,0 +1,234 @@
+namespace StreamTree
+open Postfix
+
+/-- Immutable postfix wire format of the original whole-input attempt. -/
+def wire : Tree → Stack
+  | .leaf b => [0,b]
+  | .sub l r => wire l ++ wire r ++ [1]
+
+/-- Only called on serializer output. A terminal operator is distinguished
+    in the guest ABI. No leaf payload is interpreted as an opcode. -/
+def scan : Stack → List Op → Option (List Op)
+  | [], acc => some acc.reverse
+  | 0 :: b :: rest, acc => scan rest (.push b :: acc)
+  | 1 :: rest, acc => scan rest (.sub rest.isEmpty :: acc)
+  | _, _ => none
+
+theorem order (t : Tree) (suffix : Stack) (acc : List Op) :
+    scan (wire t ++ suffix) acc =
+    scan suffix ((program suffix.isEmpty t).reverse ++ acc) := by
+  induction t generalizing suffix acc with
+  | leaf b => simp [wire,scan,program]
+  | sub l r il ir =>
+    rw [wire,List.append_assoc,List.append_assoc,il,ir]
+    have child : (wire r ++ (1 : Byte) :: suffix).isEmpty = false := by
+      cases wire r <;> rfl
+    simp [scan,program,child]
+
+theorem roundTrip (t : Tree) : scan (wire t) [] = some (program true t) := by
+  simpa [scan] using order t [] []
+
+theorem limits (t : Tree) (height : Nat) (h : depth t ≤ height) (root : Bool) :
+    (wire t).length + 1 ≤ 3 * 2^height ∧
+    (program root t).length + 1 ≤ 2 * 2^height := by
+  induction t generalizing height root with
+  | leaf b =>
+    have pos : 0 < 2^height := Nat.pow_pos (by decide)
+    simp only [wire,program,List.length_cons,List.length_nil]
+    omega
+  | sub l r il ir =>
+    simp only [depth] at h
+    cases height with
+    | zero => omega
+    | succ n =>
+      have left := il n (by omega) false
+      have right := ir n (by omega) false
+      simp only [wire,program,List.length_append,List.length_cons,List.length_nil,Nat.pow_succ]
+      omega
+
+def frame (op : Op) := packet op []
+def kernel : Flow.Kernel := fun p =>
+  if 2 ≤ p.length ∧ p.length ≤ 18 then Blocks.invoke StepMachine.run p else none
+
+/-- For each call the receipt records exactly the original input alias
+    or all writes, in address order, with the debit preceding every byte. -/
+def Effects (p : Stack) (a : Flow.Reply) : Prop :=
+  let fresh : Int := 1024+p.length
+  2 ≤ p.length ∧ p.length ≤ 18 ∧ a.output.length ≤ 17 ∧
+  written p = a.output ∧
+  ((p.head? = some 0 ∧ a.output = p.drop 1 ∧
+    StepMachine.run p = some ⟨a.word,a.cost,fresh,[]⟩) ∨
+   (p.head? ≠ some 0 ∧
+    StepMachine.run p =
+      some ⟨a.word,a.cost,fresh+a.output.length,StepMachine.stores fresh 1 a.output⟩))
+
+theorem invokeView {p : Stack} {r : Blocks.Receipt} {out : Stack}
+    (size : 2 ≤ p.length ∧ p.length ≤ 18)
+    (call : StepMachine.run p = some r) (view : Blocks.view p r = some out) :
+    kernel p = some ⟨r.word,out,r.paid⟩ := by
+  rw [kernel,if_pos size]
+  simp [Blocks.invoke,call,view]
+
+abbrev Trace := Flow.Trace frame kernel Broad.Branch Effects
+
+theorem leaf (b : Byte) (s : Stack) (room : s.length ≤ 16) :
+    Trace [.push b] s (b :: s) 1 := by
+  let p : Stack := 0 :: b :: s
+  obtain ⟨lo,hi,space,out,path⟩ := push b s room
+  have receipt := StepMachine.pushReceipt b s
+  refine .step (answer := ⟨ret p,b :: s,1⟩)
+    ⟨Nat.le_trans hi (by decide),?_,⟨lo,hi,space,out,.inl ⟨rfl,rfl,receipt⟩⟩,⟨_,path⟩⟩ .done
+  exact invokeView ⟨lo,hi⟩ receipt (StepMachine.pushView b s room)
+
+theorem combine (root : Bool) (r l : Byte) (s : Stack) (room : s.length ≤ 15) :
+    Trace [.sub root] (r :: l :: s) (diff l r :: s) (s.length+2) := by
+  let tag : Byte := if root then 2 else 1
+  let p : Stack := tag :: r :: l :: s
+  have nz : tag ≠ 0 := by unfold tag; cases root <;> decide
+  obtain ⟨lo,hi,space,out,path⟩ := reduce root r l s room
+  have receipt := StepMachine.reduceReceipt tag r l s nz
+  dsimp only at receipt
+  refine .step (answer := ⟨ret p,diff l r :: s,s.length+2⟩)
+    ⟨Nat.le_trans hi (by decide),?_,⟨lo,hi,space,out,.inr ⟨?_,?_⟩⟩,⟨_,path⟩⟩ .done
+  · exact invokeView ⟨lo,hi⟩ receipt (StepMachine.reduceView tag r l s nz room)
+  · change some tag ≠ some 0
+    exact fun h => nz (Option.some.inj h)
+  · have len : ((p.length : Int)-2) = ((diff l r :: s).length : Int) := by
+      simp only [p,List.length_cons]; omega
+    rw [len] at receipt
+    exact receipt
+
+theorem trace (t : Tree) (root : Bool) (s : Stack)
+    (room : s.length + depth t ≤ 16) :
+    Trace (program root t) s (evaluate t :: s) (price t s.length) := by
+  induction t generalizing s root with
+  | leaf b => exact leaf b s (by simpa [depth] using room)
+  | sub l r il ir =>
+    simp only [depth] at room
+    exact Flow.concat (Flow.concat (il false s (by omega))
+      (ir false (evaluate l :: s) (by simp only [List.length_cons]; omega)))
+      (combine root _ _ _ (by omega))
+
+/-- Traverse the tree incrementally. Only one frame is materialized at
+    a time. The wire and operation lists occur solely in the specification. -/
+def visit (budget : Nat) : Tree → Bool → Flow.Result → Flow.Result
+  | .leaf b, _, prior => Flow.advance frame kernel [.push b] budget prior
+  | .sub l r, root, prior =>
+    match prior with
+    | .complete _ _ =>
+      let left := visit budget l false prior
+      let right := visit budget r false left
+      Flow.advance frame kernel [.sub root] budget right
+    | other => other
+
+theorem incremental (budget : Nat) (t : Tree) (root : Bool) (prior : Flow.Result) :
+    visit budget t root prior = Flow.advance frame kernel (program root t) budget prior := by
+  induction t generalizing root prior with
+  | leaf _ => rfl
+  | sub l r il ir =>
+    cases prior with
+    | complete =>
+      simp only [visit,program,il,ir,Flow.fuse]
+    | stopped | invalid => rfl
+
+def execute (t : Tree) (budget : Nat) : Flow.Result :=
+  if depth t ≤ 16 then visit budget t true (.complete 0 []) else .invalid 0
+
+/- With k pending stack values, a complete subtree costs base + slope*k.
+   Recurrences avoid expanding a complete depth-16 tree in the kernel. -/
+def rates : Nat → Nat × Nat
+  | 0 => (1,0)
+  | d+1 =>
+    let r := rates d
+    (r.1 + r.1 + r.2 + 2, r.2 + r.2 + 1)
+
+def ceiling (d k : Nat) := (rates d).1 + (rates d).2 * k
+
+theorem stepCost (d k : Nat) :
+    ceiling (d+1) k = ceiling d k + ceiling d (k+1) + (k+2) := by
+  simp only [ceiling,rates,Nat.add_mul,Nat.mul_add,Nat.one_mul,Nat.mul_one]
+  omega
+
+theorem upper (t : Tree) (d k : Nat) (h : depth t ≤ d) : price t k ≤ ceiling d k := by
+  induction t generalizing d k with
+  | leaf =>
+    cases d with
+    | zero => simp [price,ceiling,rates]
+    | succ d => rw [stepCost,price]; omega
+  | sub l r il ir =>
+    simp only [depth] at h
+    cases d with
+    | zero => omega
+    | succ d =>
+      have a := il d k (by omega)
+      have b := ir d (k+1) (by omega)
+      rw [stepCost,price]
+      omega
+
+theorem maximum : ceiling 16 0 = 655359 := by decide +kernel
+
+theorem qualified (t : Tree) (bound : depth t ≤ 16) :
+    Broad.Linked ∧ Blocks.image StepMachine.program StepMachine.locals = Broad.image ∧
+    Broad.Accurate Broad.Branch ∧
+    (wire t).length ≤ 196607 ∧ (program true t).length ≤ 131071 ∧
+    price t 0 ≤ 655359 ∧ scan (wire t) [] = some (program true t) ∧
+    Trace (program true t) [] [evaluate t] (price t 0) ∧
+    ∀ budget, execute t budget = if price t 0 ≤ budget then
+      .complete (price t 0) [evaluate t] else .stopped budget := by
+  have run := trace t true [] (by simpa using bound)
+  have sizes := limits t 16 bound true
+  refine ⟨Broad.linked,StepMachine.exactGuest,Broad.accurate Broad.every,
+    by omega,by omega,maximum ▸ upper t 16 0 bound,roundTrip t,run,?_⟩
+  intro budget
+  rw [execute,if_pos bound,incremental]
+  exact Flow.correct run budget
+
+end StreamTree
+
+#print axioms StreamTree.qualified
+
+namespace StreamTree
+open Postfix StepMachine
+
+/-- At an interruption after b paid debits only the first b scratch
+    bytes could have been written. The final exit debit writes no byte. -/
+theorem partialStores (p : Stack) (dst : Int) (paid b : Nat) :
+    (stores dst paid p).takeWhile (fun w => decide (w.paid ≤ b)) =
+    stores dst paid (p.take (b+1-paid)) := by
+  induction p generalizing dst paid with
+  | nil => simp [stores]
+  | cons x xs ih =>
+    by_cases h : paid ≤ b
+    · have pos : b+1-paid = b+1-(paid+1)+1 := by omega
+      simp [stores,h,pos,ih]
+    · simp [stores,h,show b+1-paid = 0 by omega]
+
+theorem interrupted (t : Tree) (bound : depth t ≤ 16) (b : Nat) (low : b < price t 0) :
+    execute t b = .stopped b ∧
+    ∃ before op after mid paid answer receipt,
+      program true t = before ++ op :: after ∧
+      Trace before [] mid paid ∧ paid ≤ b ∧
+      Flow.Call kernel Broad.Branch Effects (frame op ++ mid) answer ∧
+      Broad.meter answer.word answer.cost (b-paid) = .stopped (b-paid) ∧
+      run (frame op ++ mid) = some receipt ∧
+      receipt.writes.takeWhile (fun w => decide (w.paid ≤ b-paid)) =
+        if (frame op ++ mid).head? = some 0 then []
+        else stores (1024+(frame op ++ mid).length) 1 (answer.output.take (b-paid)) := by
+  have full : Trace (program true t) [] [evaluate t] (price t 0) :=
+    trace t true [] (by simpa using bound)
+  obtain ⟨before,op,after,mid,paid,answer,eq,prior,ok,call,stop⟩ :=
+    Flow.interrupted full b low
+  constructor
+  · rw [execute,if_pos bound,incremental]
+    change Flow.drive frame kernel (program true t) [] b = _
+    rw [Flow.correct full,if_neg (Nat.not_le_of_gt low)]
+  · obtain ⟨_,_,_,_,effects⟩ := call.output
+    rcases effects with ⟨tag,_,receipt⟩ | ⟨tag,receipt⟩
+    · exact ⟨before,op,after,mid,paid,answer,_,eq,prior,ok,call,stop,receipt,by rw [if_pos tag]; rfl⟩
+    · refine ⟨before,op,after,mid,paid,answer,_,eq,prior,ok,call,stop,receipt,?_⟩
+      rw [if_neg tag]
+      exact partialStores _ _ 1 (b-paid)
+
+end StreamTree
+
+#print axioms StreamTree.interrupted

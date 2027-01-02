@@ -1,0 +1,46 @@
+/- Canonical framing for a complete Stage E module. The independent Rust
+   decoder supplies the instruction boundaries and Python renders immediates.
+   The stable host definitions below agree with the Stage D wire format. -/
+abbrev Bytes := List Nat
+def count (n : Nat) : Bytes :=
+  if n < 128 then [n] else if n < 16384 then [n%128+128,n/128]
+  else [n%128+128,n/128%128+128,n/16384]
+def size (xs : Bytes) := count xs.length ++ xs
+def sectionBytes (tag : Nat) (xs : Bytes) := tag :: size xs
+def ascii (s : String) := size (s.toList.map Char.toNat)
+def numbered (xs : List Bytes) := count xs.length ++ xs.flatten
+def fixedTypes : List Bytes :=
+  [[96,1,127,0],[96,4,127,127,127,127,0],[96,5,127,127,127,127,126,1,126],
+   [96,5,127,127,127,127,127,1,127],[96,1,127,1,127],[96,2,127,127,1,127],
+   [96,2,127,126,1,127],[96,0,1,127]]
+
+def imports : List String := ["fuel_decrement","send","ask","spawn","alloc",
+  "cap_restrict","cap_split","cap_mint"]
+def hostTypes : Bytes := numbered (imports.zipIdx.map fun (name, i) =>
+  ascii "sigil" ++ ascii name ++ [0,i])
+def profile : Bytes := ascii "sigil.host-profile" ++ [1,0,0,0,
+  158,145,175,193,173,214,157,132,175,87,113,16,204,192,44,80,
+  246,97,232,24,135,223,151,124,56,108,149,151,97,183,116,59]
+
+
+structure FunctionImage where
+  typeId : Nat
+  locals : Bytes
+  instructions : List Bytes
+
+def FunctionImage.code (f : FunctionImage) :=
+  size (numbered (f.locals.map fun t => [1,t]) ++ f.instructions.flatten)
+
+def encode (signatures : List (Bytes × Bytes)) (fs : List FunctionImage)
+    (bump : Bytes) (exports segments : List Bytes) : Bytes :=
+  let n := fs.length
+  let types := fixedTypes ++ signatures.map fun (args, rets) => 96 :: (size args ++ size rets)
+  let ids := n :: (List.range n).map (· + 8)
+  [0,97,115,109,1,0,0,0] ++ sectionBytes 1 (numbered types) ++
+  sectionBytes 2 hostTypes ++ sectionBytes 3 (numbered (fs.map fun f => count f.typeId)) ++
+  sectionBytes 4 [1,112,1,n,n] ++ sectionBytes 5 [1,0,1] ++
+  sectionBytes 6 ([1,127,1,65] ++ bump ++ [11]) ++
+  sectionBytes 7 (numbered ([ascii "memory" ++ [2,0], ascii "BUMP_PTR" ++ [3,0]] ++ exports)) ++
+  sectionBytes 9 ([1,2,0,65,0,11,0] ++ ids) ++
+  sectionBytes 10 (numbered (fs.map FunctionImage.code)) ++
+  (if segments.isEmpty then [] else sectionBytes 11 (numbered segments)) ++ sectionBytes 0 profile

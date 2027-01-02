@@ -1,0 +1,149 @@
+/- Pure, executable driver for ordered, state-threading tool calls. The
+   operation, encoder and kernel are typed definitions in a trusted build.
+   No callback, external proof or guest execution is accepted at runtime. -/
+namespace Flow
+
+abbrev Packet := List (Fin 256)
+
+structure Reply where
+  word : Int
+  output : Packet
+  cost : Nat
+
+abbrev Kernel := Packet → Option Reply
+
+inductive Result
+  | complete (paid : Nat) (output : Packet)
+  | stopped (paid : Nat)
+  | invalid (paid : Nat)
+  deriving DecidableEq
+
+variable {Op : Type} (encode : Op → Packet) (kernel : Kernel)
+
+/-- Payments are cooperative guest units. No bytes escape a stopped call.
+    Tail recursion keeps the driver stack independent of the stream length. -/
+def loop : List Op → Packet → Nat → Nat → Result
+  | [], state, _, paid => .complete paid state
+  | op :: rest, state, budget, paid =>
+    let input := encode op ++ state
+    if input.length ≤ 4096 then
+      match kernel input with
+      | none => .invalid paid
+      | some answer =>
+        match Broad.meter answer.word answer.cost budget with
+        | .stopped spent => .stopped (paid + spent)
+        | .result spent _ => loop rest answer.output (budget - spent) (paid + spent)
+    else .invalid paid
+
+def drive (ops : List Op) (state : Packet) (budget : Nat) :=
+  loop encode kernel ops state budget 0
+
+/- Specialize 'effects' to the guest's memory semantics. A packed return
+    and a path alone would leave the bytes of the next packet unconstrained. -/
+variable (branch : Broad.Edge → Prop) (effects : Packet → Reply → Prop)
+
+structure Call (input : Packet) (answer : Reply) : Prop where
+  fits : input.length ≤ 4096
+  executes : kernel input = some answer
+  output : effects input answer
+  path : ∃ rank, Broad.Run branch rank answer.word answer.word answer.cost answer.cost
+
+inductive Trace : List Op → Packet → Packet → Nat → Prop
+  | done {s} : Trace [] s s 0
+  | step {op ops s final cost} {answer : Reply} :
+    Call kernel branch effects (encode op ++ s) answer →
+    Trace ops answer.output final cost →
+    Trace (op :: ops) s final (answer.cost + cost)
+
+variable {encode kernel branch effects} {ops : List Op} {s final : Packet} {cost : Nat}
+
+theorem concat {more mid n} (a : Trace encode kernel branch effects ops s mid cost)
+    (b : Trace encode kernel branch effects more mid final n) :
+    Trace encode kernel branch effects (ops ++ more) s final (cost+n) := by
+  induction a with
+  | done => simpa using b
+  | step action _ ih =>
+    rw [List.cons_append,Nat.add_assoc]
+    exact .step action (ih b)
+
+theorem correctLoop (run : Trace encode kernel branch effects ops s final cost)
+    (budget paid : Nat) : loop encode kernel ops s budget paid =
+      if cost ≤ budget then .complete (paid+cost) final else .stopped (paid+budget) := by
+  induction run generalizing budget paid with
+  | done => simp [loop]
+  | @step op ops s final cost answer action _ ih =>
+    simp only [loop,if_pos action.fits,action.executes,Broad.meter]
+    by_cases h : answer.cost ≤ budget
+    · have ok : cost ≤ budget - answer.cost ↔ answer.cost + cost ≤ budget := by omega
+      have total : paid + answer.cost + (budget - answer.cost) = paid + budget := by omega
+      simp only [if_pos h,ih,ok,total,Nat.add_assoc]
+    · have low : ¬ answer.cost + cost ≤ budget := by omega
+      simp only [if_neg h,if_neg low]
+
+theorem correct (run : Trace encode kernel branch effects ops s final cost)
+    (budget : Nat) : drive encode kernel ops s budget =
+      if cost ≤ budget then .complete cost final else .stopped budget := by
+  simpa [drive] using correctLoop run budget 0
+
+/-- Every shortage has a specific first interrupted packet. All earlier
+    payments fit and the generated path itself stops with the remainder. -/
+theorem interrupted (run : Trace encode kernel branch effects ops s final cost)
+    (budget : Nat) (short : budget < cost) :
+    ∃ before op after mid paid answer,
+      ops = before ++ op :: after ∧
+      Trace encode kernel branch effects before s mid paid ∧ paid ≤ budget ∧
+      Call kernel branch effects (encode op ++ mid) answer ∧
+      Broad.meter answer.word answer.cost (budget - paid) = .stopped (budget - paid) := by
+  induction run generalizing budget with
+  | done => omega
+  | @step op ops s final cost answer action _ ih =>
+    by_cases funded : answer.cost ≤ budget
+    · obtain ⟨before,next,after,mid,paid,r,eq,earlier,ok,call,stopped⟩ :=
+        ih (budget-answer.cost) (by omega)
+      refine ⟨op :: before,next,after,mid,answer.cost+paid,r,
+        by simp [eq],.step action earlier,by omega,call,?_⟩
+      rw [← Nat.sub_sub]
+      exact stopped
+    · exact ⟨[],op,ops,s,0,answer,rfl,.done,by omega,action,by simp [Broad.meter,funded]⟩
+
+end Flow
+
+#print axioms Flow.correct
+#print axioms Flow.interrupted
+
+namespace Flow
+variable {Op : Type} (encode : Op → Packet) (kernel : Kernel)
+
+/-- Process one chunk while retaining prior payments. A stopped or invalid
+    prefix cannot be resumed, even with a suffix of cost zero. -/
+def advance (ops : List Op) (budget : Nat) : Result → Result
+  | .complete paid s => loop encode kernel ops s (budget-paid) paid
+  | .stopped paid => .stopped paid
+  | .invalid paid => .invalid paid
+
+theorem resume (ops more : List Op) (s : Packet) (budget paid : Nat) :
+    advance encode kernel more budget (loop encode kernel ops s (budget-paid) paid) =
+    loop encode kernel (ops ++ more) s (budget-paid) paid := by
+  induction ops generalizing paid s with
+  | nil => rfl
+  | cons op rest ih =>
+    simp only [List.cons_append,loop]
+    split
+    · split
+      · rfl
+      · split
+        · rfl
+        · rw [Nat.sub_sub]
+          exact ih _ _
+    · rfl
+
+theorem fuse (ops more : List Op) (prior : Result) (budget : Nat) :
+    advance encode kernel more budget (advance encode kernel ops budget prior) =
+    advance encode kernel (ops ++ more) budget prior := by
+  cases prior with
+  | complete paid s => exact resume _ _ _ _ s budget paid
+  | stopped | invalid => rfl
+
+end Flow
+
+#print axioms Flow.fuse

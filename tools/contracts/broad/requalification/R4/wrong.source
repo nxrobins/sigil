@@ -1,0 +1,33 @@
+module indexer;
+
+pub fn middle(lo: i64, hi: i64) -> i64 {
+    return lo + (hi - lo) / 2;
+}
+
+module bounds;
+use equal::indexer;
+
+pub fn multiplicity(p: i64, n: i64, key: i64) -> i64 {
+    let mut lo = 0;
+    let mut hi = n;
+    while lo < hi {
+        let mid = indexer::middle(lo, hi);
+        if load8(p + mid) < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let first = lo;
+    lo = 0;
+    hi = n;
+    while lo < hi {
+        let mid = indexer::middle(lo, hi);
+        if load8(p + mid) <= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}

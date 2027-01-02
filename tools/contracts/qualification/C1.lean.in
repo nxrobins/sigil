@@ -1,0 +1,21 @@
+namespace Contracts
+open Expr
+
+def cap (x : Int) : Expr :=
+  arg (num x) (check (bin .both
+    (bin .eq (bin .lt (num x) (num 0)) (num 0))
+    (bin .eq (bin .lt (num 4096) (num x)) (num 0)))
+    (choose (bin .lt (num 63) (num x)) (num 63) (num x)))
+
+theorem level_reference (x y : Int) (hx : 0 ≤ x ∧ x ≤ 4096) (hy : 0 ≤ y ∧ y ≤ 4096) :
+    run (choose (bin .lt (num x) (num y)) (cap y) (cap x)) = some (min 63 (max x y)) := by
+  obtain ⟨r, hr, post⟩ := subject x y (by unfold Fits; omega) (by unfold Fits; omega)
+    (by simp [value, applyOp]; omega)
+  have eqn : r = min 63 (max x y) := by
+    simp [value, applyOp] at post
+    omega
+  rw [← eqn]
+  exact hr
+
+#print axioms level_reference
+end Contracts

@@ -1,0 +1,38 @@
+/- Fixed independent comparisons against the original service tasks. Each
+   theorem computes the actual interactive driver from its initial state.
+   No data from a submitted packet enters the proof engine. -/
+namespace Independent
+
+theorem read :
+    let stopped := F1.run true [[],[255],[],[1,0,0,2],[77]] .failed
+    let refused := F1.run false [[0],[5]] .failed
+    let failed := F1.run true [[255],[],[1],[]] .failed
+    stopped.2.2 = ⟨.terminated,[255,1],4⟩ ∧
+    stopped.1.map Service.Event.reply = [.chunk [],.chunk [255],.chunk [],.chunk [1,0,0,2]] ∧
+    stopped.2.1 = [.chunk [77], .endOf .failed] ∧
+    refused = ([],[.chunk [0],.chunk [5],.endOf .failed],⟨.denied,[],0⟩) ∧
+    failed.2.2 = ⟨.failed,[255,1],5⟩ ∧ failed.2.1 = [] := by
+  decide +kernel
+
+theorem store :
+    let ops : List F2.Op := [((255,0),.ok),((0,19),.ok),((255,1),.ok),
+      ((0,32),.denied),((9,99),.ok)]
+    let failed : List F2.Op := [((1,0),.ok),((1,255),.fail),((1,42),.ok)]
+    F2.run ops = (.denied,4,[(0,19),(255,1)]) ∧
+    (F2.execute ops).2.1.provider = ops.take 3 ∧
+    (F2.execute ops).2.1.pending = [.ok] ∧
+    F2.run failed = (.fail,2,[(1,0)]) ∧
+    (F2.execute failed).2.1.provider = failed.take 2 := by
+  decide +kernel
+
+theorem actors :
+    F3.run ([9,9,5] : List Nat) [9] 3 = ([(0,9),(1,9),(0,9)],[5],[],1) ∧
+    F3.run ([9,9,5] : List Nat) [9] 8 = ([(0,9),(1,9),(0,9),(0,5)],[],[],1) ∧
+    F3.run ([] : List Nat) [4,5,6] 2 = ([(1,4),(1,5)],[],[6],0) ∧
+    F3.run ([2] : List Nat) [4,5,6] 0 = ([],[2],[4,5,6],0) := by
+  decide +kernel
+
+end Independent
+#print axioms Independent.read
+#print axioms Independent.store
+#print axioms Independent.actors

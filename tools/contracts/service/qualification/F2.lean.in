@@ -1,0 +1,296 @@
+
+/- F2. Public arbitrary finite lists of byte pairs with a supplied decision
+   per operation. The plan sees only the pairs and learns each decision
+   through a local attempt. No budget, retry, I/O or host authority. -/
+namespace F2
+
+inductive Status where
+  | ok | denied | fail
+  deriving DecidableEq, Repr
+
+abbrev Entry := UInt8 × UInt8
+abbrev Rows := List Entry
+abbrev Op := Entry × Status
+abbrev Report := Status × Nat × Rows
+
+/-- Strict key order also excludes duplicate keys. -/
+def Ordered (rows : Rows) : Prop := rows.Pairwise (fun a b => a.1 < b.1)
+
+def put (q : Entry) : Rows → Rows
+  | [] => [q]
+  | a :: rest =>
+    if q.1 < a.1 then q :: a :: rest
+    else if q.1 = a.1 then q :: rest
+    else a :: put q rest
+
+theorem put_mem {q x : Entry} {rows : Rows} (h : x ∈ put q rows) : x = q ∨ x ∈ rows := by
+  induction rows with
+  | nil => simp [put] at h; exact .inl h
+  | cons a rows ih =>
+    rw [put] at h
+    split at h
+    · exact List.mem_cons.mp h
+    split at h <;> simp only [List.mem_cons] at h ⊢ <;> grind
+
+theorem put_order (q : Entry) (rows : Rows) (h : Ordered rows) : Ordered (put q rows) := by
+  induction rows with
+  | nil => simp [Ordered,put]
+  | cons a rows ih =>
+    obtain ⟨lt,tail⟩ := List.pairwise_cons.mp h
+    rw [put]
+    split
+    next before =>
+      refine List.pairwise_cons.mpr ⟨?_,List.pairwise_cons.mpr ⟨lt,tail⟩⟩
+      intro x hx
+      rcases List.mem_cons.mp hx with rfl | mem
+      · exact before
+      · exact UInt8.lt_trans before (lt x mem)
+    next after =>
+      split
+      next same =>
+        exact List.pairwise_cons.mpr ⟨fun x hx => same.symm ▸ lt x hx,tail⟩
+      next ne =>
+        refine List.pairwise_cons.mpr ⟨?_,ih tail⟩
+        intro x hx
+        rcases put_mem hx with rfl | mem
+        · exact UInt8.lt_of_le_of_ne (UInt8.not_lt.mp after) (Ne.symm ne)
+        · exact lt x mem
+
+theorem lookupCons (q : Entry) (rows : Rows) (k : UInt8) :
+    (q :: rows).lookup k = if k = q.1 then some q.2 else rows.lookup k := by
+  cases q
+  simp only [List.lookup_cons]
+  grind
+
+theorem put_value (q : Entry) (rows : Rows) (k : UInt8) :
+    (put q rows).lookup k = if k = q.1 then some q.2 else rows.lookup k := by
+  induction rows with
+  | nil => simp [put,lookupCons]
+  | cons a rows ih =>
+    rw [put]
+    split
+    · simp only [lookupCons]
+    split <;> simp only [lookupCons] <;> grind
+
+
+/- The provider history records both failed and successful calls. The
+   denial branch consumes a local decision and has no provider event. -/
+structure Host where
+  pending : List Status
+  rows : Rows
+  provider : List Op
+  deriving DecidableEq, Repr
+
+def start (ops : List Op) : Host := ⟨ops.map Prod.snd,[],[]⟩
+
+def step (s : Host) (q : Entry) : Host × Status :=
+  match s.pending with
+  | [] => (s,.denied)
+  | .denied :: rest => (⟨rest,s.rows,s.provider⟩,.denied)
+  | .fail :: rest => (⟨rest,s.rows,s.provider ++ [(q,.fail)]⟩,.fail)
+  | .ok :: rest => (⟨rest,put q s.rows,s.provider ++ [(q,.ok)]⟩,.ok)
+
+/-- The interface specifies byte-level observations independently of put. -/
+def allows : Service.Interface Host Entry Status := fun s q u r =>
+  r = s.pending.headD .denied ∧ u.pending = s.pending.tail ∧
+  u.provider = (if r = .denied then s.provider else s.provider ++ [(q,r)]) ∧
+  (if r = .ok then
+    (Ordered s.rows → Ordered u.rows) ∧
+    ∀ k, u.rows.lookup k = if k = q.1 then some q.2 else s.rows.lookup k
+  else u.rows = s.rows)
+
+theorem refines : Service.Refines allows step := by
+  rintro ⟨pending,rows,history⟩ q
+  cases pending with
+  | nil => simp [allows,step]
+  | cons result more =>
+    cases result <;> simp [allows,step]
+    exact ⟨put_order q rows,put_value q rows⟩
+
+abbrev Driver := Service.Plan Entry Status (Status × Nat)
+abbrev Event := Service.Event Host Entry Status
+
+def driver : List Entry → Nat → Driver
+  | [], n => .done (.ok,n)
+  | q :: qs, n => .ask q fun r =>
+    if r = .ok then driver qs (n+1) else .done (r,n+1)
+
+def execute (ops : List Op) :=
+  Service.execute step (driver (ops.map Prod.fst) 0) (start ops)
+
+def run (ops : List Op) : Report :=
+  let (_,s,(r,n)) := execute ops
+  (r,n,s.rows)
+
+/- Independent specification from the packet. Only the initial run of
+   successes and at most one subsequent attempt are observable. For a key,
+   a later successful write takes precedence over every earlier write. -/
+def attempted : List Op → List Op
+  | [] => []
+  | (q,.ok) :: more => (q,.ok) :: attempted more
+  | x :: _ => [x]
+
+def status : List Op → Status
+  | [] => .ok
+  | (_, .ok) :: more => status more
+  | (_, r) :: _ => r
+
+def lastWrite (k : UInt8) : List Op → Option UInt8
+  | [] => none
+  | (q,r) :: more =>
+    (lastWrite k more).or (if r = .ok ∧ k = q.1 then some q.2 else none)
+
+def observe (e : Event) : Op := (e.request,e.reply)
+
+def contacts (ops : List Op) := ops.filter (fun op => op.2 != .denied)
+
+structure Effect (s : Host) (ops : List Op) (u : Host) : Prop where
+  decisions : u.pending = s.pending.drop ops.length
+  provider : u.provider = s.provider ++ contacts ops
+  order : Ordered u.rows
+  content : ∀ k, u.rows.lookup k = (lastWrite k ops).or (s.rows.lookup k)
+
+theorem cutEffect {d t : Driver} {s u : Host} {es : List Event}
+    (path : Service.Cut allows d s es t u) (initial : Ordered s.rows) :
+    Effect s (es.map observe) u := by
+  induction path with
+  | nil => exact ⟨by simp,by simp [contacts],initial,fun _ => rfl⟩
+  | @call s mid final es t q next r edge rest ih =>
+    obtain ⟨_,pending,provider,committed⟩ := edge
+    have order : Ordered mid.rows := by
+      split at committed
+      · exact committed.1 initial
+      · rwa [committed]
+    have tail := ih order
+    refine ⟨?_,?_,tail.order,?_⟩
+    · simp [tail.decisions,pending,Nat.add_comm]
+    · cases r <;> simp [tail.provider,provider,contacts,observe]
+    · intro k
+      simp only [List.map_cons,observe,tail.content,lastWrite,Option.or_assoc]
+      split at committed
+      next ok => rw [committed.2]; simp [ok]; split <;> rfl
+      next ne => simp [ne,committed]
+
+
+theorem completion (ops : List Op) (n : Nat) {s u : Host} {es : List Event} {answer}
+    (pending : s.pending = ops.map Prod.snd)
+    (path : Service.Finish allows (driver (ops.map Prod.fst) n) s es u answer) :
+    es.map observe = attempted ops ∧ answer = (status ops,n + (attempted ops).length) := by
+  induction ops generalizing n s es answer with
+  | nil =>
+    simp only [List.map_nil,driver] at path
+    cases path
+    exact ⟨rfl,rfl⟩
+  | cons op ops ih =>
+    obtain ⟨q,decision⟩ := op
+    rw [List.map_cons,driver] at path
+    cases path with
+    | @call _ mid _ tail _ _ _ r edge rest =>
+      have same : r = decision := by rw [edge.1,pending]; rfl
+      subst r
+      have more : mid.pending = ops.map Prod.snd := by rw [edge.2.1,pending]; rfl
+      cases decision with
+      | ok =>
+        simp only [if_true] at rest
+        obtain ⟨seen,count⟩ := ih (n+1) more rest
+        exact ⟨by simp [observe,attempted,seen],by simp [count,status,attempted]; omega⟩
+      | fail | denied =>
+        simp only [reduceCtorEq,if_false] at rest
+        cases rest
+        exact ⟨rfl,rfl⟩
+
+theorem prefixSafe (ops : List Op) {u t es}
+    (path : Service.Cut allows (driver (ops.map Prod.fst) 0) (start ops) es t u) :
+    es.map observe <+: attempted ops ∧ Effect (start ops) (es.map observe) u := by
+  obtain ⟨more,final,answer,tail⟩ :=
+    Service.progress (I := allows) (fun st q => ⟨_,_,refines st q⟩) t u
+  have seen := (completion ops 0 rfl (Service.append path tail)).1
+  exact ⟨⟨more.map observe,by rw [← List.map_append,seen]⟩,cutEffect path (.nil)⟩
+
+theorem retained {s q u r} (h : allows s q u r) (stop : r ≠ .ok) :
+    u.rows = s.rows ∧
+    (r = .denied → u.provider = s.provider) ∧
+    (r = .fail → u.provider = s.provider ++ [(q,.fail)]) := by
+  obtain ⟨_,_,provider,committed⟩ := h
+  cases r <;> simp at stop committed provider ⊢ <;> exact ⟨committed,provider⟩
+
+theorem nodup {rows : Rows} (h : Ordered rows) : (rows.map Prod.fst).Nodup := by
+  rw [List.nodup_iff_pairwise_ne,List.pairwise_map]
+  exact List.Pairwise.imp (fun lt => UInt8.ne_of_lt lt) h
+
+structure Contract (ops : List Op) (out : Report) : Prop where
+  result : out.1 = status ops
+  count : out.2.1 = (attempted ops).length
+  sorted : Ordered out.2.2
+  unique : (out.2.2.map Prod.fst).Nodup
+  contents : ∀ k, out.2.2.lookup k = lastWrite k (attempted ops)
+
+theorem complete (ops : List Op) {es u answer}
+    (path : Service.Finish allows (driver (ops.map Prod.fst) 0) (start ops) es u answer) :
+    es.map observe = attempted ops ∧
+    u.provider = contacts (attempted ops) ∧
+    u.pending = (ops.map Prod.snd).drop (attempted ops).length ∧
+    Contract ops (answer.1,answer.2,u.rows) := by
+  obtain ⟨seen,count⟩ := completion ops 0 rfl path
+  have eff := cutEffect path (.nil)
+  rw [seen] at eff
+  exact ⟨seen,eff.provider,eff.decisions,by simp [count],by simp [count],
+    eff.order,nodup eff.order,fun k => by simpa [start] using eff.content k⟩
+
+theorem correct (ops : List Op) :
+    (execute ops).1.map observe = attempted ops ∧
+    (execute ops).2.1.provider = contacts (attempted ops) ∧
+    (execute ops).2.1.pending = (ops.map Prod.snd).drop (attempted ops).length ∧
+    Contract ops (run ops) :=
+  complete ops (Service.implements refines _ _)
+
+
+theorem examples :
+    run [] = (.ok,0,[]) ∧
+    run [((1,9),.ok),((1,8),.ok),((2,7),.fail)] = (.fail,3,[(1,8)]) ∧
+    run [((9,1),.denied),((3,1),.ok)] = (.denied,1,[]) ∧
+    run [((255,9),.ok),((0,3),.ok),((255,2),.ok),((1,1),.ok)] =
+      (.ok,4,[(0,3),(1,1),(255,2)]) ∧
+    run [((4,7),.ok),((4,6),.denied),((0,5),.ok)] = (.denied,2,[(4,7)]) ∧
+    run [((4,7),.ok),((4,6),.fail),((0,5),.ok)] = (.fail,2,[(4,7)]) := by
+  refine ⟨?_,?_,?_,?_,?_,?_⟩ <;> decide +kernel
+
+/- Change only the designated host behavior for each control. Reuse the
+   original driver, initial state, observations and output contract. -/
+def rollback (s : Host) (q : Entry) : Host × Status :=
+  let (u,r) := step s q
+  (if r = .fail then {u with rows := []} else u,r)
+
+def commitDenied (s : Host) (q : Entry) : Host × Status :=
+  let (u,r) := step s q
+  (if r = .denied then {u with rows := put q s.rows} else u,r)
+
+def mutant (handle : Host → Entry → Host × Status) (ops : List Op) : Report :=
+  let (_,s,(r,n)) := Service.execute handle (driver (ops.map Prod.fst) 0) (start ops)
+  (r,n,s.rows)
+
+theorem negativeWrong :
+    let ops : List Op := [((1,9),.ok),((1,8),.ok),((2,7),.fail)]
+    mutant rollback ops = (.fail,3,[]) ∧ ¬ Contract ops (mutant rollback ops) := by
+  refine ⟨by decide +kernel,?_⟩
+  intro bad
+  exact (by decide +kernel : (none : Option UInt8) ≠ some 8) (bad.contents 1)
+
+theorem negativeBoundary :
+    let ops : List Op := [((9,1),.denied),((3,1),.ok)]
+    mutant commitDenied ops = (.denied,1,[(9,1)]) ∧
+    ¬ Contract ops (mutant commitDenied ops) := by
+  refine ⟨by decide +kernel,?_⟩
+  intro bad
+  exact (by decide +kernel : some (1 : UInt8) ≠ none) (bad.contents 9)
+
+end F2
+
+#print axioms F2.refines
+#print axioms F2.prefixSafe
+#print axioms F2.retained
+#print axioms F2.complete
+#print axioms F2.correct
+#print axioms F2.examples
+#print axioms F2.negativeWrong
+#print axioms F2.negativeBoundary

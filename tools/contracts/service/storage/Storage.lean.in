@@ -1,0 +1,743 @@
+import Std
+
+/- Offline contract for serial, resolved requests. The adapter below is a
+   model. See README for the required host promises and scope. -/
+namespace ServiceStorage
+
+abbrev Bytes := List UInt8
+abbrev Key := Nat
+
+inductive Op where
+  | get (ns : Nat) (key : Key)
+  | put (ns : Nat) (key : Key) (body : Bytes)
+  | delete (ns : Nat) (key : Key)
+  | write (path : Nat) (body : Bytes)
+  deriving DecidableEq
+
+structure Call where
+  owner : Nat
+  op : Op
+  deriving DecidableEq
+
+structure Policy where
+  owner : Nat
+  readRoot : Nat → Option Nat
+  writeRoot : Nat → Option Nat
+  writeFile : Nat → Bool
+
+inductive Reply where
+  | value (bytes : Bytes)
+  | published | deleted | written
+  | denied | exhausted | missing | tooLarge | ioError | publishError | refusedLink
+  | interrupted  -- stopped before commit, possibly with a prefix on disk
+  | lost         -- committed, reply not delivered
+  deriving DecidableEq
+
+inductive Address where
+  | value (root : Nat) (key : Key)
+  | legacy (root : Nat) (key : Key)
+  | temp (root : Nat) (key : Key) (nonce : Nat)
+  | file (path : Nat)
+  deriving DecidableEq
+
+structure File where
+  id : Nat
+  bytes : Bytes
+  deriving DecidableEq
+
+-- Finite overlay with tombstones. Only the first binding is observable.
+structure Disk where
+  slots : List (Address × Option File) := []
+  next : Nat := 0
+  deriving DecidableEq
+
+def Disk.atPath (d : Disk) (a : Address) := (d.slots.lookup a).join
+
+def Disk.Fresh (d : Disk) : Prop :=
+  ∀ a f, d.atPath a = some f → f.id < d.next
+
+def Disk.Distinct (d : Disk) : Prop :=
+  ∀ a b f g, d.atPath a = some f → d.atPath b = some g → f.id = g.id → a = b
+
+structure State where
+  disk : Disk
+  fuel : Nat
+  deriving DecidableEq
+
+def read (s : State) (root key : Nat) : Option Bytes :=
+  (s.disk.atPath (.value root key)).map File.bytes
+
+-- A service work budget, independent of guest metering and ordinary admission.
+def cost (c : Call) : Nat :=
+  match c.op with
+  | .put _ _ b | .write _ b => 1 + b.length
+  | _ => 1
+
+def limit : Nat := 5 * 1024 * 1024
+
+inductive Action where
+  | get (root : Nat) (key : Key)
+  | put (root : Nat) (key : Key) (body : Bytes)
+  | delete (root : Nat) (key : Key)
+  | write (path : Nat) (body : Bytes)
+
+def select (p : Policy) (c : Call) : Option Action :=
+  if c.owner = p.owner then
+    match c.op with
+    | .get n k => (p.readRoot n).map fun r => .get r k
+    | .put n k b => (p.writeRoot n).map fun r => .put r k b
+    | .delete n k => (p.writeRoot n).map fun r => .delete r k
+    | .write a b => if p.writeFile a then some (.write a b) else none
+  else none
+
+/-- Extensional frame. The identity counter is part of the observation. -/
+structure Frame (d out : Disk) (a : Address) (f : Option File) (n : Nat) : Prop where
+  target : out.atPath a = f
+  counter : out.next = n
+  away : ∀ b, b ≠ a → out.atPath b = d.atPath b
+
+-- Opening an existing regular file with truncate retains its identity.
+def inode (d : Disk) (a : Address) := ((d.atPath a).map File.id).getD d.next
+def supply (d : Disk) (a : Address) := if (d.atPath a).isSome then d.next else d.next + 1
+
+/-- Interface outcomes, with no choice of implementation or fault schedule. -/
+inductive Effect (d : Disk) : Action → Disk → Reply → Prop where
+  | stop (a) : Effect d a d .interrupted
+  | absent (r k) : Effect d (.get r k) d .missing  -- read errors also map to 404
+  | copyError {r k f} (h : d.atPath (.value r k) = some f) (fits : f.bytes.length ≤ limit) :
+      Effect d (.get r k) d .ioError
+  | over {r k f} (h : d.atPath (.value r k) = some f) (big : limit < f.bytes.length) :
+      Effect d (.get r k) d .tooLarge
+  | found {r k f} (h : d.atPath (.value r k) = some f) (fits : f.bytes.length ≤ limit) :
+      Effect d (.get r k) d (.value f.bytes)
+  | gone {r k} (h : d.atPath (.value r k) = none) : Effect d (.delete r k) d .missing
+  | unlinkError (r k) : Effect d (.delete r k) d .ioError
+  | removed {r k f out reply} (h : d.atPath (.value r k) = some f)
+      (ack : reply = .deleted ∨ reply = .lost)
+      (frame : Frame d out (.value r k) none d.next) : Effect d (.delete r k) out reply
+  | createError (r k b) : Effect d (.put r k b) d .publishError
+  | staged {r k b t out reply x} (vacant : d.atPath (.temp r k t) = none)
+      (part : x <+: b) (clean : Bool)
+      (err : reply = .publishError ∨ (reply = .interrupted ∧ clean = false))
+      (frame : Frame d out (.temp r k t) (if clean then none else some ⟨d.next,x⟩)
+        (d.next + 1)) : Effect d (.put r k b) out reply
+  | published {r k b t out reply} (vacant : d.atPath (.temp r k t) = none)
+      (ack : reply = .published ∨ reply = .lost)
+      (frame : Frame d out (.value r k) (some ⟨d.next,b⟩) (d.next + 1)) :
+      Effect d (.put r k b) out reply
+  | openError (a b) : Effect d (.write a b) d .ioError
+  | link (a b) : Effect d (.write a b) d .refusedLink
+  | file {a b x out reply}
+      (written : ((reply = .written ∨ reply = .lost) ∧ x = b) ∨
+                 ((reply = .ioError ∨ reply = .interrupted) ∧ x <+: b))
+      (frame : Frame d out (.file a) (some ⟨inode d (.file a),x⟩) (supply d (.file a))) :
+      Effect d (.write a b) out reply
+
+def Allows (p : Policy) (s : State) (c : Call) (out : State) (reply : Reply) : Prop :=
+  match select p c with
+  | none => out = s ∧ reply = .denied
+  | some a =>
+    if cost c ≤ s.fuel then
+      out.fuel + cost c = s.fuel ∧ Effect s.disk a out.disk reply
+    else out = s ∧ reply = .exhausted
+
+/- Executable adapter model. A schedule supplies one outcome per call.
+   The caller cannot select host outcomes or the temporary name. -/
+inductive PutPlan where
+  | createError | failWrite (n : Nat) (cleanup : Bool) | failRename (cleanup : Bool)
+  | interrupt (n : Nat) | publish | loseReply
+
+inductive WritePlan where
+  | openError | link | fail (n : Nat) | interrupt (n : Nat) | write | loseReply
+
+inductive GetPlan where
+  | readError | copyError | get
+
+inductive DeletePlan where
+  | fail | delete | loseReply
+
+structure Env where
+  tmp : Nat
+  stop : Bool := false
+  put : PutPlan := .publish
+  file : WritePlan := .write
+  get : GetPlan := .get
+  delete : DeletePlan := .delete
+
+def Env.ok (tmp : Nat) : Env := {tmp}
+
+def bind (d : Disk) (a : Address) (f : Option File) (n : Nat) : Disk :=
+  ⟨(a,f) :: d.slots, n⟩
+
+theorem bound (d a f n) : Frame d (bind d a f n) a f n := by
+  refine ⟨by simp [Disk.atPath,bind], rfl, ?_⟩
+  intro b h
+  simp [Disk.atPath, bind, List.lookup_cons, beq_eq_false_iff_ne.mpr h]
+
+def stage (d : Disk) (a : Address) (b : Bytes) :=
+  bind d a (some ⟨d.next,b⟩) (d.next + 1)
+
+def discard (d : Disk) (a : Address) (b : Bytes) (clean : Bool) :=
+  let tmp := stage d a b
+  if clean then bind tmp a none tmp.next else tmp
+
+def rename (d : Disk) (tmp dest : Address) (b : Bytes) :=
+  let written := stage d tmp b
+  let removed := bind written tmp none written.next
+  bind removed dest (written.atPath tmp) removed.next
+
+theorem residue (d a b clean) :
+    Frame d (discard d a b clean) a (if clean then none else some ⟨d.next,b⟩) (d.next+1) := by
+  cases clean
+  · exact bound d a _ _
+  · let staged := stage d a b
+    have hd : Frame d staged a _ _ := bound d a (some ⟨d.next,b⟩) (d.next+1)
+    have hr := bound staged a none staged.next
+    exact ⟨hr.target,rfl,fun m ne => (hr.away m ne).trans (hd.away m ne)⟩
+
+theorem renameFrame (d tmp dest b) (vacant : d.atPath tmp = none) :
+    Frame d (rename d tmp dest b) dest (some ⟨d.next,b⟩) (d.next+1) := by
+  let staged := stage d tmp b
+  have hd : Frame d staged tmp _ _ := bound d tmp (some ⟨d.next,b⟩) (d.next+1)
+  have hr := bound staged tmp none staged.next
+  have hw := bound (bind staged tmp none staged.next) dest (staged.atPath tmp) staged.next
+  refine ⟨hw.target.trans hd.target, rfl, ?_⟩
+  intro m ne
+  rw [show (rename d tmp dest b).atPath m = _ from hw.away m ne]
+  by_cases same : m = tmp
+  · subst m
+    exact hr.target.trans vacant.symm
+  · exact (hr.away m same).trans (hd.away m same)
+
+/-- Current publication consumes a previously vacant name. No old file
+    shares the new identity under the initial supply invariant. -/
+theorem publication (d : Disk) (r k t : Nat) (b : Bytes)
+    (vacant : d.atPath (.temp r k t) = none) :
+    let out := rename d (.temp r k t) (.value r k) b
+    Frame d out (.value r k) (some ⟨d.next,b⟩) (d.next+1) ∧
+    out.atPath (.temp r k t) = none ∧ out.atPath (.legacy r k) = d.atPath (.legacy r k) ∧
+    (d.Fresh → ∀ a f, d.atPath a = some f → f.id ≠ d.next) := by
+  have frame := renameFrame d _ (.value r k) b vacant
+  exact ⟨frame,(frame.away _ (by simp)).trans vacant,frame.away _ (by simp),
+    fun fresh a f h => Nat.ne_of_lt (fresh a f h)⟩
+
+def putKV (d : Disk) (r k : Nat) (b : Bytes) (t : Nat) (plan : PutPlan) : Disk × Reply :=
+  let tmp := Address.temp r k t
+  if d.atPath tmp = none then
+    match plan with
+    | .createError => (d,.publishError)
+    | .failWrite n clean => (discard d tmp (b.take n) clean,.publishError)
+    | .failRename clean => (discard d tmp b clean,.publishError)
+    | .interrupt n => (stage d tmp (b.take n),.interrupted)
+    | .publish => (rename d tmp (.value r k) b,.published)
+    | .loseReply => (rename d tmp (.value r k) b,.lost)
+  else (d,.publishError)
+
+def overwrite (d : Disk) (a : Address) (b : Bytes) :=
+  bind d a (some ⟨inode d a,b⟩) (supply d a)
+
+def operate (d : Disk) (a : Action) (e : Env) : Disk × Reply :=
+  if e.stop then (d,.interrupted) else
+  match a with
+  | .get r k =>
+    match e.get, d.atPath (.value r k) with
+    | .readError, _ | _, none => (d,.missing)
+    | mode, some f =>
+      if f.bytes.length ≤ limit then
+        match mode with
+        | .copyError => (d,.ioError)
+        | _ => (d,.value f.bytes)
+      else (d,.tooLarge)
+  | .delete r k =>
+    match e.delete, d.atPath (.value r k) with
+    | .fail, _ => (d,.ioError)
+    | _, none => (d,.missing)
+    | .delete, some _ => (bind d (.value r k) none d.next,.deleted)
+    | .loseReply, some _ => (bind d (.value r k) none d.next,.lost)
+  | .put r k b => putKV d r k b e.tmp e.put
+  | .write path b =>
+    match e.file with
+    | .link => (d,.refusedLink)
+    | .openError => (d,.ioError)
+    | .fail n => (overwrite d (.file path) (b.take n),.ioError)
+    | .interrupt n => (overwrite d (.file path) (b.take n),.interrupted)
+    | .write => (overwrite d (.file path) b,.written)
+    | .loseReply => (overwrite d (.file path) b,.lost)
+
+def step (p : Policy) (s : State) (c : Call) (e : Env) : State × Reply :=
+  match select p c with
+  | none => (s,.denied)
+  | some a =>
+    if cost c ≤ s.fuel then
+      let res := operate s.disk a e
+      (⟨res.1,s.fuel - cost c⟩,res.2)
+    else (s,.exhausted)
+
+theorem putRefines (d r k b t plan) :
+    Effect d (.put r k b) (putKV d r k b t plan).1 (putKV d r k b t plan).2 := by
+  unfold putKV
+  dsimp only
+  split
+  next free =>
+    cases plan with
+    | createError => exact .createError r k b
+    | failWrite n clean =>
+      exact .staged free (List.take_prefix n b) clean (.inl rfl) (residue _ _ _ _)
+    | failRename clean =>
+      exact .staged free List.prefix_rfl clean (.inl rfl) (residue _ _ _ _)
+    | interrupt n =>
+      exact .staged free (List.take_prefix n b) false (.inr ⟨rfl,rfl⟩) (residue d _ _ false)
+    | publish => exact .published free (.inl rfl) (publication d r k t b free).1
+    | loseReply => exact .published free (.inr rfl) (publication d r k t b free).1
+  next => exact .createError r k b
+
+theorem operateRefines (d a e) :
+    Effect d a (operate d a e).1 (operate d a e).2 := by
+  unfold operate
+  split
+  · exact .stop a
+  cases a with
+  | put r k b => exact putRefines d r k b e.tmp e.put
+  | get r k =>
+    dsimp only
+    cases e.get with
+    | readError => exact .absent r k
+    | copyError | get =>
+      cases h : d.atPath (.value r k) with
+      | none => exact .absent r k
+      | some f =>
+        dsimp only
+        split
+        next fits => first | exact Effect.found h fits | exact Effect.copyError h fits
+        next big => exact .over h (Nat.lt_of_not_ge big)
+  | delete r k =>
+    dsimp only
+    cases e.delete with
+    | fail => exact .unlinkError r k
+    | delete | loseReply =>
+      cases h : d.atPath (.value r k) with
+      | none => exact .gone h
+      | some f =>
+        apply Effect.removed h _ (bound d _ _ _)
+        simp
+  | write a b =>
+    cases e.file with
+    | openError => exact .openError a b
+    | link => exact .link a b
+    | fail n => exact .file (.inr ⟨.inl rfl,List.take_prefix n b⟩) (bound d _ _ _)
+    | interrupt n => exact .file (.inr ⟨.inr rfl,List.take_prefix n b⟩) (bound d _ _ _)
+    | write => exact .file (.inl ⟨.inl rfl,rfl⟩) (bound d _ _ _)
+    | loseReply => exact .file (.inl ⟨.inr rfl,rfl⟩) (bound d _ _ _)
+
+theorem refines (p s c e) :
+    Allows p s c (step p s c e).1 (step p s c e).2 := by
+  unfold Allows step
+  cases select p c with
+  | none => exact ⟨rfl,rfl⟩
+  | some a =>
+    dsimp only
+    split
+    next paid => exact ⟨Nat.sub_add_cancel paid,operateRefines _ _ _⟩
+    next => exact ⟨rfl,rfl⟩
+
+theorem rejected (p s c out reply) (h : Allows p s c out reply)
+    (miss : select p c = none) : out = s ∧ reply = .denied := by
+  simpa [Allows,miss] using h
+
+theorem unfunded (p s c out reply a) (h : Allows p s c out reply)
+    (ok : select p c = some a) (low : s.fuel < cost c) :
+    out = s ∧ reply = .exhausted := by
+  simpa [Allows,ok,Nat.not_le.mpr low] using h
+
+theorem paid {p s c out reply} (h : Allows p s c out reply)
+    (admitted : reply ≠ .denied) (funded : reply ≠ .exhausted) :
+    ∃ a, select p c = some a ∧ out.fuel + cost c = s.fuel ∧ Effect s.disk a out.disk reply := by
+  unfold Allows at h
+  split at h
+  · exact False.elim (admitted h.2)
+  next a ok =>
+    split at h
+    · exact ⟨a,ok,h⟩
+    · exact False.elim (funded h.2)
+
+theorem published (p s out owner ns key body) :
+    Allows p s ⟨owner,.put ns key body⟩ out .published →
+    ∃ root, owner = p.owner ∧ p.writeRoot ns = some root ∧ read out root key = some body := by
+  intro h
+  cases out
+  obtain ⟨a,ok,_,eff⟩ := paid h (by decide) (by decide)
+  simp [select] at ok
+  obtain ⟨eq,r,grant,rfl⟩ := ok
+  cases eff with
+  | staged _ _ _ err => simp at err
+  | published _ _ frame => exact ⟨r,eq,grant,by simp [read,frame.target]⟩
+
+theorem stableRead (p s c out reply) :
+    Allows p s c out reply → reply ≠ .published → reply ≠ .deleted → reply ≠ .lost →
+    ∀ root key, read out root key = read s root key := by
+  intro h hp hd hl r k
+  unfold Allows at h
+  split at h
+  · rw [h.1]
+  split at h
+  · have eff := h.2
+    unfold read
+    generalize out.disk = d' at *
+    cases eff with
+    | removed _ ack _ => exact False.elim (ack.elim hd hl)
+    | published _ ack _ => exact False.elim (ack.elim hp hl)
+    | staged _ _ _ _ frame | file _ frame => rw [frame.away _ (by simp)]
+    | _ => rfl
+  · rw [h.1]
+
+theorem found (p s out owner ns key body) :
+    Allows p s ⟨owner,.get ns key⟩ out (.value body) →
+    ∃ root, owner = p.owner ∧ p.readRoot ns = some root ∧ read s root key = some body ∧
+      body.length ≤ limit ∧ out.disk = s.disk := by
+  intro h
+  cases out
+  obtain ⟨a,ok,_,eff⟩ := paid h (by simp) (by simp)
+  simp [select] at ok
+  obtain ⟨eq,r,grant,rfl⟩ := ok
+  cases eff with
+  | found present fits => exact ⟨r,eq,grant,by simp [read,present],fits,rfl⟩
+
+theorem deleted (p s out owner ns key) :
+    Allows p s ⟨owner,.delete ns key⟩ out .deleted →
+    ∃ root, owner = p.owner ∧ p.writeRoot ns = some root ∧ read s root key ≠ none ∧
+      read out root key = none := by
+  intro h
+  cases out
+  obtain ⟨a,ok,_,eff⟩ := paid h (by decide) (by decide)
+  simp [select] at ok
+  obtain ⟨eq,r,grant,rfl⟩ := ok
+  cases eff with
+  | removed h _ frame => exact ⟨r,eq,grant,by simp [read,h],by simp [read,frame.target]⟩
+
+theorem writePrefix (p s out owner path body reply)
+    (h : Allows p s ⟨owner,.write path body⟩ out reply)
+    (err : reply = .interrupted ∨ reply = .ioError) :
+    owner = p.owner ∧ p.writeFile path = true ∧
+    (out.disk = s.disk ∨ ∃ x, x <+: body ∧
+      Frame s.disk out.disk (.file path) (some ⟨inode s.disk (.file path),x⟩)
+        (supply s.disk (.file path))) := by
+  cases out
+  obtain ⟨a,ok,_,eff⟩ := paid h (by grind) (by grind)
+  simp [select] at ok
+  obtain ⟨eq,grant,rfl⟩ := ok
+  refine ⟨eq,grant,?_⟩
+  cases eff with
+  | stop | openError => exact .inl rfl
+  | link => simp at err
+  | file written frame =>
+    rcases written with ⟨ack,_⟩ | ⟨_,part⟩
+    · grind
+    · exact .inr ⟨_,part,frame⟩
+
+/- No transition may touch an ungranted destination, a historical
+   temporary file, or a private temporary file already on disk. -/
+def Protected (p : Policy) (d : Disk) (a : Address) : Prop :=
+  match a with
+  | .legacy .. => True
+  | .file n => p.writeFile n = false
+  | .value r _ => ¬ ∃ n, p.writeRoot n = some r
+  | .temp r _ _ => (¬ ∃ n, p.writeRoot n = some r) ∨ d.atPath a ≠ none
+
+def Granted (p : Policy) (a : Action) : Prop :=
+  match a with
+  | .get r _ => ∃ n, p.readRoot n = some r
+  | .put r _ _ | .delete r _ => ∃ n, p.writeRoot n = some r
+  | .write path _ => p.writeFile path = true
+
+theorem selected {p c a} (h : select p c = some a) : c.owner = p.owner ∧ Granted p a := by
+  rcases c with ⟨o,op⟩
+  cases op <;> simp [select] at h
+  all_goals first
+    | obtain ⟨eq,r,grant,rfl⟩ := h
+      exact ⟨eq,_,grant⟩
+    | obtain ⟨eq,grant,rfl⟩ := h
+      exact ⟨eq,grant⟩
+
+theorem Frame.fresh {d out a f n} (hf : Frame d out a f n) (before : d.Fresh)
+    (mono : d.next ≤ n) (new : ∀ g, f = some g → g.id < n) : out.Fresh := by
+  intro b g atB
+  rw [hf.counter]
+  by_cases same : b = a
+  · subst b
+    exact new g (hf.target.symm.trans atB)
+  · exact Nat.lt_of_lt_of_le (before _ _ ((hf.away b same).symm.trans atB)) mono
+
+theorem Effect.fresh {d a out r} (h : Effect d a out r) (before : d.Fresh) : out.Fresh := by
+  cases h with
+  | removed _ _ f => exact f.fresh before (Nat.le_refl _) (by simp)
+  | staged _ _ clean _ f =>
+    apply f.fresh before (Nat.le_succ _)
+    cases clean <;> simp
+  | published _ _ f => exact f.fresh before (Nat.le_succ _) (by simp)
+  | @file path _ _ _ _ _ f =>
+    apply f.fresh before
+    · unfold supply
+      split <;> omega
+    · simp only [Option.some.injEq, forall_eq']
+      unfold inode supply
+      cases h : d.atPath (.file path) with
+      | none => simp
+      | some old => simpa using before _ _ h
+  | _ => exact before
+
+theorem Frame.distinct {d out a f n} (hf : Frame d out a f n)
+    (fresh : d.Fresh) (distinct : d.Distinct)
+    (source : ∀ g, f = some g →
+      g.id = d.next ∨ ∃ old, d.atPath a = some old ∧ g.id = old.id) :
+    out.Distinct := by
+  have only (b i j) (target : f = some i) (other : d.atPath b = some j)
+      (eq : i.id = j.id) : a = b := by
+    rcases source i target with new | ⟨old,atA,same⟩
+    · exact False.elim (Nat.ne_of_lt (fresh b j other) (eq.symm.trans new))
+    · exact distinct a b old j atA other (same.symm.trans eq)
+  intro x y i j hx hy eq
+  by_cases xeq : x = a
+  · subst x
+    by_cases yeq : y = a
+    · exact yeq.symm
+    · exact only y i j (hf.target.symm.trans hx) ((hf.away y yeq).symm.trans hy) eq
+  · rw [hf.away x xeq] at hx
+    by_cases yeq : y = a
+    · subst y
+      exact (only x j i (hf.target.symm.trans hy) hx eq.symm).symm
+    · exact distinct x y i j hx ((hf.away y yeq).symm.trans hy) eq
+
+theorem Effect.distinct {d a out r} (h : Effect d a out r)
+    (fresh : d.Fresh) (distinct : d.Distinct) : out.Distinct := by
+  cases h with
+  | removed _ _ f | published _ _ f => exact f.distinct fresh distinct (by simp)
+  | staged _ _ clean _ f => exact f.distinct fresh distinct (by cases clean <;> simp)
+  | @file path _ _ _ _ _ f =>
+    apply f.distinct fresh distinct
+    cases h : d.atPath (.file path) <;> simp [inode,h]
+  | _ => exact distinct
+
+theorem Effect.preserve {d a out r p} (h : Effect d a out r) (grant : Granted p a)
+    (b : Address) (keep : Protected p d b) : out.atPath b = d.atPath b := by
+  cases h with
+  | removed _ _ frame | published _ _ frame =>
+    apply frame.away
+    intro same
+    subst b
+    exact keep grant
+  | staged vacant _ _ _ frame =>
+    apply frame.away
+    intro same
+    subst b
+    exact keep.elim (fun no => no grant) (fun used => used vacant)
+  | file _ frame =>
+    apply frame.away
+    intro same
+    subst b
+    simp [Protected,Granted] at keep grant
+    simp [keep] at grant
+  | _ => rfl
+
+theorem Effect.charged {d a out r} (h : Effect d a out r) :
+    r ≠ .denied ∧ r ≠ .exhausted := by
+  cases h <;> simp_all <;> grind
+
+abbrev Event := Call × Reply
+
+def charged (event : Event) : Nat :=
+  if event.2 = .denied ∨ event.2 = .exhausted then 0 else cost event.1
+
+inductive Trace (p : Policy) : State → List Event → State → Prop where
+  | nil (s) : Trace p s [] s
+  | cons {s mid out c reply events} : Allows p s c mid reply →
+      Trace p mid events out → Trace p s ((c,reply)::events) out
+
+structure Safe (p : Policy) (s : State) (events : List Event) (out : State) : Prop where
+  balance : out.fuel + (events.map charged).sum = s.fuel
+  fresh : s.disk.Fresh → out.disk.Fresh
+  distinct : s.disk.Fresh → s.disk.Distinct → out.disk.Distinct
+  frame : ∀ b, Protected p s.disk b → out.disk.atPath b = s.disk.atPath b
+
+theorem single {p s c out r} (h : Allows p s c out r) : Safe p s [(c,r)] out := by
+  unfold Allows at h
+  split at h
+  · obtain ⟨rfl,rfl⟩ := h
+    exact ⟨by simp [charged],id,fun _ => id,fun _ _ => rfl⟩
+  next _ ok =>
+    split at h
+    · obtain ⟨balance,eff⟩ := h
+      obtain ⟨hd,he⟩ := eff.charged
+      exact ⟨by simpa [charged,hd,he] using balance,eff.fresh,eff.distinct,eff.preserve (selected ok).2⟩
+    · obtain ⟨rfl,rfl⟩ := h
+      exact ⟨by simp [charged],id,fun _ => id,fun _ _ => rfl⟩
+
+theorem traceSafe (p s events out) (h : Trace p s events out) : Safe p s events out := by
+  induction h with
+  | nil => exact ⟨by simp,id,fun _ => id,fun _ _ => rfl⟩
+  | cons head _ ih =>
+    have first := single head
+    refine ⟨?_,fun ok => ih.fresh (first.fresh ok),
+      fun ok d => ih.distinct (first.fresh ok) (first.distinct ok d),?_⟩
+    · have hd := first.balance
+      have tl := ih.balance
+      simp only [List.map_cons,List.map_nil,List.sum_cons,List.sum_nil,Nat.add_zero] at hd ⊢
+      omega
+    · intro b keep
+      have stable := first.frame b keep
+      refine (ih.frame b ?_).trans stable
+      cases b with
+      | temp => simpa only [Protected,stable] using keep
+      | _ => exact keep
+
+theorem everyPrefix {p s out left right} (h : Trace p s (left ++ right) out) :
+    ∃ mid, Safe p s left mid ∧ Trace p s left mid ∧ Trace p mid right out := by
+  induction left generalizing s with
+  | nil => exact ⟨s,traceSafe p s [] s (.nil s),.nil s,h⟩
+  | cons e es ih =>
+    cases h with
+    | cons first rest =>
+      obtain ⟨mid,_,before,after⟩ := ih rest
+      have pre := Trace.cons first before
+      exact ⟨mid,traceSafe _ _ _ _ pre,pre,after⟩
+
+def run (p : Policy) (s : State) : List (Call × Env) → State × List Event
+  | [] => (s,[])
+  | (c,e) :: tail =>
+    let first := step p s c e
+    let rest := run p first.1 tail
+    (rest.1,(c,first.2)::rest.2)
+
+theorem runRefines (p s inputs) :
+    Trace p s (run p s inputs).2 (run p s inputs).1 := by
+  induction inputs generalizing s with
+  | nil => exact .nil _
+  | cons hd _ ih =>
+    cases hd
+    exact .cons (refines p s _ _) (ih _)
+
+-- These are progress statements for an explicitly supplied new call.
+-- The initial state may be the retained state of an interrupted call.
+theorem resumeWrite (p : Policy) (s : State) (a : Nat) (b : Bytes)
+    (grant : p.writeFile a = true) (funded : 1 + b.length ≤ s.fuel) :
+    let next := step p s ⟨p.owner,.write a b⟩ (.ok 0)
+    next.2 = .written ∧ next.1.fuel + (1 + b.length) = s.fuel ∧
+    next.1.disk.atPath (.file a) = some ⟨inode s.disk (.file a),b⟩ := by
+  simp [step,select,grant,cost,funded,operate,Env.ok,Nat.sub_add_cancel,
+    overwrite,bind,Disk.atPath]
+
+theorem resumePut (p : Policy) (s : State) (ns r k t : Nat) (b : Bytes)
+    (grant : p.writeRoot ns = some r) (funded : 1 + b.length ≤ s.fuel)
+    (free : s.disk.atPath (.temp r k t) = none) :
+    let next := step p s ⟨p.owner,.put ns k b⟩ (.ok t)
+    next.2 = .published ∧ next.1.fuel + (1 + b.length) = s.fuel ∧
+    read next.1 r k = some b ∧ next.1.disk.atPath (.temp r k t) = none ∧
+    next.1.disk.atPath (.legacy r k) = s.disk.atPath (.legacy r k) := by
+  have f := (publication s.disk r k t b free).1
+  simp [step,select,grant,cost,funded,operate,Env.ok,Nat.sub_add_cancel,putKV,free,read,
+    f.target, f.away (.temp r k t) (by simp), f.away (.legacy r k) (by simp)]
+
+namespace Witness
+
+def policy : Policy :=
+  ⟨7,fun n => if n = 1 then some 8 else none,
+     fun n => if n = 1 then some 8 else none,fun a => a == 3⟩
+
+def seed : State :=
+  ⟨⟨[(.value 8 5,some ⟨0,[10]⟩),(.legacy 8 5,some ⟨1,[20]⟩),
+     (.file 3,some ⟨2,[30,31,32,33]⟩)],3⟩,9⟩
+
+def put : Call := ⟨7,.put 1 5 [1,2,3]⟩
+def get : Call := ⟨7,.get 1 5⟩
+def remove : Call := ⟨7,.delete 1 5⟩
+def write : Call := ⟨7,.write 3 [4,5,6]⟩
+
+def refused : Prop :=
+  step policy seed ⟨9,put.op⟩ (.ok 0) = (seed,.denied) ∧
+  step {policy with writeRoot := fun _ => none} seed put (.ok 0) = (seed,.denied) ∧
+  step {policy with readRoot := fun _ => none} seed get (.ok 0) = (seed,.denied) ∧
+  step policy seed ⟨7,.delete 2 5⟩ (.ok 0) = (seed,.denied) ∧
+  step policy seed ⟨7,.write 4 [1]⟩ (.ok 0) = (seed,.denied) ∧
+  step policy {seed with fuel := 3} write (.ok 0) = ({seed with fuel := 3},.exhausted) ∧
+  step policy seed write {tmp := 0,file := .link} = ({seed with fuel := 5},.refusedLink)
+
+def roundTrip : Prop :=
+  let result := run policy seed [(put,.ok 9),(get,.ok 0),(remove,.ok 0),(get,.ok 0)]
+  result.2 = [(put,.published),(get,.value [1,2,3]),(remove,.deleted),(get,.missing)] ∧
+  read result.1 8 5 = none ∧ result.1.fuel = 2 ∧
+  result.1.disk.atPath (.temp 8 5 9) = none ∧
+  result.1.disk.atPath (.legacy 8 5) = some ⟨1,[20]⟩
+
+def publicationFailures : Prop :=
+  let cleaned := step policy seed put {tmp := 9, put := .failWrite 1 true}
+  let residue := step policy seed put {tmp := 9, put := .failRename false}
+  let collision := step policy residue.1 put (.ok 9)
+  let lost := step policy seed put {tmp := 9, put := .loseReply}
+  cleaned.2 = .publishError ∧ cleaned.1.disk.atPath (.temp 8 5 9) = none ∧
+  cleaned.1.disk.next = 4 ∧ read cleaned.1 8 5 = some [10] ∧
+  residue.2 = .publishError ∧ residue.1.disk.atPath (.temp 8 5 9) = some ⟨3,[1,2,3]⟩ ∧
+  read residue.1 8 5 = some [10] ∧ collision.2 = .publishError ∧
+  collision.1.disk = residue.1.disk ∧ lost.2 = .lost ∧ read lost.1 8 5 = some [1,2,3]
+
+def interruptedPut : Prop :=
+  let cut := step policy seed put {tmp := 9,put := .interrupt 2}
+  let denied := step {policy with writeRoot := fun _ => none} cut.1 put (.ok 10)
+  let resumed := step policy cut.1 put (.ok 10)
+  cut.2 = .interrupted ∧ cut.1.fuel = 5 ∧ read cut.1 8 5 = some [10] ∧
+  cut.1.disk.atPath (.temp 8 5 9) = some ⟨3,[1,2]⟩ ∧ denied = (cut.1,.denied) ∧
+  resumed.2 = .published ∧ resumed.1.fuel = 1 ∧
+  resumed.1.disk.atPath (.temp 8 5 9) = some ⟨3,[1,2]⟩ ∧
+  resumed.1.disk.atPath (.value 8 5) = some ⟨4,[1,2,3]⟩ ∧
+  resumed.1.disk.atPath (.legacy 8 5) = some ⟨1,[20]⟩
+
+def interruptedWrite : Prop :=
+  let failed := step policy seed write {tmp := 0,file := .fail 0}
+  let cut := step policy seed write {tmp := 0,file := .interrupt 1}
+  let denied := step {policy with writeFile := fun _ => false} cut.1 write (.ok 0)
+  let resumed := step policy cut.1 write (.ok 0)
+  failed.2 = .ioError ∧ failed.1.disk.atPath (.file 3) = some ⟨2,[]⟩ ∧
+  cut.2 = .interrupted ∧ cut.1.fuel = 5 ∧
+  cut.1.disk.atPath (.file 3) = some ⟨2,[4]⟩ ∧ denied = (cut.1,.denied) ∧
+  resumed.2 = .written ∧ resumed.1.fuel = 1 ∧
+  resumed.1.disk.atPath (.file 3) = some ⟨2,[4,5,6]⟩
+
+end Witness
+
+theorem examples :
+    Witness.seed.disk.Fresh ∧ Witness.seed.disk.Distinct ∧ Witness.refused ∧ Witness.roundTrip ∧
+    Witness.publicationFailures ∧ Witness.interruptedPut ∧ Witness.interruptedWrite := by
+  refine ⟨?_,?_,?_,?_,?_,?_,?_⟩
+  · intro a f h
+    simp [Disk.atPath,Witness.seed,List.lookup_cons] at h ⊢
+    grind
+  · intro a b f g ha hb same
+    simp [Disk.atPath,Witness.seed,List.lookup_cons] at ha hb
+    grind
+  · unfold Witness.refused
+    decide
+  · unfold Witness.roundTrip
+    decide
+  · unfold Witness.publicationFailures
+    decide
+  · unfold Witness.interruptedPut
+    decide
+  · unfold Witness.interruptedWrite
+    decide
+
+#print axioms publication
+#print axioms refines
+#print axioms rejected
+#print axioms unfunded
+#print axioms paid
+#print axioms published
+#print axioms stableRead
+#print axioms found
+#print axioms deleted
+#print axioms writePrefix
+#print axioms traceSafe
+#print axioms everyPrefix
+#print axioms runRefines
+#print axioms resumeWrite
+#print axioms resumePut
+#print axioms examples
+
+end ServiceStorage

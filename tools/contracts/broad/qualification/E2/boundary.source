@@ -1,0 +1,37 @@
+module priority;
+
+pub fn project(v: i64) -> i64 {
+    return v % 8;
+}
+
+module tool;
+use rank::priority;
+
+pub fn tool_main(p: i64, n: i64) -> i64 ! { Alloc } {
+    let dst = alloc(n + 1);
+    let mut i = 0;
+    while i + 1 < n {
+        let key = priority::project(load8(p + i));
+        let payload = load8(p + i + 1);
+        let mut j = i;
+        while j > 0 {
+            let prev = load8(dst + j - 2);
+            let value = load8(dst + j - 1);
+            if prev <= key {
+                break;
+            }
+            store8(dst + j, prev);
+            store8(dst + j + 1, value);
+            j -= 2;
+        }
+        store8(dst + j, key);
+        store8(dst + j + 1, payload);
+        i += 2;
+    }
+    if i >= 4 {
+        if load8(dst + i - 4) == load8(dst + i - 2) && load8(dst + i - 3) == load8(dst + i - 1) {
+            i -= 2;
+        }
+    }
+    return dst * 4294967296 + i;
+}

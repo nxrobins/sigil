@@ -1,0 +1,23 @@
+module indexer;
+
+pub fn middle(lo: i64, hi: i64) -> i64 {
+    return lo + (hi - lo) / 2;
+}
+
+module tool;
+use upper::indexer;
+
+pub fn tool_main(p: i64, n: i64) -> i64 {
+    let key = load8(p);
+    let mut lo = 0;
+    let mut hi = n - 1;
+    while lo < hi {
+        let mid = indexer::middle(lo, hi);
+        if load8(p + 1 + mid) < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return (p + 1) * 4294967296 + lo;
+}

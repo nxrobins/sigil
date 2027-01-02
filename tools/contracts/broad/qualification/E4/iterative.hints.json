@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "heads": [
+    {
+      "state": "interval",
+      "pc": 14,
+      "locals": [
+        [
+          0,
+          "p"
+        ],
+        [
+          1,
+          "n"
+        ],
+        [
+          2,
+          [
+            "byte",
+            0
+          ]
+        ],
+        [
+          3,
+          "lo"
+        ],
+        [
+          4,
+          "hi"
+        ]
+      ],
+      "steps": 1
+    }
+  ],
+  "summaries": []
+}

@@ -1,0 +1,11 @@
+module inbox;
+
+pub fn slot(p: i64, n: i64) -> i64 {
+    let mut i = 0;
+    let mut acc = 0;
+    while i < n {
+        acc = (acc + load8(p + i)) % 256;
+        i += 1;
+    }
+    return acc;
+}

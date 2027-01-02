@@ -1,0 +1,121 @@
+/- The fixed streaming tree traversal expects this Postfix interface.
+   The arithmetic, generated branches and stack effects are specific to R5. -/
+namespace Postfix
+open Broad
+
+abbrev Byte := Fin 256
+abbrev Stack := List Byte
+
+inductive Tree
+  | leaf (b : Byte)
+  | sub (left right : Tree)
+
+def diff (l r : Byte) : Byte :=
+  ⟨(min 255 (max 0 (2*(l.val : Int)-r.val))).toNat, by omega⟩
+
+def evaluate : Tree → Byte
+  | .leaf b => b
+  | .sub l r => diff (evaluate l) (evaluate r)
+
+def depth : Tree → Nat
+  | .leaf _ => 0
+  | .sub l r => max (depth l) (depth r) + 1
+
+inductive Op
+  | push (b : Byte)
+  | sub (root : Bool)
+
+def program (root : Bool) : Tree → List Op
+  | .leaf b => [.push b]
+  | .sub l r => program false l ++ program false r ++ [.sub root]
+
+def packet : Op → Stack → Stack
+  | .push b, s => 0 :: b :: s
+  | .sub root, s => (if root then 2 else 1) :: s
+
+def price : Tree → Nat → Nat
+  | .leaf _, _ => 1
+  | .sub l r, k => price l k + price r (k+1) + (k+2)
+
+def packed (n : Int) := 4294967296 * (n + 1024) + (n + (-2))
+def ret (s : Stack) : Int :=
+  if s.head? = some 0 then s.length + 4402341478399 else packed s.length
+
+def rank (s : Stack) : Int :=
+  if s.head? = some 0 then 0 else (s.length : Int) - 2
+
+def written : Stack → Stack
+  | 0 :: b :: tail => b :: tail
+  | _ :: r :: l :: tail => diff l r :: tail
+  | _ => []
+
+def Call (op : Op) (s out : Stack) (paid : Nat) : Prop :=
+  let input := packet op s
+  2 ≤ input.length ∧ input.length ≤ 18 ∧ out.length ≤ 17 ∧
+  written input = out ∧ Run Branch (rank input) (ret input) (ret input) paid paid
+
+theorem push (b : Byte) (s : Stack) (space : s.length ≤ 16) :
+    Call (.push b) s (b :: s) 1 := by
+  have action := Run.done (Branch.path0 (s.length+2) 0 (by omega) (by omega) rfl) rfl
+  simp only [Call,packet,List.length_cons,rank,ret,List.head?_cons,if_true,Int.natCast_add,Int.natCast_one]
+  exact ⟨by omega, by omega, by omega, rfl, by simpa [Int.add_assoc] using action⟩
+
+theorem copied (n : Int) (k : Nat) (room : 3+k ≤ n ∧ n ≤ 18) :
+    Run Branch k (packed n) (packed n) (k+1) (k+1) := by
+  induction k with
+  | zero =>
+    have stop := Run.done (Branch.path7 n n (by omega) (by omega) (by omega)
+      (by omega) (by omega) (by omega)) rfl
+    rw [Int.sub_self] at stop
+    exact stop
+  | succ k ih =>
+    let i := n - (k+1 : Int)
+    have roomHere : 3 ≤ i ∧ i < n := by unfold i; omega
+    have path := Branch.path8 n i (by omega) (by omega) (by omega)
+      (by omega) (by omega) (by omega)
+    have rest := ih (by omega)
+    have next : n - (i + 1) = k := by unfold i; omega
+    have enter : n - i = ((k+1 : Nat) : Int) := by unfold i; omega
+    rw [← next] at rest
+    have step := Run.step path rfl rest
+    rw [enter] at step
+    change Run Branch _ _ _ (1 + (k+1)) (1 + (k+1)) at step
+    rw [Nat.add_comm 1 (k+1)] at step
+    exact step
+
+theorem reduce (root : Bool) (r l : Byte) (s : Stack) (space : s.length ≤ 15) :
+    Call (.sub root) (r :: l :: s) (diff l r :: s) (s.length+2) := by
+  let n : Int := ↑s.length + 3
+  let tag : Byte := if root then 2 else 1
+  have nonzero : tag ≠ 0 := by unfold tag; cases root <;> decide
+  have lo : 2 ≤ n ∧ n ≤ 18 := by unfold n; omega
+  have len : n ≠ 2 := by unfold n; omega
+  have t : (tag.val : Int) ≠ 0 := by unfold tag; cases root <;> decide
+  have tagOk : (tag.val : Int) ≥ 0 ∧ (tag.val : Int) ≤ 255 := by omega
+  have left : (l.val : Int) ≥ 0 ∧ (l.val : Int) ≤ 255 := by omega
+  have right : (r.val : Int) ≥ 0 ∧ (r.val : Int) ≤ 255 := by omega
+  have first : Branch ⟨n + (-2), n + (-3), 0,0,1,1,true⟩ := by
+    by_cases low : (l.val : Int) + l.val - r.val < 0
+    · exact Branch.path4 _ _ _ _ lo tagOk left right t len low
+    by_cases high : (l.val : Int) + l.val - r.val > 255
+    · exact Branch.path5 _ _ _ _ lo tagOk left right t len low high
+    · exact Branch.path6 _ _ _ _ lo tagOk left right t len low high
+  have run := copied n s.length (by unfold n; omega)
+  have link : n + (-3) = (s.length : Int) := by unfold n; omega
+  rw [← link] at run
+  have combine := Run.step first rfl run
+  change Run Branch _ _ _ (1 + (s.length + 1)) (1 + (s.length + 1)) at combine
+  rw [Nat.add_comm 1 (s.length + 1)] at combine
+  change 2 ≤ (tag :: r :: l :: s).length ∧ (tag :: r :: l :: s).length ≤ 18 ∧
+    (diff l r :: s).length ≤ 17 ∧ written (tag :: r :: l :: s) = diff l r :: s ∧
+    Run Branch (rank (tag :: r :: l :: s)) (ret (tag :: r :: l :: s))
+      (ret (tag :: r :: l :: s)) (s.length + 2) (s.length + 2)
+  simp only [rank,ret,List.head?_cons,Option.some.injEq,if_neg nonzero,List.length_cons]
+  refine ⟨by omega,by omega,by omega,?_,?_⟩
+  · unfold tag
+    cases root <;> rfl
+  · have size : ((s.length + 1 + 1 + 1 : Nat) : Int) = n := by unfold n; omega
+    rw [size]
+    exact combine
+
+end Postfix

@@ -1,0 +1,257 @@
+/- F3. Public, initialized FIFO queues and a fixed natural number of
+   serialized service opportunities. There are no other mutations,
+   imports, grants or resource meters. Memory is assumed sufficient.
+   The schedule limits service, even if pending work remains. -/
+namespace F3
+
+abbrev Sender := Fin 2
+abbrev Receipt (α : Type) := Sender × α
+abbrev Reply (α : Type) := Option (Receipt α)
+abbrev History (α : Type) := List (Receipt α)
+
+structure State (α : Type) where
+  left : List α
+  right : List α
+  preferred : Sender
+  deriving DecidableEq
+
+variable {α A : Type}
+
+def total (s : State α) := s.left.length + s.right.length
+
+/-- A single opportunity. Non-preferred service is legal only if the
+    other queue is empty. The actual sender determines the next turn. -/
+inductive Step : State α → Unit → State α → Reply α → Prop where
+  | idle {p} : Step ⟨[], [], p⟩ () ⟨[], [], p⟩ none
+  | left {p x xs b} (allowed : p = 0 ∨ b = []) :
+      Step ⟨x :: xs, b, p⟩ () ⟨xs, b, 1⟩ (some (0, x))
+  | right {p a y ys} (allowed : p = 1 ∨ a = []) :
+      Step ⟨a, y :: ys, p⟩ () ⟨a, ys, 0⟩ (some (1, y))
+
+/-- The model adapter tests queue availability before preference. -/
+def step (s : State α) (_ : Unit) : State α × Reply α :=
+  match s.left, s.right with
+  | [], [] => (s, none)
+  | [], y :: ys => (⟨[], ys, 0⟩, some (1, y))
+  | x :: xs, [] => (⟨xs, [], 1⟩, some (0, x))
+  | x :: xs, y :: ys =>
+    if s.preferred = 0 then (⟨xs, y :: ys, 1⟩, some (0, x))
+    else (⟨x :: xs, ys, 0⟩, some (1, y))
+
+theorem refines : Service.Refines (Step (α := α)) step := by
+  rintro ⟨a, b, p⟩ ⟨⟩
+  cases a <;> cases b
+  · exact .idle
+  · exact .right (.inr rfl)
+  · exact .left (.inr rfl)
+  simp only [step]
+  split
+  · exact .left (.inl (by assumption))
+  · have alternatives : ∀ k : Sender, k = 0 ∨ k = 1 := by decide +kernel
+    exact .right (.inl ((alternatives p).resolve_left (by assumption)))
+
+theorem fallback (x y : α) (xs ys : List α) :
+    step ⟨[], y :: ys, 0⟩ () = (⟨[], ys, 0⟩, some (1, y)) ∧
+    step ⟨x :: xs, [], 1⟩ () = (⟨xs, [], 1⟩, some (0, x)) := ⟨rfl, rfl⟩
+
+/-- A responsive driver records only actual deliveries. The first empty
+    reply terminates the driver with no later action or synthetic receipt. -/
+def driver (acc : History α) : Nat → Service.Plan Unit (Reply α) (History α)
+  | 0 => .done acc
+  | n + 1 => .ask () fun
+    | none => .done acc
+    | some r => driver (acc ++ [r]) n
+
+def run (a b : List α) (n : Nat) : History α × List α × List α × Sender :=
+  let result := Service.execute step (driver [] n) ⟨a, b, 0⟩
+  (result.2.2, result.2.1.left, result.2.1.right, result.2.1.preferred)
+
+/-- Independent recursive contract. A nonempty step consumes exactly
+    one service opportunity. The two allowed cases are disjoint. -/
+inductive Dispatch : Nat → State α → State α → History α → Prop where
+  | zero {s} : Dispatch 0 s s []
+  | idle {n p} : Dispatch (n + 1) ⟨[], [], p⟩ ⟨[], [], p⟩ []
+  | left {n p x xs b f rs} (allowed : p = 0 ∨ b = [])
+      (next : Dispatch n ⟨xs, b, 1⟩ f rs) :
+      Dispatch (n + 1) ⟨x :: xs, b, p⟩ f ((0, x) :: rs)
+  | right {n p a y ys f rs} (allowed : p = 1 ∨ a = [])
+      (next : Dispatch n ⟨a, ys, 0⟩ f rs) :
+      Dispatch (n + 1) ⟨a, y :: ys, p⟩ f ((1, y) :: rs)
+
+abbrev Event (α : Type) := Service.Event (State α) Unit (Reply α)
+def receipts (es : List (Event α)) := es.filterMap Service.Event.reply
+
+variable {s f t : State α} {n : Nat} {es : List (Event α)} {xs ys acc out : History α}
+
+theorem finish (path : Service.Finish Step (driver acc n) s es f out) :
+    Dispatch n s f (receipts es) ∧ out = acc ++ receipts es ∧ es.length ≤ n := by
+  induction n generalizing s es acc with
+  | zero =>
+    rw [driver] at path
+    cases path
+    exact ⟨.zero, (List.append_nil _).symm, Nat.le_refl _⟩
+  | succ n ih =>
+    rw [driver] at path
+    cases path with
+    | call h rest =>
+      cases h with
+      | idle =>
+        cases rest
+        exact ⟨.idle, (List.append_nil _).symm, Nat.succ_le_succ (Nat.zero_le _)⟩
+      | left g =>
+        obtain ⟨d, r, k⟩ := ih rest
+        exact ⟨.left g d, by simp [r, receipts], Nat.succ_le_succ k⟩
+      | right g =>
+        obtain ⟨d, r, k⟩ := ih rest
+        exact ⟨.right g d, by simp [r, receipts], Nat.succ_le_succ k⟩
+
+theorem unique (first : Dispatch n s f xs) (second : Dispatch n s t ys) :
+    f = t ∧ xs = ys := by
+  induction first generalizing t ys with
+  | zero => cases second; exact ⟨rfl, rfl⟩
+  | idle => cases second; exact ⟨rfl, rfl⟩
+  | left g _ ih =>
+    cases second with
+    | left _ next => obtain ⟨rfl, rfl⟩ := ih next; exact ⟨rfl, rfl⟩
+    | right h _ => simp_all
+  | right g _ ih =>
+    cases second with
+    | right _ next => obtain ⟨rfl, rfl⟩ := ih next; exact ⟨rfl, rfl⟩
+    | left h _ => simp_all
+
+theorem execution (s : State α) (n : Nat) :
+    let result := Service.execute step (driver [] n) s
+    Dispatch n s result.2.1 result.2.2 := by
+  have path := Service.implements refines (driver [] n) s
+  obtain ⟨d, outEq, _⟩ := finish path
+  simp only [List.nil_append] at outEq
+  rw [outEq.symm] at d
+  exact d
+
+theorem run_iff {a b a' b' : List α} {p : Sender} :
+    run a b n = (xs, a', b', p) ↔ Dispatch n ⟨a, b, 0⟩ ⟨a', b', p⟩ xs := by
+  have exactRun := execution ⟨a, b, 0⟩ n
+  unfold run
+  generalize Service.execute step (driver [] n) (⟨a, b, 0⟩ : State α) = result at *
+  obtain ⟨_, ⟨l, r, k⟩, rs⟩ := result
+  constructor
+  · simp only [Prod.mk.injEq]
+    rintro ⟨rfl, rfl, rfl, rfl⟩
+    exact exactRun
+  intro d
+  obtain ⟨eq, eq'⟩ := unique exactRun d
+  simp_all
+
+/-- All attempted prefixes satisfy the same scheduling rules. Even an
+    empty observation consumes at most one issued opportunity. -/
+theorem prefix_dispatch {rest : Service.Plan Unit (Reply α) (History α)}
+    (path : Service.Cut Step (driver acc n) s es rest f) :
+    Dispatch es.length s f (receipts es) ∧ es.length ≤ n := by
+  induction n generalizing s es acc with
+  | zero =>
+    rw [driver] at path
+    cases path
+    exact ⟨.zero, Nat.le_refl _⟩
+  | succ n ih =>
+    rw [driver] at path
+    cases path with
+    | nil => exact ⟨.zero, Nat.zero_le _⟩
+    | call h more =>
+      cases h with
+      | idle =>
+        cases more
+        exact ⟨.idle, Nat.succ_le_succ (Nat.zero_le _)⟩
+      | left g =>
+        obtain ⟨tail, k⟩ := ih more
+        exact ⟨.left g tail, Nat.succ_le_succ k⟩
+      | right g =>
+        obtain ⟨tail, k⟩ := ih more
+        exact ⟨.right g tail, Nat.succ_le_succ k⟩
+
+def tags (sender : Sender) (rs : History α) :=
+  rs.filterMap fun pair => if pair.1 = sender then some pair.2 else none
+
+def Preserved (s f : State α) (rs : History α) : Prop :=
+  tags 0 rs ++ f.left = s.left ∧ tags 1 rs ++ f.right = s.right ∧
+  rs.length + total f = total s
+
+theorem conserved (d : Dispatch n s f xs) : Preserved s f xs := by
+  induction d with
+  | zero | idle => simp [Preserved, tags]
+  | left _ _ ih | right _ _ ih =>
+    simp [Preserved, tags, total] at ih ⊢
+    exact ⟨ih.1, ih.2.1, by omega⟩
+
+theorem prefixes {rest : Service.Plan Unit (Reply α) (History α)}
+    (path : Service.Cut Step (driver acc n) s es rest f) :
+    Preserved s f (receipts es) ∧ (receipts es).length ≤ es.length ∧ es.length ≤ n := by
+  obtain ⟨d, k⟩ := prefix_dispatch path
+  exact ⟨conserved d, List.length_filterMap_le _ _, k⟩
+
+theorem count (d : Dispatch n s f xs) : xs.length = min n (total s) := by
+  induction d with
+  | zero | idle => simp [total]
+  | left _ _ ih | right _ _ ih =>
+    simp only [total, List.length_cons] at ih ⊢
+    omega
+
+theorem exhausted (d : Dispatch n s f xs) (enough : total s ≤ n) :
+    f.left = [] ∧ f.right = [] := by
+  have k := count d
+  have len := (conserved d).2.2
+  rw [Nat.min_eq_right enough] at k
+  unfold total at len k
+  exact ⟨List.eq_nil_of_length_eq_zero (by omega), List.eq_nil_of_length_eq_zero (by omega)⟩
+
+theorem guarantee (a b : List α) (n : Nat) :
+    let (rs, l, r, p) := run a b n
+    Preserved ⟨a, b, 0⟩ ⟨l, r, p⟩ rs ∧ rs.length = min n (a.length + b.length) ∧
+    (a.length + b.length ≤ n → l = [] ∧ r = []) := by
+  generalize eq : run a b n = result
+  obtain ⟨rs, l, r, p⟩ := result
+  have d := run_iff.mp eq
+  exact ⟨conserved d, count d, exhausted d⟩
+
+theorem examples :
+    run ([] : List Nat) [] 1 = ([], [], [], 0) ∧
+    run ([3] : List Nat) [4, 5] 2 = ([(0, 3), (1, 4)], [], [5], 0) ∧
+    run ([] : List Nat) [2, 3] 4 = ([(1, 2), (1, 3)], [], [], 0) ∧
+    run ([7, 8] : List Nat) [] 3 = ([(0, 7), (0, 8)], [], [], 1) ∧
+    run ([3] : List Nat) [4] 0 = ([], [3], [4], 0) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+
+/-- Same count and FIFO projections can still hide a scheduling error.
+    A dispatcher draining sender zero twice violates preference on turn two. -/
+theorem reject_non_alternating :
+    run [1, 2] [3] 2 = ([(0, 1), (1, 3)], [2], [], 0) ∧
+    ¬ Dispatch 2 ⟨[1, 2], [3], 0⟩ ⟨[], [3], 1⟩ [(0, 1), (0, 2)] := by
+  constructor
+  · decide +kernel
+  rw [← run_iff]
+  decide +kernel
+
+/-- After fallback, toggling the requested sender produces the wrong
+    preference even though all delivered tags and queues match. -/
+theorem reject_bad_toggle :
+    ¬ Dispatch 1 ⟨[], [2, 3], 0⟩ ⟨[], [3], 1⟩ [(1, 2)] ∧
+    ¬ Dispatch 2 ⟨[7, 8], [], 0⟩ ⟨[], [], 0⟩ [(0, 7), (0, 8)] := by
+  rw [← run_iff, ← run_iff]
+  decide +kernel
+
+end F3
+
+#print axioms F3.refines
+#print axioms F3.fallback
+#print axioms F3.finish
+#print axioms F3.unique
+#print axioms F3.execution
+#print axioms F3.run_iff
+#print axioms F3.prefix_dispatch
+#print axioms F3.conserved
+#print axioms F3.prefixes
+#print axioms F3.count
+#print axioms F3.exhausted
+#print axioms F3.guarantee
+#print axioms F3.examples
+#print axioms F3.reject_non_alternating
+#print axioms F3.reject_bad_toggle

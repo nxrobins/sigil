@@ -1,0 +1,54 @@
+{
+  "reverse": [
+    "reverse",
+    "tool__tool_main"
+  ],
+  "paired": [
+    "reverse",
+    "tool__tool_main"
+  ],
+  "buffer": [
+    "prefix",
+    "tool__tool_main"
+  ],
+  "records": [
+    "minimum",
+    "sample__smaller"
+  ],
+  "region": [
+    "addition",
+    "sample__add"
+  ],
+  "loop": [
+    "addition",
+    "sample__add"
+  ],
+  "closure": [
+    "addition",
+    "sample__add"
+  ],
+  "enum": [
+    "minimum",
+    "sample__smaller"
+  ],
+  "propagate": [
+    "minimum",
+    "sample__smaller"
+  ],
+  "recursive": [
+    "count",
+    "sample__count_up"
+  ],
+  "handler": [
+    "addition",
+    "sample__add"
+  ],
+  "limited": [
+    "prefix",
+    "tool__tool_main"
+  ],
+  "specialized": [
+    "prefix",
+    "tool__tool_main"
+  ]
+}

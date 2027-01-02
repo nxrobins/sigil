@@ -1,0 +1,98 @@
+
+def g (k : Int) := 520 * (8-k) + 300
+def b (k j : Int) := 520 * (8-k) + (256 - j)
+
+theorem init (n : Int) (size : 0 ≤ n ∧ n ≤ 512) (i : Nat) (cap : i ≤ 16) :
+    Reach 10000 (10000-i) i := by
+  induction i with
+  | zero => exact reflexive _
+  | succ j ih =>
+    refine compose (ih (by omega)) ?_
+    apply oneStep
+    rw [Int.natCast_succ]
+    apply Branch.path2 n j <;> omega
+
+theorem fill (n : Int) (size : 0 ≤ n ∧ n ≤ 512) (xs : List Row) (cap : 2*(xs.length : Int) ≤ n) :
+    Reach 9000 (9000-2*xs.length) (2*xs.length) := by
+  induction xs using snoc with
+  | nil => exact reflexive _
+  | append_singleton ys y ih =>
+    have l : (ys ++ [y]).length = ys.length + 1 := by simp
+    rw [l,Int.natCast_succ] at cap ⊢
+    rw [Nat.mul_succ,Int.mul_add,Int.mul_one]
+    have small : (distribute ys y.1).length < 256 := by
+      rw [contents]
+      have bound : (bucket y.1 ys).length ≤ ys.length := List.length_filter_le _ _
+      omega
+    refine compose (ih (by omega)) ?_
+    apply oneStep
+    apply Branch.path4 n (2*ys.length) (distribute ys y.1).length 0 <;> omega
+
+theorem drain (n k l : Int) (good : 0 ≤ n ∧ n ≤ 512) (key : 0 ≤ k ∧ k < 8)
+    (pos : 0 ≤ l ∧ l ≤ 512*k) (c : Nat) (room : c ≤ 256) :
+    Reach (g k) (g (k+1)) (c+2) := by
+  have copy (j : Nat) (few : j ≤ c) : Reach (b k 0) (b k j) j := by
+    induction j with
+    | zero => exact reflexive _
+    | succ t ih =>
+      refine compose (ih (by omega)) ?_
+      apply oneStep
+      rw [Int.natCast_succ]
+      apply Branch.path10 n k (l+2*t) c t <;> omega
+  have enter : Reach (g k) (b k 0) 1 := by
+    apply oneStep
+    apply Branch.path9 n k l <;> omega
+  have leave : Reach (b k c) (g (k+1)) 1 := by
+    apply oneStep
+    apply Branch.path12 n k (l+2*c) c c <;> omega
+  rw [show c+2 = 1+(c+1) by omega]
+  exact compose enter (compose (copy _ (by omega)) leave)
+
+theorem gather (xs : List Row) (lim : xs.length ≤ 256)
+    (ks : List Key) (k l : Nat) (left : k + ks.length = 8) (space : l ≤ 512*k) :
+    let m := (ks.flatMap (distribute xs)).length
+    Reach (g k) (g 8) (m + 2*ks.length) ∧ l + 2*m ≤ 4096 := by
+  induction ks generalizing k l with
+  | nil =>
+    simp at left
+    subst k
+    exact ⟨reflexive _,by simpa using space⟩
+  | cons key rest ih =>
+    let c := (distribute xs key).length
+    have room : c ≤ 256 := by
+      unfold c
+      rw [contents]
+      exact Nat.le_trans (List.length_filter_le _ _) lim
+    have more := drain (2*xs.length) k l (by omega) (by simp at left; omega) (by omega) c room
+    obtain ⟨next,out⟩ := ih (k+1) (l+2*c) (by simp at left; omega) (by omega)
+    rw [Int.natCast_succ] at next
+    simp only [List.flatMap_cons,List.length_append,List.length_cons]
+    unfold c at *
+    exact ⟨by simpa only [Nat.mul_add,Nat.mul_one,Nat.add_assoc,Nat.add_left_comm,Nat.add_comm]
+      using compose more next,by omega⟩
+
+theorem scatter_run (xs : List Row) (lim : xs.length ≤ 256) :
+    issued xs 10001 (3*xs.length+35) ∧ scatter xs = sorted xs := by
+  let n : Int := 2*xs.length
+  have size : 0 ≤ n ∧ n ≤ 512 := by dsimp [n]; omega
+  have start : Reach 10001 10000 0 := oneStep Branch.path0
+  have next : Reach (10000 - 16) 9000 1 := by apply oneStep; apply Branch.path1 n 16 <;> omega
+  have mid : Reach (9000 - n) (g 0) 1 := by apply oneStep; apply Branch.path3 n n <;> omega
+  have groups : Reach (g 0) (g 8) (xs.length+16) := by
+    have result := (gather xs lim (List.finRange 8) 0 0 (by simp) (by omega)).1
+    have len : (scatter xs).length = xs.length := by
+      rw [(agree xs).2]
+      exact (preserved xs).1.length_eq
+    unfold scatter at len
+    rw [len,List.length_finRange] at result
+    exact result
+  have endRun : Run Branch (g 8) (answer n) (answer n) 1 1 := by
+    exact Run.done (Branch.path8 n 8 n (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)) rfl
+  have chain := compose start (compose (init n size 16 (by omega))
+    (compose next (compose (fill n size xs (by dsimp [n]; omega)) (compose mid groups))))
+  have run := chain _ _ endRun
+  have cost : 0 + (16+(1+(2*xs.length+(1+(xs.length+16))))) + 1 = 3*xs.length+35 := by omega
+  rw [cost] at run
+  exact ⟨⟨linked,run,fun _ => rfl⟩,(agree xs).2⟩
+#print axioms scatter_run
+end Stable

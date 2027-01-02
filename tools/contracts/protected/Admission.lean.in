@@ -1,0 +1,668 @@
+/- Stage G. Check after Kernel.lean and guest/Guest.lean.in.
+   This is a model of a separately reviewed, single-use Public scan.
+   The bridge uses the actual Stage D modeled instruction semantics.
+   The authenticity of identities, external rollback floor, security
+   checks, matching of Rust to these predicates and physical isolation
+   are explicit assumptions, not conclusions of this theorem. -/
+namespace Protected
+open Contracts Contracts.Guest
+abbrev Input := List UInt8
+
+/-- The closed scan subset returns the cut at the first hit or end. -/
+structure Scan where
+  stop : Contracts.Step
+  next : Contracts.Step
+
+def spec (s : Scan) : Fold :=
+  ⟨s.stop, fun _ _ i _ _ => .num i, s.next, fun n _ _ _ => .num n⟩
+
+/-- Unit stride. Count a final failed loop test on end, but no test
+    after a successful hit. No evaluation of the unselected branch. -/
+def cut (s : Scan) (n k : Int) (i : Nat) (a : Int) : Input → Nat
+  | [] => i
+  | b :: bs =>
+    if value (s.stop n k i a b.toNat) = 1 then i
+    else cut s n k (i+1) (value (s.next n k i a b.toNat)) bs
+
+theorem early (s : Scan) (n k : Int) (i : Nat) (a : Int) (b : UInt8) (bs : Input)
+    (hit : value (s.stop n k i a b.toNat) = 1) :
+    cut s n k i a (b::bs) = i := by simp [cut,hit]
+
+theorem window (s : Scan) (n k : Int) (i : Nat) (a : Int) (xs : Input) :
+    i ≤ cut s n k i a xs ∧ cut s n k i a xs ≤ i + xs.length := by
+  induction xs generalizing i a with
+  | nil => simp [cut]
+  | cons b bs ih =>
+    rw [cut]
+    split
+    · omega
+    · have := ih (i+1) (value (s.next n k i a b.toNat))
+      rw [List.length_cons]
+      omega
+
+theorem reference (s : Scan) (n k : Int) (i : Nat) (a : Int) (xs : Input)
+    (pos : (i : Int) + xs.length = n) :
+    let r := meaning (spec s) false n k i a true xs
+    r.result = cut s n k i a xs ∧
+    r.debits.length + i = cut s n k i a xs + 1 := by
+  induction xs generalizing i a with
+  | nil =>
+    simp [meaning,spec,cut,value]
+    simp at pos
+    omega
+  | cons b bs ih =>
+    simp only [List.length_cons, Int.natCast_succ] at pos
+    have tail := ih (i+1) (value (s.next n k i a b.toNat)) (by omega)
+    by_cases hit : value (s.stop n k i a b.toNat) = 1
+    · simp [meaning,charged,spec,cut,hit,value]
+      omega
+    · simp only [meaning,charged,cut,spec,hit,if_false,if_true,List.length_cons,show (!(false && true)) = true from rfl] at tail ⊢
+      exact ⟨tail.1,by have := tail.2; omega⟩
+
+/-- Re-use the fallible signed evaluator. Unlike a mathematical fold, a
+    reference intermediate may overflow even when the proved guest does
+    not. Such a call cannot pass the validator. -/
+theorem word {x v : Int} (h : checked x = some v) : v = x := by
+  unfold checked at h
+  split at h
+  · exact (Option.some.inj h).symm
+  · contradiction
+
+theorem evaluated (e : Expr) {v} (h : run e = some v) : v = value e := by
+  induction e generalizing v with
+  | num x => exact word h
+  | bin op a b ha hb =>
+    simp only [run,Option.bind_eq_bind,Option.bind_eq_some_iff] at h
+    obtain ⟨x,hx,y,hy,hv⟩ := h
+    rw [word hv,ha hx,hb hy]
+    rfl
+  | choose c t f hc ht hf =>
+    simp only [run,Option.bind_eq_bind,Option.bind_eq_some_iff] at h
+    obtain ⟨x,hx,hv⟩ := h
+    rw [hc hx] at hv
+    rw [value]
+    split
+    · rename_i h
+      rw [if_pos h] at hv
+      exact ht hv
+    · rename_i h
+      rw [if_neg h] at hv
+      exact hf hv
+  | check c b _ hb =>
+    simp only [run,Option.bind_eq_bind,Option.bind_eq_some_iff] at h
+    obtain ⟨x,hx,hv⟩ := h
+    split at hv
+    · exact hb hv
+    · contradiction
+  | arg a b _ hb =>
+    simp only [run,Option.bind_eq_bind,Option.bind_eq_some_iff] at h
+    obtain ⟨_,_,hv⟩ := h
+    exact hb hv
+
+def checkedCut (s : Scan) (n k : Int) (i : Nat) (a : Int) : Input → Option Nat
+  | [] => some i
+  | b :: bs => do
+    let test ← run (s.stop n k i a b.toNat)
+    if test = 1 then some i
+    else
+      let update ← run (s.next n k i a b.toNat)
+      checkedCut s n k (i+1) update bs
+
+theorem checked_cut {s : Scan} {n k : Int} {i : Nat} {a : Int} {xs : Input} {index : Nat}
+    (ok : checkedCut s n k i a xs = some index) : index = cut s n k i a xs := by
+  induction xs generalizing i a with
+  | nil => exact (Option.some.inj ok).symm
+  | cons b bs ih =>
+    simp only [checkedCut,Option.bind_eq_bind,Option.bind_eq_some_iff] at ok
+    obtain ⟨_,h,tail⟩ := ok
+    rw [evaluated _ h] at tail
+    rw [cut]
+    split at tail <;> split
+    · exact (Option.some.inj tail).symm
+    · contradiction
+    · contradiction
+    · obtain ⟨_,upd,rest⟩ := Option.bind_eq_some_iff.mp tail
+      rw [evaluated _ upd] at rest
+      exact ih rest
+
+structure Domain where
+  keyed : Bool
+  suffix : Bool
+  limit : Nat
+  low : UInt8
+  high : UInt8
+  deriving DecidableEq
+
+def key (d : Domain) (xs : Input) : UInt8 := if d.keyed then xs.headD 0 else 0
+def body (d : Domain) (xs : Input) := if d.keyed then xs.tail else xs
+
+def checkInput (d : Domain) (xs : Input) : Bool :=
+  decide (xs.length ≤ d.limit ∧ d.limit ≤ 4096 ∧ d.low ≤ d.high ∧ 0 < d.limit) &&
+  (!d.keyed || !xs.isEmpty) &&
+  xs.all (fun b => decide (d.low ≤ b ∧ b ≤ d.high))
+
+def Valid (d : Domain) (xs : Input) : Prop :=
+  xs.length ≤ d.limit ∧ d.limit ≤ 4096 ∧ d.low ≤ d.high ∧ 0 < d.limit ∧
+  (d.keyed = true → xs ≠ []) ∧ ∀ b ∈ xs, d.low ≤ b ∧ b ≤ d.high
+
+theorem check_iff (d : Domain) (xs : Input) :
+    checkInput d xs = true ↔ Valid d xs := by
+  cases h : d.keyed <;> simp [checkInput,Valid,h,List.all_eq_true,and_assoc]
+
+def Matches (d : Domain) (w : Loop) : Prop :=
+  w.keyed = d.keyed ∧ w.suffix = d.suffix ∧ w.packed = true ∧ w.pair = false
+
+theorem layout {d : Domain} {w : Loop} {xs : Input} {m : Memory}
+    (hw : Matches d w) (checked : checkInput d xs = true)
+    (initialized : reads m 1024 0 xs) :
+    let bs := body d xs
+    let k := key d xs
+    limits w 1024 bs.length k.toNat ∧
+    (w.keyed = true → m 1024 = some k) ∧
+    reads m (1024 + off w.keyed) 0 bs ∧
+    (bs.length : Int) + off w.keyed = xs.length := by
+  obtain ⟨cap,bound,_,_,hk,_⟩ := (check_iff d xs).mp checked
+  unfold limits
+  cases keyed : d.keyed with
+  | false => simp [body,key,off,hw.1,keyed,initialized]; omega
+  | true =>
+    obtain ⟨b,bs,rfl⟩ := List.exists_cons_of_ne_nil (hk keyed)
+    have range := b.toNat_lt
+    rw [List.length_cons] at cap
+    have head := initialized 0 (by simp)
+    have rest : reads m (1024 + 1) 0 bs := by
+      intro j hj
+      have r := initialized (j+1) (by simpa using hj)
+      rw [show (1024:Int) + ↑(0+(j+1)) = 1024+1 + ↑(0+j) by omega] at r
+      exact r
+    simp [body,key,off,hw.1,keyed] at head ⊢
+    exact ⟨by omega,head,rest⟩
+
+structure Report where
+  output : Input
+  charge : Nat
+  deriving DecidableEq
+
+def oracle (s : Scan) (d : Domain) (xs : Input) : Report :=
+  let bs := body d xs
+  let atByte := cut s bs.length (key d xs).toNat 0 0 bs
+  ⟨if d.suffix then bs.drop atByte else bs.take atByte, atByte+1⟩
+
+def validated (s : Scan) (d : Domain) (xs : Input) : Option Report := do
+  let bs := body d xs
+  let atByte ← checkedCut s bs.length (key d xs).toNat 0 0 bs
+  return ⟨if d.suffix then bs.drop atByte else bs.take atByte, atByte+1⟩
+
+theorem agrees (s : Scan) (d : Domain) (xs : Input) :
+    (validated s d xs).isSome = true ↔ validated s d xs = some (oracle s d xs) := by
+  simp only [validated]
+  cases e : checkedCut s (body d xs).length (key d xs).toNat 0 0 (body d xs) with
+  | none => simp
+  | some index =>
+    obtain rfl := checked_cut e
+    exact ⟨fun _ => rfl,fun _ => rfl⟩
+
+theorem bounds (s : Scan) (d : Domain) (xs : Input) :
+    (oracle s d xs).output.length ≤ xs.length ∧
+    0 < (oracle s d xs).charge ∧ (oracle s d xs).charge ≤ xs.length+1 := by
+  have c := window s (body d xs).length (key d xs).toNat 0 0 (body d xs)
+  have hb : (body d xs).length ≤ xs.length := by unfold body; split <;> simp
+  unfold oracle
+  dsimp only
+  split <;> simp only [List.length_take,List.length_drop] <;> omega
+
+/-- Transfer the two Stage D obligations to the exact bytes checked at
+    entry. The read-only modeled memory and program must be the same ones
+    that were proved. The caller supplies their concrete correspondence. -/
+theorem guest {s : Scan} {d : Domain} {w : Loop} {xs : Input} {m : Memory} {budget : Nat}
+    (hw : Matches d w) (proved : GuestCorrect w (spec s)) (slice : SliceCorrect w (spec s))
+    (checked : checkInput d xs = true) (initialized : reads m 1024 0 xs)
+    (funded : (oracle s d xs).charge ≤ budget) :
+    let run := meter (invoke w m 1024 xs.length) budget
+    let expected := oracle s d xs
+    ∃ packed, run.status = .success packed ∧ run.paid.length = expected.charge ∧
+      run.remaining + expected.charge = budget ∧
+      packed % 4294967296 = expected.output.length ∧
+      reads m (packed / 4294967296) 0 expected.output := by
+  obtain ⟨hl,hk,hm,hlen⟩ := layout hw checked initialized
+  have result := proved m 1024 (key d xs) (body d xs) hl hk hm budget
+  have bytes := slice hw.2.2.1 m 1024 (key d xs) (body d xs) hl hm
+  have ref := reference s (body d xs).length (key d xs).toNat 0 0 (body d xs) (by simp)
+  simp only [hw.2.2.2,hlen] at result bytes
+  simp only [Nat.add_zero] at ref
+  let ans := meaning (spec s) false (body d xs).length (key d xs).toNat 0 0 true (body d xs)
+  let v := (packedAnswer w 1024 (body d xs).length ans).result
+  have cost : ans.debits.length = (oracle s d xs).charge := ref.2
+  have out : (if w.suffix then (body d xs).drop ans.result.toNat
+      else (body d xs).take ans.result.toNat) = (oracle s d xs).output := by
+    unfold ans
+    rw [hw.2.1,ref.1,Int.toNat_natCast]
+    rfl
+  have selected := bytes.2.2.2
+  rw [out] at selected
+  refine ⟨v,?_,?_,?_,selected.1,selected.2⟩
+  · rw [result]
+    change (if ans.debits.length ≤ budget then _ else _) = _
+    rw [if_pos (cost ▸ funded : ans.debits.length ≤ budget)]
+  · rw [result]
+    change (ans.debits.take budget).length = _
+    rw [List.length_take,cost,Nat.min_eq_right funded]
+  · rw [result]
+    change budget - ans.debits.length + _ = _
+    omega
+
+/- Abstract deployment identities denote exact pinned bytes. The system
+   must establish that equality of these identifiers implies equality of
+   the underlying objects. Routes are part of the signed publication. -/
+
+inductive Route where
+  | forge | mcp | library | http (fuel : Nat)
+  deriving DecidableEq
+
+structure Resources where
+  memory : Nat
+  instructions : Nat
+  deadline : Nat
+  deriving DecidableEq
+
+def within (x y : Resources) :=
+  x.memory ≤ y.memory && x.instructions ≤ y.instructions && x.deadline ≤ y.deadline
+
+structure Subject where
+  source : Nat
+  entry : Nat
+  contract : Nat
+  dependencies : Nat
+  translation : Nat
+  certificate : Nat
+  checker : Nat
+  validator : Nat
+  worker : Nat
+  platform : Nat
+  deriving DecidableEq
+
+structure Profile where
+  subject : Subject
+  route : Route
+  domain : Domain
+  keyDomain : Nat
+  minimum : Nat
+  generation : Nat
+  budget : Nat
+  limits : Resources
+  deriving DecidableEq
+
+structure Invocation where
+  route : Route
+  source : Option Nat
+  input : Input
+  budget : Nat
+  grants : List Nat
+  publicData : Bool
+  deriving DecidableEq
+
+def correctRoute (p : Profile) (q : Invocation) : Bool :=
+  decide (p.route = q.route) && match p.route with
+  | .forge => q.source.isNone
+  | .http fuel => q.source.isNone && decide (0 < fuel ∧ fuel = q.budget ∧ fuel = p.budget)
+  | .library | .mcp => decide (q.source = some p.subject.source)
+
+/-- Supplied by the supervisor and worker. Functions distinguish authorities
+    over *specific* subjects and calls. An approval never supplies a proof,
+    an ordinary verdict, a fresh observation or an isolation check. -/
+structure Checks where
+  enabled : Bool
+  signed : Profile → Bool
+  /-- Admission replay evidence still bound to the live subject at use. -/
+  replay : Subject → Scan → Domain → Bool
+  ordinary : Subject → Invocation → Bool
+  freshSolverV9 : Subject → Invocation → Bool
+  isolated : Profile → Invocation → Bool
+  ordinaryLimits : Subject → Invocation → Resources
+  /-- Unique unretired owner, matching records and unchanged deployment. -/
+  current : Profile → Bool
+
+/-- One retained audit slot with no input, source or result payload. -/
+inductive Phase where
+  | withdrawn | active (p : Profile) | quarantined
+  deriving DecidableEq
+
+structure State where
+  last : Nat
+  phase : Phase
+  deriving DecidableEq
+
+def withdraw (z : State) : State := ⟨z.last,.withdrawn⟩
+
+def install (z : State) (floor : Nat) (c : Checks) (s : Scan) (p : Profile) : Option State :=
+  if c.enabled && c.signed p && c.replay p.subject s p.domain &&
+      decide (floor = z.last ∧ floor = p.minimum ∧ z.last < p.generation ∧ 0 < p.budget ∧ p.budget ≤ 4097)
+  then some ⟨p.generation,.active p⟩ else none
+
+theorem advances {z floor c s p z'} (ok : install z floor c s p = some z') :
+    z' = ⟨p.generation,.active p⟩ ∧ floor = z.last ∧ z.last < z'.last ∧
+    floor = p.minimum ∧ c.signed p = true ∧ c.replay p.subject s p.domain = true := by
+  unfold install at ok
+  split at ok
+  · rename_i h
+    simp only [Bool.and_eq_true,decide_eq_true_eq] at h
+    obtain rfl := Option.some.inj ok
+    exact ⟨rfl,h.2.1,h.2.2.2.1,h.2.2.1,h.1.1.2,h.1.2⟩
+  · contradiction
+
+theorem no_restart {z : State} {p : Profile}
+    (spent : p.generation ≤ z.last) (floor : Nat) (c : Checks) (s : Scan) :
+    install (withdraw z) floor c s p = none := by
+  cases h : install (withdraw z) floor c s p with
+  | none => rfl
+  | some z' =>
+    obtain ⟨rfl,_,increased,_⟩ := advances h
+    exact False.elim (Nat.not_lt_of_le spent increased)
+
+structure Ticket where
+  profile : Profile
+  invocation : Invocation
+  grants : List Nat
+  limits : Resources
+  answer : Report
+  deriving DecidableEq
+
+def prepare (z : State) (c : Checks) (s : Scan) (p : Profile) (q : Invocation) :
+    Option Ticket := do
+  guard (c.enabled && decide (z.phase = .active p ∧ z.last = p.generation))
+  guard (c.current p && c.signed p && c.replay p.subject s p.domain)
+  guard (q.publicData && q.grants.isEmpty && correctRoute p q)
+  guard (checkInput p.domain q.input)
+  guard (validated s p.domain q.input).isSome
+  let required := oracle s p.domain q.input
+  guard (decide (required.charge ≤ q.budget ∧ q.budget ≤ p.budget ∧ p.budget ≤ 4097))
+  guard (c.freshSolverV9 p.subject q && c.ordinary p.subject q)
+  guard (c.isolated p q && within p.limits (c.ordinaryLimits p.subject q))
+  return ⟨p,q,[],p.limits,required⟩
+
+structure Admitted (z : State) (c : Checks) (s : Scan) (p : Profile) (q : Invocation) : Prop where
+  enabled : c.enabled = true
+  active : z.phase = .active p
+  generation : z.last = p.generation
+  current : c.current p = true
+  signed : c.signed p = true
+  proof : c.replay p.subject s p.domain = true
+  included : q.publicData = true
+  empty : q.grants = []
+  route : correctRoute p q = true
+  valid : Valid p.domain q.input
+  arithmetic : validated s p.domain q.input = some (oracle s p.domain q.input)
+  funded : (oracle s p.domain q.input).charge ≤ q.budget
+  capped : q.budget ≤ p.budget
+  maximum : p.budget ≤ 4097
+  fresh : c.freshSolverV9 p.subject q = true
+  ordinary : c.ordinary p.subject q = true
+  worker : c.isolated p q = true
+  resources : within p.limits (c.ordinaryLimits p.subject q) = true
+
+variable {z : State} {p : Profile} {s : Scan} {q : Invocation} {c : Checks} {t : Ticket}
+
+theorem checked_bind {P : Prop} [Decidable P] {f : Unit → Option Ticket} :
+    (guard P >>= f) = some t ↔ P ∧ f () = some t := by
+  by_cases h : P
+  · rw [guard, if_pos h]
+    exact ⟨fun ok => ⟨h,ok⟩,fun ok => ok.2⟩
+  · rw [guard, if_neg h]
+    exact ⟨by intro e; contradiction,fun ok => False.elim (h ok.1)⟩
+
+theorem admission :
+    prepare z c s p q = some t ↔
+    Admitted z c s p q ∧ t = ⟨p,q,[],p.limits,oracle s p.domain q.input⟩ := by
+  simp only [prepare,checked_bind,Bool.and_eq_true,decide_eq_true_eq,check_iff,agrees,
+    List.isEmpty_iff,Option.pure_def,Option.some.injEq,and_assoc]
+  constructor
+  · rintro ⟨a,b,d,e,f,g,h,i,j,k,safeWord,l,m,n,o,r,u,v,eq⟩
+    exact ⟨⟨a,b,d,e,f,g,h,i,j,k,safeWord,l,m,n,o,r,u,v⟩,eq.symm⟩
+  · rintro ⟨⟨a,b,d,e,f,g,h,i,j,k,safeWord,l,m,n,o,r,u,v⟩,eq⟩
+    exact ⟨a,b,d,e,f,g,h,i,j,k,safeWord,l,m,n,o,r,u,v,eq.symm⟩
+
+theorem protected_call (ok : prepare z c s p q = some t) :
+    c.ordinary t.profile.subject t.invocation = true ∧
+    c.freshSolverV9 t.profile.subject t.invocation = true ∧
+    t.profile = p ∧ t.invocation = q ∧ t.grants = [] ∧ t.grants ⊆ q.grants ∧
+    t.limits.memory ≤ (c.ordinaryLimits p.subject q).memory ∧
+    t.limits.instructions ≤ (c.ordinaryLimits p.subject q).instructions ∧
+    t.limits.deadline ≤ (c.ordinaryLimits p.subject q).deadline ∧
+    t.answer.charge ≤ q.budget ∧ t.invocation.budget ≤ p.budget := by
+  obtain ⟨a,rfl⟩ := admission.mp ok
+  have caps := a.resources
+  simp only [within,Bool.and_eq_true,decide_eq_true_eq] at caps
+  exact ⟨a.ordinary,a.fresh,rfl,rfl,rfl,List.nil_subset _,caps.1.1,caps.1.2,
+    caps.2,a.funded,a.capped⟩
+
+theorem routes (ok : prepare z c s p q = some t) :
+    p.route = q.route ∧
+    (∀ f, p.route = .http f → q.source = none ∧ 0 < f ∧ f = q.budget ∧ f = p.budget) ∧
+    (p.route = .forge → q.source = none) ∧
+    (p.route = .library ∨ p.route = .mcp → q.source = some p.subject.source) := by
+  have h := (admission.mp ok).1.route
+  cases r : p.route <;> simp [correctRoute,r] at h ⊢ <;> exact h
+
+/-- A trustworthy replay must imply the D proof on the *same* loop and
+    scan and validate the scan shape. Installed code and its proof must
+    describe the same cut, domain, unpaired loop, and packed ABI. -/
+theorem admitted_guest {w : Loop} {m : Memory} (ok : prepare z c s p q = some t)
+    (sound : c.replay p.subject s p.domain = true →
+      Matches p.domain w ∧ GuestCorrect w (spec s) ∧ SliceCorrect w (spec s))
+    (initialized : reads m 1024 0 q.input) :
+    let run := meter (invoke w m 1024 q.input.length) q.budget
+    ∃ v, run.status = .success v ∧ run.paid.length = t.answer.charge ∧
+      run.remaining + t.answer.charge = q.budget ∧
+      v % 4294967296 = t.answer.output.length ∧
+      reads m (v / 4294967296) 0 t.answer.output := by
+  obtain ⟨a,rfl⟩ := admission.mp ok
+  obtain ⟨shape,prog,output⟩ := sound a.proof
+  exact guest shape prog output ((check_iff ..).mpr a.valid) initialized a.funded
+
+/-- The supervisor holds the private oracle and binds the response to the
+    exact request (including a fresh transport nonce, abstracted here by a
+    natural). Only a matching response while the lease is current can exit. -/
+structure Response where
+  nonce : Nat
+  profile : Profile
+  invocation : Invocation
+  report : Report
+  deriving DecidableEq
+
+def respond (t : Ticket) (nonce : Nat) : Response :=
+  ⟨nonce,t.profile,t.invocation,t.answer⟩
+
+def quarantine (z : State) : State := ⟨z.last,.quarantined⟩
+
+def finish (z : State) (t : Ticket) (nonce : Nat) (current : Bool) (r : Option Response) :
+    State × Option Report :=
+  if current && decide (r = some (respond t nonce)) then (z,some t.answer)
+  else (quarantine z,none)
+
+theorem release {nonce current r out a} (ok : prepare z c s p q = some t)
+    (released : finish z t nonce current r = (out,some a)) :
+    out = z ∧ current = true ∧ r = some ⟨nonce,p,q,a⟩ ∧ a = oracle s p.domain q.input ∧
+    a.charge ≤ q.budget ∧ a.output.length ≤ q.input.length := by
+  obtain ⟨checked,rfl⟩ := admission.mp ok
+  unfold finish at released
+  split at released
+  · rename_i accepted
+    simp only [Bool.and_eq_true,decide_eq_true_eq] at accepted
+    obtain ⟨rfl,someA⟩ := Prod.mk.inj released
+    obtain rfl := Option.some.inj someA
+    exact ⟨rfl,accepted.1,accepted.2,rfl,checked.funded,(bounds ..).1⟩
+  · cases released
+
+theorem fail_closed {nonce current r}
+    (bad : current ≠ true ∨ r ≠ some (respond t nonce)) :
+    finish z t nonce current r = (quarantine z,none) ∧
+    prepare (quarantine z) c s p q = none ∧
+    install (withdraw (quarantine z)) z.last c s {p with generation := z.last} = none := by
+  refine ⟨?_,?_,no_restart (Nat.le_refl z.last) ..⟩
+  · unfold finish
+    split
+    · rename_i ok
+      simp only [Bool.and_eq_true,decide_eq_true_eq] at ok
+      exact False.elim (bad.elim (· ok.1) (· ok.2))
+    · rfl
+  · cases h : prepare (quarantine z) c s p q with
+    | none => rfl
+    | some token => cases (admission.mp h).1.active
+
+/-- Model trace records no execution, or one isolated guest entry. No
+    authority for an ordinary retry exists in this state machine. -/
+def request (z : State) (c : Checks) (s : Scan) (p : Profile) (q : Invocation)
+    (nonce : Nat) (current : Bool) (worker : Nat → Profile → Invocation → Option Response) :
+    List Ticket × State × Option Report :=
+  match prepare z c s p q with
+  | none => ([],z,none)
+  | some token => ([token],finish z token nonce current (worker nonce token.profile token.invocation))
+
+theorem before_effect {nonce current worker}
+    (no : ¬ Admitted z c s p q) :
+    request z c s p q nonce current worker = ([],z,none) := by
+  unfold request
+  split
+  · rfl
+  · rename_i h
+    exact False.elim (no (admission.mp h).1)
+
+theorem single_attempt {nonce current worker} (ok : prepare z c s p q = some t) :
+    request z c s p q nonce current worker =
+      ([t],finish z t nonce current (worker nonce t.profile t.invocation)) := by simp [request,ok]
+
+section Examples
+/-- Synthetic assumptions only. These objects cannot issue a credential. -/
+private def allowance : Scan :=
+  ⟨fun _ k _ a b => .bin .lt (.num k) (.bin .plus (.num a) (.num b)),
+   fun _ _ _ a b => .bin .plus (.num a) (.num b)⟩
+private def overflow : Scan :=
+  ⟨fun _ _ _ _ _ => .num 0,
+   fun _ _ _ _ b => .bin .plus (.num 9223372036854775807) (.num b)⟩
+private def tool : Profile :=
+  ⟨⟨1,2,3,4,5,6,7,8,9,10⟩,.library,⟨true,false,4,0,7⟩,17,1,2,4,⟨1024,100,3⟩⟩
+private def assumptions : Checks :=
+  ⟨true,fun _ => true,fun _ _ _ => true,fun _ _ => true,fun _ _ => true,
+    fun _ _ => true,fun _ _ => ⟨1024,100,3⟩,fun _ => true⟩
+private def live : State := ⟨2,.active tool⟩
+private def ask : Invocation := ⟨.library,some 1,[7,1,6,2],3,[],true⟩
+private def answer : Report := ⟨[1,6],3⟩
+private def invokeWith (c : Checks) (q : Invocation) (actual : Report) :=
+  request live c allowance tool q 11 true (fun nonce profile call =>
+    some ⟨nonce,profile,call,actual⟩)
+
+theorem examples :
+    install ⟨1,.withdrawn⟩ 1 assumptions allowance tool = some live ∧
+    (invokeWith assumptions ask answer).2 = (live,some answer) ∧
+    (invokeWith assumptions ask ⟨[1,6],2⟩).2 = (quarantine live,none) ∧
+    (invokeWith assumptions ask ⟨[1],3⟩).2 = (quarantine live,none) ∧
+    install (quarantine live) 2 assumptions allowance tool = none ∧
+    install (quarantine live) 2 assumptions allowance {tool with minimum := 2, generation := 3} =
+      some ⟨3,.active {tool with minimum := 2, generation := 3}⟩ := by decide +kernel
+
+theorem refusals :
+    let denied : List Ticket × State × Option Report := ([],live,none)
+    correctRoute {tool with route := .http 3} {ask with route := .http 3, source := none} = false ∧
+    install ⟨1,.withdrawn⟩ 0 assumptions allowance tool = none ∧
+    install ⟨1,.withdrawn⟩ 1 assumptions allowance {tool with minimum := 0} = none ∧
+    invokeWith assumptions {ask with route := .forge} answer = denied ∧
+    invokeWith assumptions {ask with grants := [1]} answer = denied ∧
+    invokeWith assumptions {ask with publicData := false} answer = denied ∧
+    invokeWith assumptions {ask with input := [7,1,6,8]} answer = denied ∧
+    invokeWith assumptions {ask with input := []} answer = denied ∧
+    invokeWith assumptions {ask with budget := 2} answer = denied ∧
+    invokeWith {assumptions with freshSolverV9 := fun _ _ => false} ask answer = denied ∧
+    invokeWith {assumptions with isolated := fun _ _ => false} ask answer = denied ∧
+    invokeWith {assumptions with ordinaryLimits := fun _ _ => ⟨1024,99,3⟩} ask answer = denied ∧
+    invokeWith {assumptions with signed := fun _ => false} ask answer = denied ∧
+    invokeWith {assumptions with ordinary := fun _ _ => false} ask answer = denied ∧
+    invokeWith {assumptions with replay := fun _ _ _ => false} ask answer = denied ∧
+    invokeWith {assumptions with current := fun _ => false} ask answer = denied ∧
+    invokeWith {assumptions with enabled := false} ask answer = denied ∧
+    prepare live assumptions overflow tool ask = none := by
+  repeat first | apply And.intro | rfl
+end Examples
+
+/-- The receipt authenticates a fresh challenge and the *entire* external
+    record, even when both local records have been restored together.
+    The model assumes the signing epoch cannot be cloned or rolled back. -/
+structure Floor where
+  epoch : Nat
+  generation : Nat
+  statement : Nat
+  quarantined : Bool
+  deriving DecidableEq
+
+def witnessed (anchor ledger : Floor) (challenge : Nat)
+    (reply : Option (Nat × Floor)) : Bool :=
+  decide (anchor = ledger ∧ reply = some (challenge, anchor))
+
+def advanceWith (z : State) (anchor ledger : Floor) (challenge : Nat)
+    (reply : Option (Nat × Floor)) (c : Checks) (s : Scan) (p : Profile) : Option State :=
+  if witnessed anchor ledger challenge reply && decide (anchor.epoch = p.keyDomain) then
+    install z anchor.generation c s p
+  else none
+
+theorem both_restored (z : State) (old live : Floor) (challenge : Nat)
+    (changed : old ≠ live) (c : Checks) (s : Scan) (p : Profile) :
+    advanceWith z old old challenge (some (challenge,live)) c s p = none := by
+  simp [advanceWith, witnessed, Ne.symm changed]
+
+theorem retained_quarantine (live : Floor) (challenge : Nat) :
+    witnessed {live with quarantined := false} {live with quarantined := false}
+      challenge (some (challenge,{live with quarantined := true})) = false := by
+  simp [witnessed]
+
+theorem witness_loss (anchor ledger : Floor) (challenge : Nat) :
+    witnessed anchor ledger challenge none = false := by
+  simp [witnessed]
+
+theorem fresh_receipt (anchor ledger live : Floor) (before now : Nat)
+    (stale : before ≠ now) :
+    witnessed anchor ledger now (some (before,live)) = false := by
+  simp [witnessed,stale]
+
+theorem witness_advances {z z' : State} {anchor ledger live : Floor}
+    {challenge nonce : Nat} {c : Checks} {s : Scan} {p : Profile}
+    (h : advanceWith z anchor ledger challenge (some (nonce,live)) c s p = some z') :
+    anchor = ledger ∧ live = anchor ∧ nonce = challenge ∧
+    live.epoch = p.keyDomain ∧ live.generation = p.minimum ∧
+    live.generation < p.generation ∧ z'.last = p.generation := by
+  unfold advanceWith at h
+  split at h
+  · rename_i guard
+    simp only [Bool.and_eq_true,witnessed,decide_eq_true_eq,Option.some.injEq,Prod.mk.injEq] at guard
+    obtain ⟨⟨same,matchNonce,rfl⟩,epoch⟩ := guard
+    obtain ⟨rfl,eq,lt,minimum,_⟩ := advances h
+    exact ⟨same,rfl,matchNonce,epoch,minimum,by rw [eq]; exact lt,rfl⟩
+  · contradiction
+
+end Protected
+
+#print axioms Protected.early
+#print axioms Protected.window
+#print axioms Protected.reference
+#print axioms Protected.evaluated
+#print axioms Protected.checked_cut
+#print axioms Protected.check_iff
+#print axioms Protected.layout
+#print axioms Protected.agrees
+#print axioms Protected.bounds
+#print axioms Protected.guest
+#print axioms Protected.advances
+#print axioms Protected.no_restart
+#print axioms Protected.admission
+#print axioms Protected.protected_call
+#print axioms Protected.routes
+#print axioms Protected.admitted_guest
+#print axioms Protected.release
+#print axioms Protected.fail_closed
+#print axioms Protected.before_effect
+#print axioms Protected.single_attempt
+#print axioms Protected.examples
+#print axioms Protected.refusals
+#print axioms Protected.both_restored
+#print axioms Protected.retained_quarantine
+#print axioms Protected.witness_loss
+#print axioms Protected.fresh_receipt
+#print axioms Protected.witness_advances

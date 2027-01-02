@@ -1,0 +1,20 @@
+namespace Contracts.Guest
+
+theorem all_budget_maximality (m : Memory) (p : Int) (key : UInt8) (xs : List UInt8)
+    (hl : limits fn8 p xs.length key.toNat) (hk : m p = some key)
+    (hx : reads m (p + 1) 0 xs) (b : Nat) :
+    let r := meaning reference false xs.length key.toNat 0 0 true xs
+    let k := r.result.toNat
+    let v := (packedAnswer fn8 p xs.length r).result
+    meter (invoke fn8 m p (xs.length + 1)) b = expected ⟨v, r.debits⟩ b ∧
+      r.debits.length = k+1 ∧ k ≤ xs.length ∧
+      (xs.take k |>.map UInt8.toNat).sum ≤ key.toNat ∧
+      (∀ j : Nat, j ≤ xs.length → (xs.take j |>.map UInt8.toNat).sum ≤ key.toNat → j ≤ k) ∧
+      v % 4294967296 = ((xs.take k).length : Int) ∧ reads m (v / 4294967296) 0 (xs.take k) := by
+  have ⟨c, o⟩ := guest.2
+  have model := c m p key xs hl (fun _ => hk) hx b
+  have paid := allowance_reference xs key
+  have selected := o rfl m p key xs hl hx
+  exact ⟨model,paid.1,paid.2.1,paid.2.2.1,paid.2.2.2,selected.2.2.2⟩
+#print axioms all_budget_maximality
+end Contracts.Guest

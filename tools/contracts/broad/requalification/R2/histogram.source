@@ -1,0 +1,53 @@
+module lane;
+
+pub fn position(id: i64) -> i64 {
+    if id < 4 {
+        return 6 - 2 * id;
+    }
+    return 2 * id - 7;
+}
+
+module tool;
+use route::lane;
+
+pub fn tool_main(p: i64, n: i64) -> i64 ! { Alloc } {
+    let dst = alloc(528);
+    let mut i = 0;
+    while i < 16 {
+        store8(dst + 512 + i, 0);
+        i += 1;
+    }
+    i = 0;
+    while i + 1 < n {
+        let id = load8(p + i) % 8;
+        let slot = dst + 512 + 2 * lane::position(id);
+        let count = load8(slot) + 256 * load8(slot + 1);
+        store8(slot, (count + 1) % 256);
+        store8(slot + 1, ((count + 1) / 256) % 256);
+        i += 2;
+    }
+    let mut k = 0;
+    let mut total = 0;
+    while k < 8 {
+        let slot = dst + 512 + 2 * k;
+        let count = load8(slot) + 256 * load8(slot + 1);
+        store8(slot, total % 256);
+        store8(slot + 1, (total / 256) % 256);
+        total += count;
+        k += 1;
+    }
+    i = 0;
+    while i + 1 < n {
+        let id = load8(p + i) % 8;
+        let slot = dst + 512 + 2 * lane::position(id);
+        let at = load8(slot) + 256 * load8(slot + 1);
+        if at < 256 {
+            store8(dst + 2 * at, id);
+            store8(dst + 2 * at + 1, load8(p + i + 1));
+            store8(slot, (at + 1) % 256);
+            store8(slot + 1, (at + 1) / 256);
+        }
+        i += 2;
+    }
+    return dst * 4294967296 + n;
+}

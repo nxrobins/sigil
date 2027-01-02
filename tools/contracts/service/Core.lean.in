@@ -1,0 +1,262 @@
+import Std
+
+/- Public, finite, interactive drivers. Host choices are relational.
+   No term here performs I/O or manufactures a runtime permission. -/
+namespace Service
+
+abbrev Interface (S Q R : Type) := S → Q → S → R → Prop
+
+structure Event (S Q R : Type) where
+  request : Q
+  after : S
+  reply : R
+  deriving DecidableEq, Repr
+
+inductive Plan (Q R A : Type) where
+  | done (answer : A)
+  | ask (request : Q) (next : R → Plan Q R A)
+
+variable {S Q R A B E : Type} {I J : Interface S Q R}
+  {p t : Plan Q R A} {s u v : S} {xs ys : List (Event S Q R)} {a : A}
+
+def bind (plan : Plan Q R A) (k : A → Plan Q R B) : Plan Q R B :=
+  match plan with
+  | .done result => k result
+  | .ask q next => .ask q (fun r => bind (next r) k)
+
+/-- The residual code is part of the cut. It cannot be freely substituted. -/
+inductive Cut (i : Interface S Q R) {A : Type} :
+    Plan Q R A → S → List (Event S Q R) → Plan Q R A → S → Prop where
+  | nil {p : Plan Q R A} {s : S} : Cut i p s [] p s
+  | call {s u v : S} {xs : List (Event S Q R)} {t : Plan Q R A} {q : Q} {next : R → Plan Q R A} {r : R} : i s q u r → Cut i (next r) u xs t v →
+      Cut i (.ask q next) s (⟨q,u,r⟩ :: xs) t v
+
+abbrev Finish (i : Interface S Q R) (driver : Plan Q R A) (start : S)
+    (events : List (Event S Q R)) (final : S) (answer : A) :=
+  Cut i driver start events (.done answer) final
+
+theorem append (first : Cut I p s xs t u) {tail : Plan Q R A}
+    (last : Cut I t u ys tail v) : Cut I p s (xs ++ ys) tail v := by
+  induction first with
+  | nil => exact last
+  | call step _ ih => exact .call step (ih last)
+
+theorem split (path : Cut I p s (xs ++ ys) t v) :
+    ∃ middle u, Cut I p s xs middle u ∧ Cut I middle u ys t v := by
+  induction xs generalizing p s with
+  | nil => exact ⟨p,s,.nil,path⟩
+  | cons x xs ih =>
+    cases path with
+    | call h rest =>
+      obtain ⟨mid,z,f,g⟩ := ih rest
+      exact ⟨mid,z,.call h f,g⟩
+
+theorem unique (first : Cut I p s xs t u) {next}
+    (second : Cut I p s xs next v) : next = t ∧ v = u := by
+  induction first with
+  | nil => cases second; exact ⟨rfl,rfl⟩
+  | call _ _ ih => cases second with | call _ last => exact ih last
+
+theorem substitute (refines : ∀ st q st' r, I st q st' r → J st q st' r)
+    (path : Cut I p s xs t v) : Cut J p s xs t v := by
+  induction path with
+  | nil => exact .nil
+  | call step _ ih => exact .call (refines _ _ _ _ step) ih
+
+theorem invariant (P : S → Prop) (initial : P s)
+    (safe : ∀ st q st' r, P st → I st q st' r → P st')
+    (path : Cut I p s xs t v) : P v := by
+  induction path with
+  | nil => exact initial
+  | call step _ ih => exact ih (safe _ _ _ _ initial step)
+
+theorem prefixes (P : S → Prop) (initial : P s)
+    (safe : ∀ st q st' r, P st → I st q st' r → P st')
+    (path : Cut I p s (xs ++ ys) t v) :
+    ∃ mid z, Cut I p s xs mid z ∧ P z ∧ Cut I mid z ys t v := by
+  obtain ⟨mid,z,f,g⟩ := split path
+  exact ⟨mid,z,f,invariant P initial safe f,g⟩
+
+theorem chain (k : A → Plan Q R B) (first : Cut I p s xs t u) :
+    Cut I (bind p k) s xs (bind t k) u := by
+  induction first with
+  | nil => exact .nil
+  | call step _ ih => rw [bind]; exact .call step ih
+
+theorem compose {k : A → Plan Q R B} {b : B}
+    (first : Finish I p s xs u a) (second : Finish I (k a) u ys v b) :
+    Finish I (bind p k) s (xs ++ ys) v b := by
+  have pref := chain k first
+  rw [bind] at pref
+  exact append pref second
+
+theorem decompose (k : A → Plan Q R B) {b : B}
+    (run : Finish I (bind p k) s xs v b) :
+    ∃ es fs u a, xs = es ++ fs ∧ Finish I p s es u a ∧ Finish I (k a) u fs v b := by
+  induction p generalizing s xs with
+  | done a => rw [bind] at run; exact ⟨[],xs,s,a,rfl,.nil,run⟩
+  | ask q next ih =>
+    rw [bind] at run
+    cases run with
+    | call h rest =>
+      obtain ⟨es,fs,u,a,rfl,l,t⟩ := ih _ rest
+      exact ⟨⟨q,_,_⟩::es,fs,u,a,rfl,.call h l,t⟩
+
+/-- An executable whole-driver adapter. Choices are explicit inputs at
+    each call via the adapter state. Safety never assumes a reply will arrive. -/
+def execute (handle : S → Q → S × R) (p : Plan Q R A) (s : S) :
+    List (Event S Q R) × S × A :=
+  match p with
+  | .done answer => ([],s,answer)
+  | .ask q next =>
+    let (u,r) := handle s q
+    let (es,v,out) := execute handle (next r) u
+    (⟨q,u,r⟩::es,v,out)
+
+def Refines (i : Interface S Q R) (handle : S → Q → S × R) :=
+  ∀ st q, i st q (handle st q).1 (handle st q).2
+
+theorem implements {handle} (ok : Refines I handle) (driver : Plan Q R A) (start : S) :
+    let result := execute handle driver start
+    Finish I driver start result.1 result.2.1 result.2.2 := by
+  induction driver generalizing start with
+  | done a => exact .nil
+  | ask q next ih =>
+    simp only [execute]
+    exact .call (ok start q) (ih _ _)
+
+/-- Existence of complete interactions requires responsive imports.
+    Structural recursion rules out silent internal divergence. -/
+theorem progress (responds : ∀ st q, ∃ z r, I st q z r) (driver : Plan Q R A) (start : S) :
+    ∃ es z out, Finish I driver start es z out := by
+  induction driver generalizing start with
+  | done a => exact ⟨[],start,a,.nil⟩
+  | ask q next ih =>
+    obtain ⟨u,r,step⟩ := responds start q
+    obtain ⟨es,z,a,path⟩ := ih r u
+    exact ⟨⟨q,u,r⟩::es,z,a,.call step path⟩
+
+/-- A supplied transcript can only choose a legal nondeterministic reply.
+    The request and continuation are always chosen by the driver. -/
+def replay [DecidableEq Q] (accept : S → Q → S → R → Bool) (p : Plan Q R A)
+    (s : S) (xs : List (Event S Q R)) : Option (Plan Q R A × S) :=
+  match xs with
+  | [] => some (p,s)
+  | e::es =>
+    match p with
+    | .done _ => none
+    | .ask q k =>
+      if q = e.request ∧ accept s q e.after e.reply then
+        replay accept (k e.reply) e.after es
+      else none
+
+theorem replay_iff [DecidableEq Q] {check}
+    (ok : ∀ x q z r, check x q z r = true ↔ I x q z r) :
+    replay check p s xs = some (t,v) ↔ Cut I p s xs t v := by
+  induction xs generalizing p s with
+  | nil =>
+    simp only [replay,Option.some.injEq,Prod.mk.injEq]
+    constructor
+    · rintro ⟨rfl,rfl⟩; exact .nil
+    · intro h; cases h; exact ⟨rfl,rfl⟩
+  | cons e es ih =>
+    obtain ⟨req,u,rep⟩ := e
+    cases p with
+    | done a => exact ⟨by simp [replay],by intro h; cases h⟩
+    | ask q k =>
+      simp only [replay]
+      constructor
+      · intro source
+        split at source
+        · rename_i good
+          obtain ⟨rfl,h⟩ := good
+          exact .call ((ok _ _ _ _).mp h) (ih.mp source)
+        · contradiction
+      · intro h
+        cases h with
+        | call edge rest =>
+          rw [if_pos ⟨rfl,(ok _ _ _ _).mpr edge⟩]
+          exact ih.mpr rest
+
+section Product
+variable {T U V : Type}
+
+/-- Each import is scoped to one side of the product. Other state is framed.
+    Cross-interface reply substitution is impossible. -/
+inductive Product (i : Interface S Q R) (j : Interface T U V) :
+    S × T → Sum Q U → S × T → Sum R V → Prop where
+  | left {x x' y q r} : i x q x' r → Product i j (x,y) (.inl q) (x',y) (.inl r)
+  | right {x y y' q r} : j y q y' r → Product i j (x,y) (.inr q) (x,y') (.inr r)
+
+def combine (f : S → Q → S × R) (g : T → U → T × V) (z : S × T) :
+    Sum Q U → (S × T) × Sum R V
+  | .inl q => (( (f z.1 q).1,z.2),.inl (f z.1 q).2)
+  | .inr q => ((z.1,(g z.2 q).1),.inr (g z.2 q).2)
+
+theorem combine_refines {j : Interface T U V} {f g} (left : Refines I f) (right : Refines j g) :
+    Refines (Product I j) (combine f g) := by
+  rintro ⟨x,y⟩ (q|q)
+  · exact .left (left x q)
+  · exact .right (right y q)
+
+theorem product_safe {j : Interface T U V} (P : S → Prop) (L : T → Prop)
+    (preserve : ∀ x q z r, P x → I x q z r → P z)
+    (other : ∀ x q z r, L x → j x q z r → L z)
+    {driver next : Plan (Sum Q U) (Sum R V) A} {start final events}
+    (initial : P start.1 ∧ L start.2)
+    (run : Cut (Product I j) driver start events next final) : P final.1 ∧ L final.2 := by
+  refine invariant (fun z => P z.1 ∧ L z.2) initial ?_ run
+  intro x q z r before edge
+  cases edge with
+  | left h => exact ⟨preserve _ _ _ _ before.1 h,before.2⟩
+  | right h => exact ⟨before.1,other _ _ _ _ before.2 h⟩
+end Product
+
+/-- A caller supplies each command explicitly. A failure can never cause an
+    implicit retry. Response-dependent drivers can use Plan.ask directly. -/
+def script : List Q → Plan Q R (List R)
+  | [] => .done []
+  | q::qs => .ask q (fun r => bind (script qs) (fun rs => .done (r::rs)))
+
+theorem script_trace {qs : List Q} {rs : List R}
+    (path : Finish I (script qs) s xs u rs) :
+    xs.map Event.request = qs ∧ xs.map Event.reply = rs := by
+  induction qs generalizing s xs rs with
+  | nil => rw [script] at path; cases path; exact ⟨rfl,rfl⟩
+  | cons q qs ih =>
+    rw [script] at path
+    cases path with
+    | call _ rest =>
+      obtain ⟨es,fs,w,out,rfl,inside,last⟩ := decompose _ rest
+      cases last
+      obtain ⟨left,right⟩ := ih inside
+      simp [left,right]
+
+/-- Compose all legal cuts, without fixing the way the environment chooses
+    replies. Demand coverage of each reachable import separately. -/
+def Safe (i : Interface S Q R) (plan : Plan Q R A) (initial : S)
+    (post : S → A → Prop) := ∀ events final out,
+  Finish i plan initial events final out → post final out
+
+theorem safe_bind {k : A → Plan Q R B} {P : S → A → Prop} {L : S → B → Prop}
+    (first : Safe I p s P) (second : ∀ x out, P x out → Safe I (k out) x L) :
+    Safe I (bind p k) s L := by
+  intro events final out run
+  obtain ⟨es,fs,q,r,_,fst,snd⟩ := decompose k run
+  exact second q r (first es q r fst) fs final out snd
+
+#print axioms append
+#print axioms split
+#print axioms unique
+#print axioms substitute
+#print axioms prefixes
+#print axioms compose
+#print axioms decompose
+#print axioms implements
+#print axioms progress
+#print axioms replay_iff
+#print axioms combine_refines
+#print axioms product_safe
+#print axioms script_trace
+#print axioms safe_bind
+end Service

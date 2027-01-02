@@ -1,0 +1,64 @@
+namespace Contracts
+open Expr
+
+private def spent (xs : List UInt8) := (xs.map UInt8.toNat).sum
+
+private theorem affordable_aux (xs : List UInt8) (key a i : Nat) (ha : a ≤ key) :
+    let n : Int := ↑(i + xs.length)
+    let r := meaning reference false n key i a true xs
+    ∃ j : Nat, r.result = ↑(i+j) ∧ r.debits.length = j + 1 ∧ j ≤ xs.length ∧
+      a + spent (xs.take j) ≤ key ∧
+      ∀ m : Nat, m ≤ xs.length → a + spent (xs.take m) ≤ key → m ≤ j := by
+  induction xs generalizing i a with
+  | nil =>
+    exact ⟨0, rfl, rfl, Nat.le_refl _, ha, fun _ h _ => h⟩
+  | cons x xs ih =>
+    have add : i + (x :: xs).length = i+1+xs.length := by simp; omega
+    by_cases can : a + x.toNat ≤ key
+    · have miss : value (reference.stop (↑(i+1+xs.length)) key i a x.toNat) ≠ 1 := by
+        simp [reference, value, applyOp]
+        omega
+      have advance : value (reference.next (↑(i+1+xs.length)) key i a x.toNat) =
+          ↑(a+x.toNat) := by simp [reference, value, applyOp]
+      obtain ⟨j, result, price, bound, funds, longest⟩ := ih (a + x.toNat) (i+1) can
+      simp only [meaning, add, if_neg miss, charged, advance]
+      refine ⟨j+1, ?_, ?_, ?_, ?_, ?_⟩
+      · simp at result ⊢
+        omega
+      · simpa using congrArg Nat.succ price
+      · simpa using bound
+      · simp [spent] at funds ⊢
+        omega
+      · intro m h hm
+        cases m with
+        | zero => omega
+        | succ k =>
+          have h1 := longest k (by simpa using h)
+          have h2 : a + x.toNat + spent (xs.take k) ≤ key := by
+            simp [spent] at hm ⊢
+            omega
+          exact Nat.succ_le_succ (h1 h2)
+    · have stop : value (reference.stop (↑(i+1+xs.length)) key i a x.toNat) = 1 := by
+        simp [reference, value, applyOp]
+        omega
+      simp only [meaning, add, if_pos stop]
+      refine ⟨0, rfl, rfl, Nat.zero_le _, ha, ?_⟩
+      intro m _ hm
+      cases m with
+      | zero => exact Nat.le_refl _
+      | succ k =>
+        simp [spent] at hm
+        omega
+
+/-- Maximality includes zeroes after reaching the exact allowance. -/
+theorem allowance_reference (xs : List UInt8) (key : UInt8) :
+    let r := meaning reference false xs.length key.toNat 0 0 true xs
+    let k := r.result.toNat
+    r.debits.length = k+1 ∧ k ≤ xs.length ∧ spent (xs.take k) ≤ key.toNat ∧
+      ∀ m : Nat, m ≤ xs.length → spent (xs.take m) ≤ key.toNat → m ≤ k := by
+  obtain ⟨j, result, rest⟩ := affordable_aux xs key.toNat 0 0 (Nat.zero_le _)
+  simp at result rest
+  simpa [result] using rest
+
+#print axioms allowance_reference
+end Contracts

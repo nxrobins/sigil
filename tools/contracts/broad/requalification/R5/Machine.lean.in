@@ -1,0 +1,213 @@
+namespace StepMachine
+open Blocks
+
+def first : Block := [.debit,.read 2 0 true,.const 4 0,.bin .eq 3 2 4]
+def push : Exit := ⟨[.const 8 1,.bin .add 7 0 8,.shift 9,.bin .mul 6 7 9,
+  .const 11 1,.bin .sub 10 1 11,.bin .add 5 6 10],5⟩
+def second : Block := [.const 13 2,.bin .eq 12 1 13]
+def empty : Exit := ⟨[.const 14 0],14⟩
+def head : Block := [
+  .const 17 1,.bin .add 16 0 17,.read 15 16 false,
+  .const 20 2,.bin .add 19 0 20,.read 18 19 false,
+  .bin .add 22 18 18,.bin .sub 21 22 15,
+  .const 24 0,.bin .lt 23 21 24,.setIf 23 21 0,
+  .const 26 255,.bin .gt 25 21 26,.setIf 25 21 255,
+  .const 29 2,.bin .sub 28 1 29,.alloc 27 28,.store 27 21,.const 31 3]
+
+def copy : Loop := ⟨[.bin .lt 32 31 1,.debit],32,[
+  .const 36 2,.bin .sub 35 31 36,.bin .add 34 27 35,
+  .bin .add 38 0 31,.read 37 38 false,.store 34 37,
+  .const 39 1,.bin .add 31 31 39],
+  ⟨[.shift 42,.bin .mul 41 27 42,.const 44 2,.bin .sub 43 1 44,.bin .add 40 41 43],40⟩⟩
+
+def program := Program.early first 3 push (.early second 12 empty (.repeat head copy))
+def locals := (List.range 43).map fun i =>
+  if [3,12,23,25,30,32,33].contains (i+2) then 127 else 126
+
+theorem exactGuest : image program locals = Broad.image := by decide +kernel
+
+def run (p : Packet) := program.exec p.length (initial p)
+
+def stores (dst : Int) (paid : Nat) : Packet → List Write
+  | [] => []
+  | b :: bs => ⟨dst,b.val,paid⟩ :: stores (dst+1) (paid+1) bs
+
+def body (s : State) := exec copy.body (exec copy.guard s)
+
+theorem unfoldLoop (s : State) (k : Nat) :
+    copy.exec (k+1) s =
+    if s.regs 31 < s.regs 1 then copy.exec k (body s)
+    else if s.valid then some ⟨s.regs 27 * 4294967296 + (s.regs 1 - 2),
+      s.paid+1, s.bump, s.writes⟩ else none := by
+  change (if (if s.regs 31 < s.regs 1 then (1 : Int) else 0) = 0 then
+    (if s.valid then some ⟨s.regs 27 * 4294967296 + (s.regs 1 - 2),
+       s.paid+1,s.bump,s.writes⟩ else none)
+    else copy.exec k (body s)) = _
+  split <;> simp_all
+
+theorem copied (s : State) (xs : Packet) (k i : Nat)
+    (space : xs.length < k)
+    (ptr : s.regs 0 = 1024) (len : s.regs 1 = s.input.length)
+    (idx : s.regs 31 = i) (inside : i ≤ s.input.length)
+    (reads : s.input.drop i = xs) (ok : s.valid) :
+    copy.exec k s = some ⟨s.regs 27 * 4294967296 + (s.regs 1 - 2),
+      s.paid + xs.length + 1, s.bump,
+      s.writes ++ stores (s.regs 27 + (s.regs 31 - 2)) (s.paid+1) xs⟩ := by
+  induction xs generalizing s k i with
+  | nil =>
+    have last := congrArg List.length reads
+    simp only [List.length_drop,List.length_nil] at last
+    cases k with
+    | zero => omega
+    | succ k => rw [unfoldLoop,if_neg (by omega),if_pos ok]; simp [stores]
+  | cons b bs ih =>
+    have left := congrArg List.length reads
+    simp only [List.length_drop,List.length_cons] at left space
+    cases k with
+    | zero => omega
+    | succ k =>
+      rw [unfoldLoop,if_pos (by omega)]
+      have next : s.regs 31 + 1 = ((i+1 : Nat) : Int) := by omega
+      have tail : s.input.drop (i+1) = bs := by rw [← List.drop_drop, reads]; rfl
+      have byte : load s (s.regs 0 + s.regs 31) = b.val := by
+        have h : s.input[i]? = some b := by
+          have get := congrArg List.head? reads
+          simpa using get
+        simp [load,show (s.regs 0 + s.regs 31 - 1024).toNat = i by omega,h]
+      have valid : (body s).valid := by
+        change (s.valid && decide (1024 ≤ s.regs 0 + s.regs 31 ∧
+         s.regs 0 + s.regs 31 < 1024 + (s.input.length : Int))) = true
+        simp [ok]; omega
+      rw [ih (body s) k (i+1) (by omega) ptr len next (by change i+1 ≤ s.input.length; omega)
+        tail valid]
+      change some (Receipt.mk _ (s.paid+1+bs.length+1) s.bump
+        ((s.writes ++ [⟨s.regs 27 + (s.regs 31 - 2),load s (s.regs 0 + s.regs 31),s.paid+1⟩]) ++
+         stores (s.regs 27 + (s.regs 31 + 1 - 2)) (s.paid+1+1) bs)) = _
+      rw [byte,show s.regs 27 + (s.regs 31 + 1 - 2) = s.regs 27 + (s.regs 31 - 2) + 1 by omega,
+        List.append_assoc,List.length_cons,show s.paid+1+bs.length = s.paid+(bs.length+1) by omega]
+      rfl
+
+def start (p : Packet) := exec head (exec second (exec first (initial p)))
+
+theorem pushReceipt (b : Postfix.Byte) (s : Packet) :
+    run (0 :: b :: s) = some ⟨Postfix.ret (0 :: b :: s),1,1024+(0 :: b :: s).length,[]⟩ := by
+  let p : Packet := 0 :: b :: s
+  have ok : 1024 ≤ (1024:Int) ∧ (1024:Int) < 1024 + (p.length : Int) := by simp [p]; omega
+  change (if (true && decide (1024 ≤ (1024:Int) ∧ (1024:Int) < 1024 + (p.length : Int))) then
+    some (Receipt.mk ((1024+1)*4294967296+((p.length : Int)-1)) 1 (1024+p.length) []) else none) = _
+  rw [if_pos (by simp [ok])]
+  have eq : (1024+1)*4294967296+((p.length : Int)-1) = Postfix.ret p := by
+    simp only [Postfix.ret,p,List.head?_cons,if_true]
+    omega
+  rw [eq]
+
+theorem reduceReceipt (tag r l : Postfix.Byte) (s : Packet) (nz : tag ≠ 0) :
+    let p := tag :: r :: l :: s
+    let dst : Int := 1024+p.length
+    run p = some ⟨Postfix.ret p,s.length+2,dst+(p.length-2 : Int),
+      stores dst 1 (Postfix.diff l r :: s)⟩ := by
+  intro p dst
+  have tagNZ : (tag.val : Int) ≠ 0 := by
+    intro h
+    apply nz
+    apply Fin.ext
+    change tag.val = 0
+    omega
+  have size : (p.length : Int) ≠ 2 := by simp [p]; omega
+  have beginCopy : run p = copy.exec p.length (start p) := by
+    change (if (if (tag.val : Int) = 0 then (1 : Int) else 0) = 0 then
+      (if (if (p.length : Int) = 2 then (1 : Int) else 0) = 0 then
+        copy.exec p.length (start p) else empty.exec (exec second (exec first (initial p))))
+      else push.exec (exec first (initial p))) = _
+    rw [if_neg tagNZ,if_pos rfl,if_neg size,if_pos rfl]
+  have valid : (start p).valid := by
+    change (((true && decide (1024 ≤ (1024:Int) ∧ (1024:Int) < 1024 + (p.length : Int))) &&
+      decide (1024 ≤ (1025:Int) ∧ (1025:Int) < 1024 + (p.length : Int))) &&
+      decide (1024 ≤ (1026:Int) ∧ (1026:Int) < 1024 + (p.length : Int))) = true
+    simp [p]; omega
+  rw [beginCopy,copied (start p) s p.length 3 (by simp [p]; omega) rfl rfl rfl
+    (by change 3 ≤ p.length; simp [p]) rfl valid]
+  let v : Int := (l.val : Int) + l.val - r.val
+  let low := if (if v < 0 then (1 : Int) else 0) ≠ 0 then 0 else v
+  have clamp : (if (if low > 255 then (1 : Int) else 0) ≠ 0 then 255 else low) =
+      ((Postfix.diff l r).val : Int) := by
+    by_cases h : v < 0
+    · simp [Postfix.diff,low,h]
+      unfold v at h
+      omega
+    · have eq : low = v := by simp [low,h]
+      rw [eq]
+      by_cases hi : v > 255
+      · simp [Postfix.diff,hi]
+        unfold v at hi
+        omega
+      · simp [Postfix.diff,hi]
+        unfold v at *
+        omega
+  have word : dst * 4294967296 + ((p.length : Int) - 2) = Postfix.ret p := by
+    simp only [Postfix.ret,p,List.head?_cons,Option.some.injEq,if_neg nz,Postfix.packed,dst]
+    omega
+  change some (Receipt.mk (dst * 4294967296 + ((p.length : Int)-2)) (1+s.length+1)
+    (dst+((p.length : Int)-2))
+    ([⟨dst,if (if low > 255 then (1 : Int) else 0) ≠ 0 then 255 else low,1⟩] ++
+      stores (dst + (3-2)) 2 s)) = _
+  rw [clamp,word,show 1+s.length+1 = s.length+2 by omega]
+  rfl
+
+end StepMachine
+
+namespace StepMachine
+open Blocks
+
+theorem storeLength (p : Packet) (address : Int) (paid : Nat) :
+    (stores address paid p).length = p.length := by
+  induction p generalizing address paid with
+  | nil => rfl
+  | cons _ _ ih => simp [stores,ih]
+
+theorem recoverStores (p : Packet) (address : Int) (paid limit : Nat)
+    (start : 0 < paid) (endPaid : paid + p.length ≤ limit+1) :
+    recover limit address (stores address paid p) = some p := by
+  induction p generalizing address paid with
+  | nil => rfl
+  | cons b bs ih =>
+    have size := b.isLt
+    simp only [List.length_cons] at endPaid
+    have checks : address = address ∧ 0 < paid ∧ paid ≤ limit ∧
+        0 ≤ (b.val : Int) ∧ (b.val : Int) < 256 := by omega
+    rw [stores,recover,if_pos checks,ih _ _ (by omega) (by omega)]
+    simp [Nat.mod_eq_of_lt size]
+
+theorem pushView (b : Postfix.Byte) (s : Packet) (room : s.length ≤ 16) :
+    let p : Packet := 0 :: b :: s
+    view p ⟨Postfix.ret p,1,1024+p.length,[]⟩ = some (b :: s) := by
+  intro p
+  have word : Postfix.ret p = 1025 * 4294967296 + ((b :: s).length : Int) := by
+    simp only [Postfix.ret,p,List.head?_cons,if_true,List.length_cons]
+    omega
+  have bounds := Broad.pack 1025 (b :: s).length (by simp only [List.length_cons]; omega)
+  dsimp only at bounds
+  simp only [view,word,bounds.2.2.1,bounds.2.2.2,Int.toNat_natCast]
+  rw [if_pos (by simp [p]; omega)]
+  exact congrArg some List.take_length
+
+theorem reduceView (tag r l : Postfix.Byte) (s : Packet)
+    (nz : tag ≠ 0) (room : s.length ≤ 15) :
+    let p : Packet := tag :: r :: l :: s
+    let dst : Int := 1024+p.length
+    let bytes := Postfix.diff l r :: s
+    view p ⟨Postfix.ret p,s.length+2,dst+(p.length-2 : Int),stores dst 1 bytes⟩ = some bytes := by
+  intro p dst bytes
+  have size : p.length = s.length + 3 := rfl
+  have out : bytes.length = s.length + 1 := rfl
+  have word : Postfix.ret p = dst * 4294967296 + (bytes.length : Int) := by
+    simp only [Postfix.ret,p,List.head?_cons,Option.some.injEq,if_neg nz,Postfix.packed,dst]
+    simp only [p,List.length_cons] at *
+    omega
+  have bounds := Broad.pack dst bytes.length (by unfold dst; omega)
+  dsimp only at bounds
+  simp only [view,word,bounds.2.2.1,bounds.2.2.2,storeLength]
+  rw [if_neg (by unfold dst; omega),if_pos (by simp only [and_true]; unfold dst; omega)]
+  exact recoverStores _ _ _ _ (by omega) (by omega)
+
+end StepMachine

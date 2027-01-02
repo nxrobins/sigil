@@ -1,0 +1,56 @@
+namespace R5
+open Postfix
+
+/-- The challenge uses integers at each node and only its clamped result
+    as the input of a parent. -/
+def meaning : Tree → Int
+  | .leaf b => b.val
+  | .sub l r => min 255 (max 0 (2*meaning l - meaning r))
+
+theorem agrees (t : Tree) : ((evaluate t).val : Int) = meaning t := by
+  induction t with
+  | leaf => rfl
+  | sub l r il ir =>
+    simp only [evaluate,diff,meaning,← il,← ir]
+    omega
+
+/-- Reject a malformed stack even after the final debit. -/
+def finish : Flow.Result → Option Broad.Answer
+  | .complete paid [b] => some (.result paid b.val)
+  | .stopped paid => some (.stopped paid)
+  | _ => none
+
+def interpret (t : Tree) (budget : Nat) :=
+  finish (StreamTree.execute t budget)
+
+theorem final (t : Tree) (bound : depth t ≤ 16) :
+    0 ≤ meaning t ∧ meaning t ≤ 255 ∧
+    ∀ budget, interpret t budget = some (Broad.meter (meaning t) (price t 0) budget) := by
+  obtain ⟨_,_,_,_,_,_,_,_,run⟩ := StreamTree.qualified t bound
+  have eq := agrees t
+  refine ⟨by omega,by omega,?_⟩
+  intro budget
+  rw [interpret,run,Broad.meter]
+  split
+  · simp only [finish,eq]
+  · rfl
+
+def reversed : Tree → Int
+  | .leaf b => b.val
+  | .sub l r => min 255 (max 0 (2*reversed r - reversed l))
+
+def late : Tree → Int
+  | .leaf b => b.val
+  | .sub l r => max 0 (2*late l - late r)
+
+theorem counterexamples :
+    let ordered := Tree.sub (.leaf 8) (.leaf 3)
+    let nested := Tree.sub (.leaf 150) (.sub (.leaf 200) (.leaf 0))
+    meaning ordered = 13 ∧ reversed ordered = 0 ∧
+    late (.sub (.leaf 200) (.leaf 0)) = 400 ∧
+    meaning nested = 45 ∧ min 255 (late nested) = 0 := by decide +kernel
+
+end R5
+
+#print axioms R5.final
+#print axioms R5.counterexamples

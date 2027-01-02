@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "revision": 1,
+  "abi": "owned",
+  "params": [["n", 0, 256], ["lo", 0, 256], ["hi", 0, 256]],
+  "writes": ["lo", "hi"],
+  "body": ["next", "encode", ["hi"]],
+  "states": {
+    "encode": {
+      "params": ["i"],
+      "rank": ["-", "i", "lo"],
+      "invariant": ["and", ["<=", "lo", "i"], ["<=", "i", "hi"]],
+      "body": ["charge", 1,
+        ["if", ["<", ["+", "lo", 1], "i"],
+          ["let", "pos", ["+", "p", ["-", "i", 1]],
+            ["let", "current", ["load", "pos"],
+              ["let", "prev", ["load", ["-", "pos", 1]],
+                ["store", "pos", ["%", ["-", ["+", "current", 256], "prev"], 256],
+                  ["next", "encode", [["-", "i", 1]]]]]]],
+          ["slice", "p", "n"]]]
+    }
+  }
+}

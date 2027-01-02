@@ -1,0 +1,346 @@
+namespace Dispatch
+open Obs Stable Records Broad
+
+def price (s : Machine.State) : Int :=
+  match s with
+  | .start => 3001
+  | .s0 i => 3000-i
+  | .s1 i => 2000-i
+  | .s2 k _ => 1000-k
+  | .s3 i => 512-i
+  | .done _ _ => -1
+
+def Prefix (n : Int) (a : Heap) (s : Machine.State) (b : Heap) (cost : Nat) :=
+  Machine.Path n .start a s b cost ∧ Stable.Reach 3001 (price s) cost
+
+theorem Prefix.next {n a s b cost t d k} (path : Prefix n a s b cost)
+    (edge : Machine.Path n s b t d k) (ticket : Branch ⟨price s,price t,0,0,k,k,true⟩) :
+    Prefix n a t d (cost+k) :=
+  ⟨path.1.trans edge, compose path.2 (oneStep ticket)⟩
+
+def slot (n : Int) (k : Key) := 1024+n+512+2*(k.val : Int)
+def count (n : Int) (a : Heap) (k : Key) := a (slot n k) + 256*a (slot n k+1)
+def save (n : Int) (k : Key) (c : Int) : Writes := [(slot n k,c%256),(slot n k+1,c/256)]
+
+theorem saveSafe (n : Int) (k : Key) (c : Int) (lo : 0 ≤ c) (hi : c ≤ 256) :
+    Within (1024+n) (Machine.limit n) (save n k c) := by
+  simp [Within,Machine.limit,slot,save]; omega
+
+theorem saveFrame (n : Int) (a : Heap) (k : Key) (c : Int) :
+    Frame a (applyAll a (save n k c)) (slot n k) (slot n k+2) := by
+  intro i out
+  simp only [applyAll,save,write,if_neg (show i ≠ slot n k by omega),
+    if_neg (show i ≠ slot n k+1 by omega)]
+
+theorem saved (n : Int) (a : Heap) (k j : Key) (c : Int) :
+    count n (applyAll a (save n k c)) j = if k = j then c else count n a j := by
+  by_cases eq : k = j
+  · subst j
+    simp [count,save,applyAll,write,show slot n k ≠ slot n k+1 by omega]
+    omega
+  · have neq : k.val ≠ j.val := fun h => eq (Fin.ext h)
+    have f := saveFrame n a k c
+    rw [if_neg eq]
+    unfold count
+    rw [f _ (by unfold slot; omega),f _ (by unfold slot; omega)]
+
+theorem clear (n : Int) (a : Heap) (size : 0 ≤ n ∧ n ≤ 512) (i : Nat) (lim : i ≤ 16) :
+    ∃ b, Prefix n a (.s0 i) b i ∧
+      ∀ j : Int, 0 ≤ j → j < i → b (1024+n+512+j) = 0 := by
+  induction i with
+  | zero =>
+    refine ⟨a,⟨one (ws := []) rfl (by simp [Within]),oneStep Branch.path0⟩,?_⟩
+    intro j l u
+    omega
+  | succ i ih =>
+    obtain ⟨b,path,zero⟩ := ih (by omega)
+    let q := 1024+n+512+i
+    have edge : Machine.step n (.s0 i) b = some ⟨.s0 (i+1),1,[(q,0)]⟩ := by
+      simp [Machine.step,show (i : Int) < 16 by omega,q]
+    have safe : Within (1024+n) (Machine.limit n) [(q,0)] := by
+      simp [Within,q,Machine.limit]; omega
+    rw [Int.natCast_succ]
+    refine ⟨_,path.next (one edge safe) (by apply Branch.path2 n i <;> omega),?_⟩
+    intro j l u
+    by_cases eq : j = i
+    · simp [applyAll,write,q,eq]
+    · simp only [applyAll,write,if_neg (show 1024+n+512+j ≠ q by dsimp [q]; omega)]
+      exact zero _ l (by omega)
+
+theorem tally (n : Int) (a : Heap) (size : 0 ≤ n ∧ n ≤ 512) (xs : List Row)
+    (space : width xs ≤ n) (input : Rows a 1024 xs) :
+    ∃ b, Prefix n a (.s1 (width xs)) b (17+2*xs.length) ∧
+      ∀ k, count n b k = (groupRows xs k).length := by
+  induction xs using snoc with
+  | nil =>
+    obtain ⟨b,path,zero⟩ := clear n a size 16 (by omega)
+    have leave : Machine.Path n (.s0 16) b (.s1 0) b 1 :=
+      one (ws := []) (by simp [Machine.step]) (by simp [Within])
+    refine ⟨b,path.next leave (by apply Branch.path1 n 16 <;> omega),?_⟩
+    intro k
+    have lo : b (slot n k) = 0 := zero _ (by omega) (by omega)
+    have hi : b (slot n k+1) = 0 := by
+      rw [slot,Int.add_assoc (1024+n+512)]
+      apply zero <;> omega
+    simp [count,lo,hi,groupRows,bucket]
+  | append_singleton xs x ih =>
+    rw [width_append,width_single] at space ⊢
+    obtain ⟨b,path,stored⟩ := ih (by omega) (join.mp input).1
+    have hk := (current path.1 (by omega) input).1
+    let k := rank x.1
+    let c : Int := (groupRows xs k).length
+    have cap : 0 ≤ c ∧ c < 256 := by
+      have bound : (groupRows xs k).length ≤ xs.length := List.length_filter_le _ _
+      unfold width at space
+      dsimp [c]; omega
+    have high : ((c+1)/256)%256 = (c+1)/256 := Int.emod_eq_of_lt (by omega) (by omega)
+    have old : count n b k = c := stored _
+    unfold count slot at old
+    have projectKey : (if key x < 4 then 6-2*key x else 2*key x-7) = k.val := arithmetic _
+    have edge : Machine.step n (.s1 (width xs)) b =
+        some ⟨.s1 (width xs+2),2,save n k (c+1)⟩ := by
+      by_cases test : key x < 4
+      · rw [if_pos test] at projectKey
+        simp only [Machine.step,if_pos (show width xs+1 < n by omega),hk,if_pos test,
+          projectKey,old,high]
+        rfl
+      · rw [if_neg test] at projectKey
+        simp only [Machine.step,if_pos (show width xs+1 < n by omega),hk,if_neg test,
+          projectKey,old,high]
+        rfl
+    have ticket : Branch ⟨price (.s1 (width xs)),price (.s1 (width xs+2)),0,0,2,2,true⟩ := by
+      have := nonneg xs
+      have := bounds x
+      by_cases test : key x%8 < 4
+      · apply Branch.path6 n (width xs) (key x) <;> omega
+      · apply Branch.path5 n (width xs) (key x) <;> omega
+    rw [List.length_append,List.length_singleton,show 17+2*(xs.length+1) = 17+2*xs.length+2 by omega]
+    refine ⟨_,path.next (one edge (saveSafe _ _ _ (by omega) (by omega))) ticket,?_⟩
+    intro j
+    rw [saved,growth]
+    by_cases h : rank x.1 = j
+    · subst j
+      simp [k,c]
+    · simp [k,h,stored]
+
+theorem positions (a : Heap) (xs : List Row) (lim : xs.length ≤ 256)
+    (input : Rows a 1024 xs) (m : Nat) (cap : m ≤ 8) :
+    let n := width xs
+    ∃ b, Prefix n a (.s2 m (first xs m)) b (18+2*xs.length+m) ∧
+      ∀ j, count n b j = if j.val < m then first xs j.val else ((groupRows xs j).length : Int) := by
+  let n := width xs
+  have size : 0 ≤ n ∧ n ≤ 512 := by dsimp [n,width]; omega
+  induction m with
+  | zero =>
+    obtain ⟨b,path,stored⟩ := tally n a size xs (Int.le_refl _) input
+    have enter : Machine.Path n (.s1 n) b (.s2 0 0) b 1 :=
+      one (ws := []) (by simp [Machine.step]; omega) (by simp [Within])
+    rw [show 18+2*xs.length+0 = 17+2*xs.length+1 by omega]
+    exact ⟨b,path.next enter (by apply Branch.path3 n n <;> omega),fun j => by simp; exact stored j⟩
+  | succ m ih =>
+    obtain ⟨b,path,stored⟩ := ih (by omega)
+    let k : Key := ⟨m,by omega⟩
+    let t := first xs m
+    have range : 0 ≤ t ∧ t ≤ 256 := by
+      have bound := monotone xs (i := m) (j := 8) (by omega) (by omega)
+      rw [endFirst] at bound
+      exact ⟨by dsimp [t,first]; omega,by dsimp [t]; omega⟩
+    have valid : t ≤ 65535*(m : Int) := by
+      by_cases z : m = 0
+      · simp [t,z,first,start]
+      · omega
+    have old : count n b k = (groupRows xs k).length := by
+      rw [stored,if_neg (show ¬ k.val < m by dsimp [k]; omega)]
+    have eq : first xs (m+1) = t+(groupRows xs k).length := nextFirst xs k
+    have high : (t/256)%256 = t/256 := Int.emod_eq_of_lt (by omega) (by omega)
+    have edge : Machine.step n (.s2 m t) b =
+        some ⟨.s2 (m+1) (first xs (m+1)),1,save n k t⟩ := by
+      unfold count slot at old
+      change b (1024+n+512+2*m) + 256*b (1024+n+512+2*m+1) = _ at old
+      simp only [Machine.step,if_pos (show (m : Int) < 8 by omega),old,high,eq]
+      rfl
+    dsimp only
+    rw [Int.natCast_succ,← Nat.add_assoc]
+    refine ⟨_,path.next (one edge (saveSafe _ _ _ range.1 range.2))
+      (by apply Branch.path9 n m t <;> omega),?_⟩
+    intro j
+    rw [saved,stored]
+    by_cases same : k = j
+    · subst j
+      simp [t,k]
+    · have ne : m ≠ j.val := fun h => same (Fin.ext h)
+      rw [if_neg same]
+      split <;> split <;> first | rfl | omega
+
+def base (xs : List Row) (k : Key) := 1024+width xs+2*first xs k.val
+def cursor (xs ys : List Row) (k : Key) := first xs k.val + (groupRows ys k).length
+def Filled (xs ys : List Row) (a : Heap) :=
+  ∀ j, count (width xs) a j = cursor xs ys j ∧ Rows a (base xs j) (groupRows ys j)
+
+theorem ordered (xs : List Row) {j k : Key} (prior : j.val < k.val) :
+    first xs j.val + (groupRows xs j).length ≤ first xs k.val := by
+  rw [← nextFirst]
+  apply monotone <;> omega
+
+theorem fits (xs ys : List Row) (zs : List Row) (whole : xs = ys ++ zs) (j : Key) :
+    (groupRows ys j).length ≤ (groupRows xs j).length := by
+  simp [whole,groupRows,bucket,List.filter_append]
+
+theorem place (xs ys : List Row) (a : Heap) (lim : xs.length ≤ 256)
+    (x : Row) (zs : List Row) (whole : xs = (ys ++ [x]) ++ zs) (filled : Filled xs ys a) :
+    let k := rank x.1
+    let n := width xs
+    let c := cursor xs ys k
+    let q := 1024+n+2*c
+    0 ≤ c ∧ c < 256 ∧ Within (1024+n) (Machine.limit n) (pair q x ++ save n k (c+1)) ∧
+      Filled xs (ys ++ [x]) (applyAll a (pair q x ++ save n k (c+1))) := by
+  let k := rank x.1
+  let n := width xs
+  let c := cursor xs ys k
+  let q := 1024+n+2*c
+  let b := applyAll a (pair q x)
+  let d := applyAll b (save n k (c+1))
+  have more : (groupRows ys k).length < (groupRows xs k).length := by
+    have h := fits _ _ _ whole k
+    rw [growth,if_pos (show rank x.1 = k by rfl),List.length_append,List.length_singleton] at h
+    omega
+  have range : 0 ≤ c ∧ c < 256 := by
+    have r := inRange xs k
+    dsimp [c,cursor]; omega
+  have dest : 1024+n ≤ q ∧ q+1 < 1024+n+512 := by dsimp [q]; omega
+  have f : Frame a b q (q+2) := outside (safe _ (by omega) (by omega)) _
+  have g : Frame b d (slot n k) (slot n k+2) := saveFrame _ _ _ _
+  refine ⟨range.1,range.2,?_,?_⟩
+  · intro w hw
+    rcases List.mem_append.mp hw with mem | mem
+    · exact safe (lo := 1024+n) (hi := Machine.limit n) x dest.1
+        (by dsimp [Machine.limit]; omega) w mem
+    · exact saveSafe n k (c+1) (by omega) (by omega) w mem
+  · change Filled xs (ys ++ [x]) d
+    intro j
+    have before : count n b j = count n a j := by
+      unfold count
+      rw [f _ (.inr (by unfold slot; omega)),f _ (.inr (by unfold slot; omega))]
+    have bound := fits _ _ _ whole j
+    have r := inRange xs j
+    constructor
+    · unfold d
+      rw [saved,before,(filled j).1]
+      unfold cursor
+      rw [growth]
+      by_cases eq : k = j
+      · subst j
+        simp [c,cursor,k]; omega
+      · have ne : rank x.1 ≠ j := eq
+        rw [if_neg eq,if_neg ne]
+    · refine keep (a := b) ?_ ?_
+      · rw [growth]
+        by_cases eq : rank x.1 = j
+        · rw [if_pos eq]
+          have addr : q = base xs j+width (groupRows ys j) := by
+            dsimp [q,n,c,cursor,base,width,k]; rw [eq]; omega
+          unfold b
+          rw [addr]
+          exact placed _ _ _ _ (filled j).2
+        · rw [if_neg eq]
+          have len := fits xs ys ([x] ++ zs) (by rw [whole,List.append_assoc]) j
+          have ne : k.val ≠ j.val := fun h => eq (Fin.ext h)
+          apply keep (filled j).2
+          intro i l u
+          apply f
+          dsimp [base,width] at l u
+          by_cases prior : j.val < k.val
+          · have ord := ordered xs prior
+            dsimp [q,c,cursor,n,width]; omega
+          · have ord := ordered xs (j := k) (k := j) (by omega)
+            dsimp [q,c,cursor,n,width]; omega
+      · intro i _ u
+        apply g
+        dsimp [base,width] at u
+        dsimp [slot,n,width]
+        omega
+
+theorem scatterRows (a : Heap) (xs : List Row) (lim : xs.length ≤ 256)
+    (input : Rows a 1024 xs) (ys zs : List Row) (whole : xs = ys ++ zs) :
+    let n := width xs
+    ∃ b, Prefix n a (.s3 (width ys)) b (27+2*xs.length+2*ys.length) ∧ Filled xs ys b := by
+  let n := width xs
+  have size : 0 ≤ n ∧ n ≤ 512 := by dsimp [n,width]; omega
+  induction ys using snoc generalizing zs with
+  | nil =>
+    obtain ⟨b,path,stored⟩ := positions a xs lim input 8 (by omega)
+    rw [endFirst] at path
+    have leave : Machine.Path n (.s2 8 xs.length) b (.s3 0) b 1 :=
+      one (ws := []) (by simp [Machine.step]) (by simp [Within])
+    have next := path.next leave (by apply Branch.path8 n 8 xs.length <;> omega)
+    rw [show 18+2*xs.length+8+1 = 27+2*xs.length by omega] at next
+    refine ⟨b,next,?_⟩
+    intro j
+    rw [stored,if_pos j.isLt]
+    exact ⟨by simp [cursor,groupRows,bucket],by trivial⟩
+  | append_singleton ys x ih =>
+    obtain ⟨b,path,filled⟩ := ih ([x] ++ zs) (by rw [whole,List.append_assoc])
+    have room : width ys+1 < n := by
+      have := nonneg zs
+      dsimp [n]
+      rw [whole,width_append,width_append,width_single]
+      omega
+    have partialInput : Rows a 1024 (ys ++ [x]) := (join.mp (whole ▸ input : Rows a 1024 ((ys ++ [x]) ++ zs))).1
+    obtain ⟨hk,hv⟩ := current path.1 room partialInput
+    let k := rank x.1
+    let c := cursor xs ys k
+    let q := 1024+n+2*c
+    obtain ⟨lo,hi,ok,new⟩ := place xs ys b lim x zs whole filled
+    change 0 ≤ c at lo
+    change c < 256 at hi
+    have old : count n b k = c := (filled k).1
+    unfold count slot at old
+    have projectKey : (if key x < 4 then 6-2*key x else 2*key x-7) = k.val := arithmetic _
+    have neq : 1024+(width ys+1) ≠ 1024+n+2*c := by omega
+    have edge : Machine.step n (.s3 (width ys)) b =
+        some ⟨.s3 (width ys+2),2,pair q x ++ save n k (c+1)⟩ := by
+      by_cases test : key x < 4
+      · rw [if_pos test] at projectKey
+        simp only [Machine.step,if_pos room,hk,if_pos test,projectKey,old,if_pos hi,write,if_neg neq,hv]
+        rfl
+      · rw [if_neg test] at projectKey
+        simp only [Machine.step,if_pos room,hk,if_neg test,projectKey,old,if_pos hi,write,if_neg neq,hv]
+        rfl
+    have ticket : Branch ⟨price (.s3 (width ys)),price (.s3 (width ys+2)),0,0,2,2,true⟩ := by
+      have := nonneg ys
+      have := bounds x
+      by_cases test : key x%8 < 4
+      · apply Branch.path19 n (width ys) (key x) c 0 <;> omega
+      · apply Branch.path13 n (width ys) (key x) c 0 <;> omega
+    rw [width_append,width_single,List.length_append,List.length_singleton,
+      show 27+2*xs.length+2*(ys.length+1) = 27+2*xs.length+2*ys.length+2 by omega]
+    exact ⟨_,path.next (one edge ok) ticket,new⟩
+
+theorem outputRows (xs : List Row) (b : Heap) (all : Filled xs xs b) (k : Nat) (cap : k ≤ 8) :
+    Rows b (1024+width xs) (served xs k) := by
+  induction k with
+  | zero => trivial
+  | succ k ih =>
+    let j : Key := ⟨k,by omega⟩
+    rw [step xs j,join,widthFirst]
+    exact ⟨ih (by omega),(all j).2⟩
+
+theorem histogram (xs : List Row) (lim : xs.length ≤ 256) :
+    Correct xs 3001 (4*xs.length+28) := by
+  apply conclude lim (by dsimp [Machine.limit,width]; omega)
+  intro a input
+  let n := width xs
+  have size : 0 ≤ n ∧ n ≤ 512 := by dsimp [n,width]; omega
+  obtain ⟨b,path,all⟩ := scatterRows a xs lim input xs [] (by simp)
+  have content := outputRows xs b all 8 (by omega)
+  rw [complete] at content
+  have endRun : Machine.Path n (.s3 n) b (.done (1024+n) n) b 1 :=
+    one (ws := []) (by simp [Machine.step]; omega) (by simp [Within])
+  have edge : Branch ⟨price (.s3 n),-1,answer n,answer n,1,1,false⟩ := by
+    apply Branch.path10 n n <;> omega
+  have bill := path.2 _ 1 (Run.done edge rfl)
+  have result := path.1.trans endRun
+  rw [show 27+2*xs.length+2*xs.length+1 = 4*xs.length+28 by omega] at bill result
+  exact ⟨⟨linked,bill,fun _ => rfl⟩,b,result,content⟩
+#print axioms histogram
+end Dispatch

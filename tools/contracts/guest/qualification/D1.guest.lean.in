@@ -1,0 +1,26 @@
+namespace Contracts.Guest
+
+theorem all_budget_suffix (m : Memory) (p : Int) (xs : List UInt8)
+    (hl : limits fn8 p xs.length 0) (hx : reads m p 0 xs) (b : Nat) :
+    let r := meaning reference false xs.length 0 0 0 true xs
+    let v := (packedAnswer fn8 p xs.length r).result
+    let ys := xs.dropWhile (fun x => x.toNat == 0)
+    meter (invoke fn8 m p xs.length) b = expected ⟨v, r.debits⟩ b ∧
+      r.debits.length = xs.length - ys.length + 1 ∧ r.debits.length ≤ xs.length + 1 ∧
+      v % 4294967296 = (ys.length : Int) ∧ reads m (v / 4294967296) 0 ys := by
+  have ⟨c, o⟩ := guest.2
+  have model := c m p 0 xs hl (by simp [fn8]) (by simpa [fn8, off] using hx) b
+  have paid := suffix_reference xs
+  have selected := o rfl m p 0 xs hl (by simpa [fn8, off] using hx)
+  refine ⟨?_, ?_, paid.2.2, ?_⟩
+  · have bits : off fn8.keyed = 0 := rfl
+    rw [bits, Int.add_zero] at model
+    exact model
+  · rw [← paid.1, List.length_drop]
+    have ha := paid.2.1
+    have hb := paid.2.2
+    omega
+  · rw [← paid.1]
+    exact selected.2.2.2
+#print axioms all_budget_suffix
+end Contracts.Guest

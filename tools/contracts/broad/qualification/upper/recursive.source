@@ -1,0 +1,24 @@
+module indexer;
+
+pub fn middle(size: i64) -> i64 {
+    return size / 2;
+}
+
+module bounds;
+use upper::indexer;
+
+fn query(key: i64, a: i64, b: i64, c: i64, size: i64) -> i64 {
+    let mid = indexer::middle(size);
+    if mid == 0 {
+        if a <= key { return 1; }
+        return 0;
+    }
+    if b <= key {
+        return mid + 1 + query(key, c, c, c, mid);
+    }
+    return query(key, a, a, a, mid);
+}
+
+pub fn upper(key: i64, a: i64, b: i64, c: i64) -> i64 {
+    return query(key, a, b, c, 3);
+}

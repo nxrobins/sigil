@@ -1,0 +1,53 @@
+namespace R5
+open Postfix
+
+/-- A complete tree with 65,536 leaves, including every possible byte.
+    The left half is uniform, the right cycles through 0..255 after a
+    leading 237. The root combines the two halves in order. -/
+def full : Nat → Nat → Tree
+  | 0, i =>
+    if i < 32768 then .leaf 150 else
+    if i = 32768 then .leaf 237 else .leaf ⟨i%256,by omega⟩
+  | n+1, i => .sub (full n (2*i)) (full n (2*i+1))
+
+def largest (budget : Nat) : IO Unit := do
+  let tree := full 16 0
+  let result := interpret tree budget
+  let bytes := (StreamTree.wire tree).length
+  let calls := (program true tree).length
+  IO.println s!"{bytes} {calls} {price tree 0} {meaning tree}"
+  match result with
+  | some (.result paid v) => IO.println s!"result {paid} {v}"
+  | some (.stopped paid) => IO.println s!"stopped {paid}"
+  | none => throw (IO.userError "largest")
+
+def skew : Nat → Tree
+  | 0 => .leaf 255
+  | n+1 => .sub (.leaf 150) (skew n)
+
+def examples : List (Tree × Int) := [
+  (.leaf 255,255),(.sub (.leaf 8) (.leaf 3),13),
+  (.sub (.sub (.leaf 1) (.leaf 9)) (.leaf 1),0),
+  (.sub (.leaf 150) (.sub (.leaf 200) (.leaf 0)),45),
+  (.sub (.leaf 5) (.sub (.leaf 2) (.leaf 9)),10),
+  (.sub (.leaf 255) (.leaf 0),255),(skew 16,255)]
+
+def controls : IO Unit := do
+  for (tree,expected) in examples do
+    let price := price tree 0
+    for budget in [:price+2] do
+      match interpret tree budget with
+      | some (.result paid v) =>
+        unless price ≤ budget && paid == price && v == expected do
+          throw (IO.userError "answer")
+      | some (.stopped paid) =>
+        unless budget < price && paid == budget do throw (IO.userError "payment")
+      | none => throw (IO.userError "invalid example")
+  unless (interpret (skew 17) 999).isNone do throw (IO.userError "depth")
+  unless (finish (.complete 1 [])).isNone && (finish (.complete 2 [0,1])).isNone do
+    throw (IO.userError "finalization")
+  IO.println "controls passed"
+
+#eval controls
+
+end R5

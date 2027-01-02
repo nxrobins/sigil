@@ -1,0 +1,84 @@
+namespace InPlace
+open Broad
+
+def shifted (m : Memory) (i hi : Int) (saved : UInt8) : Memory :=
+  fun x => if i+1024 ≤ x ∧ x < hi+1024 then
+    if x+1 < hi+1024 then m (x+1) else saved
+  else m x
+
+theorem advance (m : Memory) (i hi : Int) (saved : UInt8) (h : i+1 < hi) :
+    shifted (store m (i+1024) (m (i+1025))) (i+1) hi saved = shifted m i hi saved := by
+  funext x
+  simp only [shifted,store]
+  by_cases a : x = i+1024
+  · subst x
+    rw [if_neg (by omega),if_pos rfl,if_pos (by omega),if_pos (by omega)]
+    congr 1
+    omega
+  · by_cases b : i+1024 ≤ x ∧ x < hi+1024
+    · rw [if_pos (by omega),if_pos b,if_neg (show x+1 ≠ i+1024 by omega)]
+    · rw [if_neg (by omega),if_neg a,if_neg b]
+
+theorem suffix (m : Memory) (n lo hi i : Int) (saved : UInt8)
+    (dom : 0 ≤ lo ∧ lo ≤ i ∧ i < hi ∧ hi ≤ n ∧ n ≤ 256) :
+    Visit Move [1024,n,lo,hi] (lo+1024) (hi+1024)
+      [18,i,saved.toNat] m (hi-i) (n+4398046511104)
+      (hi-i).toNat (shifted m i hi saved) := by
+  have hb := saved.toNat_lt
+  by_cases h : i+1 < hi
+  · have rb := (m (i+1025)).toNat_lt
+    have e := Move.path3 m n lo hi i saved.toNat (m (i+1025)).toNat
+    repeat' specialize e (by omega)
+    have next := suffix (store m (i+1024) (m (i+1025))) n lo hi (i+1) saved (by omega)
+    rw [advance _ _ _ _ h] at next
+    rw [show (hi-i).toNat = (1:Int).toNat + (hi-(i+1)).toNat by omega]
+    refine Visit.more e rfl ?_
+    simpa [commitEdits] using next
+  · have e := Move.path2 m n lo hi i saved.toNat
+    repeat' specialize e (by omega)
+    have last := Visit.stop e rfl
+    have fin : shifted m i hi saved = store m (hi+1023) saved := by
+      funext x
+      simp only [shifted,store]
+      split <;> split <;> first | rfl | omega | split <;> first | rfl | omega
+    rw [fin,show (hi-i).toNat = 1 by omega]
+    simpa [commitEdits] using last
+termination_by (hi-i).toNat
+decreasing_by omega
+
+theorem rotation (m : Memory) (n lo hi : Int)
+    (dom : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ n ∧ n ≤ 256) :
+    let out := shifted m lo hi (m (lo+1024))
+    let price := (hi-lo).toNat
+    let ptrLen := n+4398046511104
+    (∃ r, Visit Move [1024,n,lo,hi] (lo+1024) (hi+1024) [] m r ptrLen price out ∧
+      Run Branch r ptrLen ptrLen price price) ∧
+    Frame m out (lo+1024) (hi+1024) ∧ (hi ≤ lo+1 → out = m) ∧
+    ∀ b partialOut, Prefix Move [1024,n,lo,hi] (lo+1024) (hi+1024) [] m b partialOut →
+      Frame m partialOut (lo+1024) (hi+1024) := by
+  dsimp only
+  have narrow : hi ≤ lo+1 → shifted m lo hi (m (lo+1024)) = m := by
+    intro h
+    funext x
+    unfold shifted
+    split
+    · rw [if_neg (by omega),show x = lo+1024 by omega]
+    · rfl
+  have seen : ∃ r, Visit Move [1024,n,lo,hi] (lo+1024) (hi+1024) [] m r
+      (n+4398046511104) (hi-lo).toNat (shifted m lo hi (m (lo+1024))) := by
+    by_cases h : lo < hi
+    · have e := Move.path0 m n lo hi (m (lo+1024)).toNat
+      have hb := (m (lo+1024)).toNat_lt
+      repeat' specialize e (by omega)
+      have run := suffix m n lo hi lo (m (lo+1024)) (by omega)
+      exact ⟨_,by simpa [commitEdits] using Visit.more e rfl run⟩
+    · have e := Move.path1 m n lo hi
+      repeat' specialize e (by omega)
+      rw [narrow (by omega),show (hi-lo).toNat = 0 by omega]
+      exact ⟨_, Visit.stop e rfl⟩
+  obtain ⟨r,run⟩ := seen
+  obtain ⟨fr,cost⟩ := visit_correct safe run
+  exact ⟨⟨r,run,cost⟩,fr,narrow,fun _ _ p => prefix_frame safe p⟩
+
+#print axioms rotation
+end InPlace

@@ -1,0 +1,40 @@
+import FamilyContract
+import Guest
+
+namespace Family.Recursion
+open RecursiveWasm
+open RecursiveCalls (cost payload)
+open Codec (Bytes Byte)
+
+def runs (xs : Bytes) (b _ : Nat) (ys : Bytes) :=
+  ∃ n, researchOutput observed parityGuest xs b n = some ys
+
+theorem parity (xs : Bytes) (hx : xs.length ≤ 4096) :
+    Exact (cost xs) 0 (payload xs) (runs xs) ∧
+    ∀ b n, let run := evaluate fromAIR xs b n
+           run.1 ≠ .trap ∧ balance run.1 + spent run.2 = b ∧
+           (time xs b ≤ n → spent run.2 = min b (cost xs)) := by
+  refine ⟨?_,fun b n => ?_⟩
+  · have ⟨same,code,_⟩ := selection_iff.mp matched_image
+    intro b m y
+    constructor
+    · rintro ⟨n,hit⟩
+      rw [visibility] at hit
+      split at hit
+      · rename_i h
+        exact ⟨h.2.2.2.2,Nat.zero_le _,(Option.some.inj hit).symm⟩
+      exact nomatch hit
+    · rintro ⟨paid,_,rfl⟩
+      exact ⟨time xs b, by rw [visibility,if_pos ⟨same,code,hx,Nat.le_refl _,paid⟩]⟩
+  · have ok := exact_guest.safety xs hx b n
+    exact ⟨ok.1,ok.2.2.1,exact_guest.total xs hx b n⟩
+
+theorem unpaid (x : Byte) (xs : Bytes) (hx : (x::xs).length ≤ 4096)
+    (b : Nat) (low : b ≤ x.val) :
+    (∀ ys, ¬runs (x::xs) b 0 ys) ∧
+    ∃ r f, (evaluate fromAIR (x::xs) b (21+18*b)).1 = .exhausted r f ∧
+      r.length = b ∧ upcoming f = some (b%2,x.val-b) :=
+  ⟨fun ys => (parity _ hx).1.checks.short b 0 ys (Or.inl (Nat.lt_succ_of_le low)),
+    exact_guest.refusal x xs hx b low⟩
+
+end Family.Recursion

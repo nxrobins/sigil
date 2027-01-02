@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "entry": "maximum",
+  "kind": "scalar",
+  "params": [
+    "x",
+    "y"
+  ],
+  "helpers": [
+    {
+      "name": "pick",
+      "params": [
+        "l",
+        "r"
+      ],
+      "requires": [
+        "<=",
+        "l",
+        "r"
+      ],
+      "body": "r"
+    }
+  ],
+  "body": [
+    "if",
+    [
+      "<=",
+      "x",
+      "y"
+    ],
+    [
+      "call",
+      "pick",
+      "x",
+      "y"
+    ],
+    "x"
+  ]
+}

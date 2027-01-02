@@ -1,0 +1,13 @@
+namespace Chunk
+theorem iterative : Qualified 3 := by
+  apply compose
+  intro key a b c hk ha hb hc
+  by_cases t : b ≤ key
+  · by_cases u : c ≤ key
+    · simpa [result,t,u] using Broad.Run.done (Broad.Branch.path0 key a b c hk ha hb hc t u) rfl
+    · simpa [result,t,u] using Broad.Run.done (Broad.Branch.path1 key a b c hk ha hb hc t u) rfl
+  · by_cases s : a ≤ key
+    · simpa [result,t,s] using Broad.Run.done (Broad.Branch.path2 key a b c hk ha hb hc t s) rfl
+    · simpa [result,t,s] using Broad.Run.done (Broad.Branch.path3 key a b c hk ha hb hc t s) rfl
+#print axioms iterative
+end Chunk

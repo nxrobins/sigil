@@ -1,0 +1,108 @@
+/- Reviewed developer lemma appended to the regenerated driver statement only.
+   The machine and JSON elaborator remain conditional as in the Stage E verifier. -/
+namespace Rotation
+open Broad
+
+/-- Assign from left to right, reading the next cell before it can be overwritten. -/
+def forward (m : Memory) (start : Int) : Nat → Memory
+  | 0 => m
+  | k+1 =>
+    let before := forward m start k
+    store before (start + k) (before (start + k + 1))
+
+theorem prefix_view (m : Memory) (a : Int) (k : Nat) (x : Int) :
+    forward m a k x = if a ≤ x ∧ x < a + k then m (x + 1) else m x := by
+  induction k generalizing x with
+  | zero => rw [forward, if_neg (by omega)]
+  | succ k ih =>
+    simp only [forward, store]
+    have prev := ih (a+k+1)
+    rw [if_neg (by omega)] at prev
+    by_cases h : x = a + k
+    · subst x
+      rw [if_pos rfl, if_pos (by omega)]
+      exact prev
+    · rw [if_neg h, ih]
+      split <;> split <;> first | rfl | omega
+
+def rotate (m : Memory) (a b : Int) : Memory :=
+  if a < b then store (forward m a (b - 1 - a).toNat) (b - 1) (m a) else m
+
+/-- This quantifies over the actual pre-rotation buffer, independent of setup. -/
+theorem rotate_frame (m : Memory) (a b : Int) :
+    Frame m (rotate m a b) a b ∧
+    (∀ x, a ≤ x → x + 1 < b → rotate m a b x = m (x+1)) ∧
+    (a < b → rotate m a b (b-1) = m a) ∧
+    (b ≤ a + 1 → rotate m a b = m) := by
+  by_cases less : a < b
+  · unfold rotate
+    rw [if_pos less]
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · intro x hx
+      rw [store, if_neg (by omega), prefix_view, if_neg (by omega)]
+    · intro x hx hi
+      rw [store, if_neg (by omega), prefix_view, if_pos (by omega)]
+    · intro _
+      rw [store, if_pos rfl]
+    · intro small
+      funext x
+      rw [store, prefix_view]
+      split
+      · congr 1
+        omega
+      · rw [if_neg (by omega)]
+  · simp only [rotate, if_neg less]
+    exact ⟨fun _ _ => rfl, fun x hx hi => by omega, fun h => by omega, fun _ => trivial⟩
+
+def copy (m : Memory) (d : Int) (input : Int → UInt8) : Nat → Memory
+  | 0 => m
+  | k+1 => store (copy m d input k) (d + k) (input k)
+
+theorem setup (m : Memory) (d : Int) (xs : Int → UInt8) (n : Nat) (x : Int) :
+    copy m d xs n x = if d ≤ x ∧ x < d+n then xs (x-d) else m x := by
+  induction n with
+  | zero => rw [copy, if_neg (by omega)]
+  | succ n ih =>
+    simp only [copy, store]
+    by_cases h : x = d + n
+    · rw [if_pos h, if_pos (by omega)]
+      congr 1
+      omega
+    · rw [if_neg h, ih]
+      split <;> split <;> first | rfl | omega
+
+theorem driver_frame (m : Memory) (d : Int) (xs : Int → UInt8) (n : Nat)
+    (lo hi : Int) (domain : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ n ∧ n ≤ 256) :
+    let init := copy m d xs n
+    let out := rotate init (d+lo) (d+hi)
+    Frame init out (d+lo) (d+hi) ∧ Frame m out d (d+n) ∧
+    (hi ≤ lo + 1 → out = init) ∧
+    ∀ j : Int, 0 ≤ j → j < n → out (d+j) =
+      if lo ≤ j ∧ j < hi then xs (if j+1 < hi then j+1 else lo) else xs j := by
+  let init := copy m d xs n
+  have atCell (i : Int) (hn : 0 ≤ i) (h : i < n) : init (d+i) = xs i := by
+    unfold init
+    rw [setup, if_pos (by omega)]
+    congr 1
+    omega
+  obtain ⟨fr, shift, wrap, narrow⟩ := rotate_frame init (d+lo) (d+hi)
+  refine ⟨fr, ?_, fun h => narrow (by omega), ?_⟩
+  · intro x hx
+    change rotate init (d+lo) (d+hi) x = m x
+    rw [fr x (by omega)]
+    unfold init
+    rw [setup, if_neg (by omega)]
+  · intro j hj jn
+    change rotate init (d+lo) (d+hi) (d+j) = _
+    split
+    · split
+      · rw [shift _ (by omega) (by omega), Int.add_assoc]
+        exact atCell _ (by omega) (by omega)
+      · rw [show d+j = d+hi-1 by omega, wrap (by omega)]
+        exact atCell _ (by omega) (by omega)
+    · rw [fr _ (by omega)]
+      exact atCell _ hj jn
+
+#print axioms rotate_frame
+#print axioms driver_frame
+end Rotation

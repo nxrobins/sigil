@@ -1,0 +1,114 @@
+namespace Multiplicity
+open Broad
+
+abbrev lt (m : Memory) (key : Int) := fun i => decide (val m i < key)
+abbrev le (m : Memory) (key : Int) := fun i => decide (val m i ≤ key)
+
+theorem difference (m : Memory) (key : Int) (n : Nat) :
+    tally (eqKey m key) n = tally (le m key) n - tally (lt m key) n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [tally, tally, tally, ih]
+    simp only [eqKey,le,lt,decide_eq_true_eq]
+    split <;> split <;> split <;> omega
+
+theorem second (m : Memory) (n key : Int)
+    (hn : 0 ≤ n ∧ n ≤ 4096) (hk : 0 ≤ key ∧ key ≤ 255)
+    (sorted : Sorted m n) (l r : Int) (dom : 0 ≤ l ∧ l ≤ r ∧ r ≤ n)
+    (first : Int) (hf : 0 ≤ first ∧ first ≤ n)
+    (ans : Int)
+    (expected : ans = l + number (le m key) r - number (le m key) l - first) :
+    Complete m n key [57,l,r,first] (r-l) ans := by
+  by_cases nonempty : l < r
+  · let mid := l + (r-l)/2
+    have split : l ≤ mid ∧ mid < r := by
+      have := halves l r nonempty
+      unfold mid; omega
+    have byte : 0 ≤ val m mid ∧ val m mid ≤ 255 := by
+      have := (m (mid+1024)).toNat_lt
+      unfold val
+      omega
+    by_cases small : val m mid ≤ key
+    · have before := uniform (le m key) l (mid+1) true (by omega) (by
+        intro i hi hs
+        have := sorted i mid (by omega) (by omega) (by omega)
+        simp only [le,decide_eq_true_eq]
+        omega)
+      rw [if_pos rfl] at before
+      have e := Move.path7 m n key l r first (val m mid)
+      repeat' specialize e (by first | rfl | omega)
+      exact more e rfl rfl (second m n key hn hk sorted (mid+1) r (by omega) first hf ans (by omega))
+    · have after := uniform (le m key) mid r false (by omega) (by
+        intro i hi hs
+        have := sorted mid i (by omega) hi (by omega)
+        simp only [le,decide_eq_false_iff_not]
+        omega)
+      rw [if_neg (by decide)] at after
+      have e := Move.path10 m n key l r first (val m mid)
+      repeat' specialize e (by first | rfl | omega)
+      exact more e rfl rfl (second m n key hn hk sorted l mid (by omega) first hf ans (by omega))
+  · have e := Move.path6 m n key l r first
+    repeat' specialize e (by first | rfl | omega)
+    rw [show r = l by omega] at expected
+    rw [show ans = l-first by omega]
+    exact ⟨_, Visit.stop e rfl⟩
+termination_by (r-l).toNat
+decreasing_by all_goals omega
+
+theorem firstPass (m : Memory) (n key : Int)
+    (hn : 0 ≤ n ∧ n ≤ 4096) (hk : 0 ≤ key ∧ key ≤ 255)
+    (sorted : Sorted m n) (l r : Int) (dom : 0 ≤ l ∧ l ≤ r ∧ r ≤ n)
+    (ans : Int)
+    (expected : ans = number (le m key) n - (l + number (lt m key) r - number (lt m key) l)) :
+    Complete m n key [5,l,r] (r-l+(n+1)) ans := by
+  by_cases nonempty : l < r
+  · let mid := l + (r-l)/2
+    have split : l ≤ mid ∧ mid < r := by
+      have := halves l r nonempty
+      unfold mid; omega
+    have byte : 0 ≤ val m mid ∧ val m mid ≤ 255 := by
+      have := (m (mid+1024)).toNat_lt
+      unfold val
+      omega
+    by_cases small : val m mid < key
+    · have before := uniform (lt m key) l (mid+1) true (by omega) (by
+        intro i hi hs
+        have := sorted i mid (by omega) (by omega) (by omega)
+        simp only [lt,decide_eq_true_eq]
+        omega)
+      rw [if_pos rfl] at before
+      have e := Move.path2 m n key l r (val m mid)
+      repeat' specialize e (by first | rfl | omega)
+      exact more e rfl rfl (firstPass m n key hn hk sorted (mid+1) r (by omega) ans (by omega))
+    · have after := uniform (lt m key) mid r false (by omega) (by
+        intro i hi hs
+        have := sorted mid i (by omega) hi (by omega)
+        simp only [lt,decide_eq_false_iff_not]
+        omega)
+      rw [if_neg (by decide)] at after
+      have e := Move.path5 m n key l r (val m mid)
+      repeat' specialize e (by first | rfl | omega)
+      exact more e rfl rfl (firstPass m n key hn hk sorted l mid (by omega) ans (by omega))
+  · have e := Move.path1 m n key l r
+    repeat' specialize e (by first | rfl | omega)
+    rw [show r = l by omega] at expected
+    have empty : number (le m key) 0 = 0 := rfl
+    have next := second m n key hn hk sorted 0 n (by omega) l (by omega) ans (by omega)
+    rw [Int.sub_zero] at next
+    exact more e rfl rfl next
+termination_by (r-l).toNat
+decreasing_by all_goals omega
+
+theorem iterative : Contract := by
+  intro m n key hn hk sorted
+  have e := Move.path0 m n key hn hk (by omega)
+  have diff : count m key n = number (le m key) n - number (lt m key) n :=
+    difference m key n.toNat
+  have empty : number (lt m key) 0 = 0 := rfl
+  have run := firstPass m n key hn hk sorted 0 n (by omega) (count m key n) (by omega)
+  rw [Int.sub_zero] at run
+  exact conclude m n key _ hn (more e rfl rfl run)
+
+#print axioms iterative
+end Multiplicity

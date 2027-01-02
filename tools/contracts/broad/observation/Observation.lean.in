@@ -1,0 +1,159 @@
+namespace Obs
+
+abbrev Heap := Int → Int
+def Bytes (h : Heap) := ∀ p, 0 ≤ h p ∧ h p < 256
+def write (h : Heap) (p v : Int) : Heap := fun i => if i = p then v else h i
+def Frame (a b : Heap) (lo hi : Int) := ∀ i, i < lo ∨ hi ≤ i → b i = a i
+
+theorem Frame.trans {a b d lo hi} (f : Frame a b lo hi) (g : Frame b d lo hi) :
+    Frame a d lo hi := fun i hx => (g i hx).trans (f i hx)
+
+/-- The entire initialized public window, including both endpoints when nonempty. -/
+def Holds (h : Heap) (p : Int) : List Int → Prop
+  | [] => True
+  | x :: xs => h p = x ∧ Holds h (p+1) xs
+
+def read (h : Heap) (p : Int) : Nat → List Int
+  | 0 => []
+  | n+1 => h p :: read h (p+1) n
+
+theorem Holds.read_eq {a : Heap} {p : Int} {xs : List Int} (h : Holds a p xs) :
+    read a p xs.length = xs := by
+  induction xs generalizing p with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [List.length_cons,read,h.1,ih h.2]
+
+theorem append (h : Heap) (p : Int) (xs ys : List Int) :
+    Holds h p (xs ++ ys) ↔ Holds h p xs ∧ Holds h (p+xs.length) ys := by
+  induction xs generalizing p with
+  | nil => simp [Holds]
+  | cons x xs ih =>
+    simp only [List.cons_append,Holds,ih,List.length_cons,Int.natCast_succ,and_assoc]
+    rw [show p+1+xs.length = p+(↑xs.length+1) by omega]
+
+theorem Holds.keep {a b : Heap} {p : Int} {xs : List Int} (h : Holds a p xs)
+    (same : ∀ i, p ≤ i → i < p+xs.length → b i = a i) : Holds b p xs := by
+  induction xs generalizing p with
+  | nil => trivial
+  | cons x xs ih =>
+    simp only [List.length_cons,Int.natCast_succ] at same
+    exact ⟨(same p (by omega) (by omega)).trans h.1,
+      ih h.2 (fun i l u => same i (by omega) (by omega))⟩
+
+abbrev Writes := List (Int × Int)
+def applyAll (h : Heap) : Writes → Heap
+  | [] => h
+  | (p,v) :: ws => applyAll (write h p v) ws
+
+def Within (lo hi : Int) (ws : Writes) :=
+  ∀ w ∈ ws, lo ≤ w.1 ∧ w.1 < hi ∧ 0 ≤ w.2 ∧ w.2 < 256
+
+theorem outside {lo hi ws} (ok : Within lo hi ws) (h : Heap) :
+    Frame h (applyAll h ws) lo hi := by
+  induction ws generalizing h with
+  | nil => exact fun _ _ => rfl
+  | cons w ws ih =>
+    rcases w with ⟨p,v⟩
+    have bound := ok (p,v) (by simp)
+    dsimp at bound
+    apply Frame.trans _ (ih (fun w hw => ok w (by simp [hw])) (write h p v))
+    intro i out
+    simp only [write, if_neg (show i ≠ p by omega)]
+
+structure Segment (S : Type) where
+  target : S
+  charge : Nat
+  stores : Writes
+
+abbrev Machine (S : Type) := S → Heap → Option (Segment S)
+variable {S : Type} {M : Machine S} {lo hi : Int} {s t u : S} {a b d : Heap}
+  {k m : Nat} {ws : Writes}
+
+/-- Each cut follows the *actual* successor with its updated heap. -/
+inductive Reach (M : Machine S) (lo hi : Int) : S → Heap → S → Heap → Nat → Prop
+  | refl {s : S} {a : Heap} : Reach M lo hi s a s a 0
+  | more {s : S} {a : Heap} {t : S} {k : Nat} {ws : Writes} {u : S} {d : Heap} {m : Nat} : M s a = some ⟨t,k,ws⟩ → Within lo hi ws →
+      Reach M lo hi t (applyAll a ws) u d m → Reach M lo hi s a u d (k+m)
+
+theorem one (edge : M s a = some ⟨t,k,ws⟩) (safe : Within lo hi ws) :
+    Reach M lo hi s a t (applyAll a ws) k := .more edge safe .refl
+
+theorem Reach.trans (ab : Reach M lo hi s a t b k) (bd : Reach M lo hi t b u d m) :
+    Reach M lo hi s a u d (k+m) := by
+  induction ab with
+  | refl => simpa using bd
+  | more e ok _ ih => rw [Nat.add_assoc]; exact .more e ok (ih bd)
+
+theorem Reach.frame (ab : Reach M lo hi s a t b k) : Frame a b lo hi := by
+  induction ab with
+  | refl => exact fun _ _ => rfl
+  | more _ ok _ ih => exact (outside ok _).trans ih
+
+/-- A segment performs every charge before its first store. Interrupted
+    segments spend the remaining budget and expose no return window. -/
+inductive Eval (M : Machine S) : S → Heap → Nat → Option S → Heap → Nat → Prop
+  | done {s a budget} : M s a = none → Eval M s a budget (some s) a 0
+  | stop {s a t k ws budget} : M s a = some ⟨t,k,ws⟩ → budget < k → Eval M s a budget none a budget
+  | more {s a t k ws d m budget result} : M s a = some ⟨t,k,ws⟩ → k ≤ budget →
+      Eval M t (applyAll a ws) (budget-k) result d m → Eval M s a budget result d (k+m)
+
+theorem Eval.unique {budget r q} (x : Eval M s a budget r b k)
+    (y : Eval M s a budget q d m) : r = q ∧ b = d ∧ k = m := by
+  induction x generalizing q d m with
+  | done e => cases y <;> simp_all
+  | stop e lt =>
+    cases y with
+    | done e' => simp_all
+    | stop => exact ⟨rfl,rfl,rfl⟩
+    | more e' le _ => rw [e] at e'; cases e'; omega
+  | more e le _ ih =>
+    cases y with
+    | done e' => simp_all
+    | stop e' lt => rw [e] at e'; cases e'; omega
+    | more e' _ h =>
+      rw [e] at e'
+      cases e'
+      obtain ⟨rfl,rfl,rfl⟩ := ih h
+      exact ⟨rfl,rfl,rfl⟩
+
+def AllBudgets (M : Machine S) (lo hi : Int) (s : S) (a : Heap) (t : S) (b : Heap) (k : Nat) :=
+  ∀ budget, if k ≤ budget then Eval M s a budget (some t) b k
+    else ∃ h, Eval M s a budget none h budget ∧ Frame a h lo hi
+
+theorem Reach.budgets (ab : Reach M lo hi s a t b k) (endState : M t b = none) :
+    AllBudgets M lo hi s a t b k := by
+  induction ab with
+  | refl => intro budget; rw [if_pos (Nat.zero_le _)]; exact .done endState
+  | @more s a t k ws u d m edge ok _ ih =>
+    intro budget
+    specialize ih endState (budget-k)
+    by_cases paid : k ≤ budget
+    · by_cases full : k+m ≤ budget
+      · rw [if_pos full]
+        rw [if_pos (show m ≤ budget-k by omega)] at ih
+        exact .more edge paid ih
+      · rw [if_neg full]
+        rw [if_neg (show ¬ m ≤ budget-k by omega)] at ih
+        obtain ⟨h,run,frame⟩ := ih
+        exact ⟨h,by simpa only [Nat.add_sub_of_le paid] using Eval.more edge paid run,
+          (outside ok _).trans frame⟩
+    · rw [if_neg (show ¬ k+m ≤ budget by omega)]
+      exact ⟨a,.stop edge (by omega),fun _ _ => rfl⟩
+
+def Output (M : Machine S) (start : S) (done : Int → Int → S)
+    (lo hi : Int) (a : Heap) (p : Int) (xs : List Int) (cost : Nat) :=
+  let t := done p xs.length
+  ∃ b, Reach M lo hi start a t b cost ∧ Holds b p xs ∧ read b p xs.length = xs ∧
+    Frame a b lo hi ∧
+    AllBudgets M lo hi start a t b cost
+
+theorem output {done : Int → Int → S} {p : Int} {xs : List Int}
+    (ab : Reach M lo hi s a (done p xs.length) b k)
+    (ended : M (done p xs.length) b = none) (h : Holds b p xs) :
+    Output M s done lo hi a p xs k :=
+  ⟨b,ab,h,h.read_eq,ab.frame,ab.budgets ended⟩
+
+#print axioms Eval.unique
+#print axioms output
+end Obs
