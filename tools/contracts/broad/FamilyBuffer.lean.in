@@ -1,0 +1,65 @@
+import FamilyContract
+import Matched
+
+namespace Family.Buffers
+open BufferCore BufferWasm
+
+def outputOf (t : Tool) (c : BufferTyped.Capture) (raw : Functional.Wasm.Bytes)
+    (xs : Array UInt8) (b _ : Nat) (ys : Array UInt8) :=
+  ∃ v n w r, modelCall t c raw expected xs b = some v ∧
+    walk n v = .halt (.returned r) w ∧ extract w r = some ys
+
+/-- An answer at any halt must be the unique packed result. A funded call
+    reaches it in bounded guest time, including the empty input case. -/
+theorem derive {t c raw} (ok : check t c raw = true)
+    (xs : Array UInt8) (hx : xs.size ≤ 4096) :
+    Exact (t.cost xs) 0 (t.answer xs) (outputOf t c raw xs) ∧
+    ∀ b n, Witness t xs b (walk n (machine t xs b)).store := by
+  have h := sound ok
+  have runs : ∀ b, Execution t xs b (machine t xs b) :=
+    h.runs _ h.parsed xs hx
+  refine ⟨?_,fun b => (runs b).prefixes⟩
+  intro b m ys
+  have launched : modelCall t c raw expected xs b = some (machine t xs b) := by
+    simp [call_exact,ok,hx]
+  constructor
+  · rintro ⟨v,n,w,r,sel,halt,answer⟩
+    rw [launched] at sel
+    cases Option.some.inj sel
+    have contract := (runs b).halts n _ w halt
+    unfold Contract at contract
+    split at contract
+    · rename_i paid
+      obtain ⟨r',same,output,_⟩ := contract
+      cases Result.returned.inj same
+      exact ⟨paid, Nat.zero_le _, Option.some.inj (answer.symm.trans output)⟩
+    cases contract.1
+  · rintro ⟨paid,_,rfl⟩
+    have endAt := (runs b).complete _ (Nat.le_refl _)
+    have contract := (runs b).halts _ _ _ endAt
+    rw [Contract, if_pos paid] at contract
+    obtain ⟨v,returned,output,_⟩ := contract
+    rw [returned] at endAt
+    exact ⟨_,_,_,_,launched,endAt,output⟩
+
+theorem reverse (xs : Array UInt8) (hx : xs.size ≤ 4096) :
+    Exact (xs.size+1) 0 (Transform.spec .backwards xs)
+      (outputOf .reverse full_reverse raw_reverse xs) :=
+  (derive checked_reverse xs hx).1
+
+theorem upper (xs : Array UInt8) (hx : xs.size ≤ 4096) :
+    Exact (xs.size+1) 0 (Transform.spec .uppercase xs)
+      (outputOf .upper full_upper raw_upper xs) :=
+  (derive checked_upper xs hx).1
+
+theorem sort (xs : Array UInt8) (hx : xs.size ≤ 4096) :
+    Exact (Counting.price xs) 0 (Counting.sorted xs) (outputOf .sort full_sort raw_sort xs) ∧
+    ∀ b m ys, outputOf .sort full_sort raw_sort xs b m ys →
+      ys.toList.Pairwise (· ≤ ·) ∧ ∀ v, ys.toList.count v = xs.toList.count v := by
+  have exactSort := (derive checked_sort xs hx).1
+  refine ⟨exactSort,?_⟩
+  intro b m ys out
+  rw [((exactSort b m ys).mp out).2.2]
+  exact complete_sort.stages.air.sorting rfl xs
+
+end Family.Buffers

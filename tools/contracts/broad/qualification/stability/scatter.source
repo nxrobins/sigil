@@ -1,0 +1,45 @@
+module priority;
+
+pub fn project(v: i64) -> i64 { return v % 8; }
+
+module tool;
+use rank::priority;
+
+pub fn tool_main(p: i64, n: i64) -> i64 ! { Alloc } {
+    let dst = alloc(8208);
+    let mut i = 0;
+    while i < 16 {
+        store8(dst + 8192 + i, 0);
+        i += 1;
+    }
+    i = 0;
+    while i + 1 < n {
+        let key = priority::project(load8(p + i));
+        let slot = dst + 8192 + 2 * key;
+        let offset = load8(slot) + 256 * load8(slot + 1);
+        if offset < 256 {
+            let at = dst + 4096 + 512 * key + 2 * offset;
+            store8(at, key);
+            store8(at + 1, load8(p + i + 1));
+            store8(slot, (offset + 1) % 256);
+            store8(slot + 1, (offset + 1) / 256);
+        }
+        i += 2;
+    }
+    let mut k = 0;
+    let mut length = 0;
+    while k < 8 {
+        let slot = dst + 8192 + 2 * k;
+        let count = load8(slot) + 256 * load8(slot + 1);
+        let mut j = 0;
+        while j < count && j < 256 {
+            let at = dst + 4096 + 512 * k + 2 * j;
+            store8(dst + length, load8(at));
+            store8(dst + length + 1, load8(at + 1));
+            length += 2;
+            j += 1;
+        }
+        k += 1;
+    }
+    return dst * 4294967296 + length;
+}

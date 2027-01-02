@@ -1,0 +1,8 @@
+namespace Dispatch
+theorem lastReversed :
+    ∀ r cost, ¬ Correct [(7,255),(7,0)] r cost := by
+  apply reject _ _ [7,0,7,255]
+  · decide +kernel
+  · decide +kernel
+#print axioms lastReversed
+end Dispatch

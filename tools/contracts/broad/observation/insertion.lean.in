@@ -1,0 +1,124 @@
+namespace Records
+open Stable Obs
+
+def shiftingState (i : Int) (x : Row) (ys : List Row) :=
+  Machine.State.s1 i (width ys) (key x) (value x)
+
+theorem shiftHeap (n i : Int) (x : Row) (ys : List Row) (a : Heap)
+    (room : i+1 < n) (space : width ys ≤ i) (start : Rows a (1024+n) ys.reverse) :
+    ∃ b, Machine.Path n (shiftingState i x ys) a (.s0 (i+2)) b (moves x ys + 1) ∧
+      Rows b (1024+n) (shift x ys).reverse ∧ Frame a b (1024+n) (1024+n+width ys+2) := by
+  let p := 1024+n
+  have insert (a : Heap) (zs : List Row) (small : width zs ≤ i) (valid : Rows a p zs.reverse)
+      (edge : Machine.step n (shiftingState i x zs) a =
+        some ⟨.s0 (i+2),1,pair (p+width zs) x⟩) :
+      ∃ b, Machine.Path n (shiftingState i x zs) a (.s0 (i+2)) b 1 ∧
+        Rows b p (x :: zs).reverse ∧ Frame a b p (p+width zs+2) := by
+    have pos := nonneg zs
+    refine ⟨_,one edge (safe _ (by dsimp [p]; omega) (by dsimp [p,Machine.limit]; omega)),?_,
+      outside (safe _ (by omega) (by omega)) _⟩
+    rw [List.reverse_cons]
+    simpa only [width_rev] using placed a p zs.reverse x valid
+  induction ys generalizing a with
+  | nil =>
+    exact insert a [] space start (by simp [Machine.step,shiftingState,pair,p])
+  | cons y ys ih =>
+    have pos := nonneg ys
+    rw [List.reverse_cons] at start
+    obtain ⟨left,last⟩ := join.mp start
+    rw [width_rev,singleton] at last
+    have addr : 1024+n+width (y::ys)-2 = p+width ys := by dsimp [p]; rw [width_cons]; omega
+    have addr' : 1024+n+width (y::ys)-1 = p+width ys+1 := by dsimp [p]; rw [width_cons]; omega
+    have more : 0 < width (y::ys) := by rw [width_cons]; omega
+    rw [moves,shift]
+    by_cases stop : y.1 ≤ x.1
+    · rw [if_pos stop,if_pos stop]
+      apply insert a _ space (by rw [List.reverse_cons]; exact start)
+      have le : key y ≤ key x := by unfold key; exact_mod_cast (show y.1.val ≤ x.1.val from stop)
+      simp only [Machine.step,shiftingState,if_pos more,addr,show a (p+width ys) = key y from last.1,
+        if_pos le]
+      rfl
+    · rw [if_neg stop,if_neg stop]
+      have gt : ¬ key y ≤ key x := by
+        unfold key
+        exact_mod_cast (show ¬ y.1.val ≤ x.1.val from stop)
+      let q := p+width (y::ys)
+      have edge : Machine.step n (shiftingState i x (y::ys)) a =
+          some ⟨shiftingState i x ys,1,pair q y⟩ := by
+        simp only [shiftingState,Machine.step,if_pos more,addr,addr',
+          show a (p+width ys) = key y from last.1,show a (p+width ys+1) = value y from last.2,
+          if_neg gt,show width (y::ys)-2 = width ys by rw [width_cons]; omega]
+        rfl
+      let a' := applyAll a (pair q y)
+      have retain : Frame a a' q (q+2) := outside (safe _ (by omega) (by omega)) _
+      have before : Rows a' (1024+n) ys.reverse := by
+        refine keep left ?_
+        rw [width_rev]
+        intro j _ u
+        apply retain
+        dsimp [q,p]
+        rw [width_cons]
+        omega
+      have short : width ys ≤ i := by rw [width_cons] at space; omega
+      obtain ⟨b,run,content,frame⟩ := ih a' short before
+      have limit : q+1 < Machine.limit n := by dsimp [q,p,Machine.limit]; omega
+      have lower : 1024+n ≤ q := by dsimp [q,p]; omega
+      rw [Nat.add_assoc]
+      refine ⟨b,(one edge (safe _ lower limit)).trans run,?_,?_⟩
+      · rw [List.reverse_cons, join,width_rev]
+        have widthEq : width (shift x ys) = width (y :: ys) := by
+          have len (zs : List Row) : (shift x zs).length = zs.length + 1 := by
+            induction zs with
+            | nil => rfl
+            | cons z zs ih' => rw [shift]; split <;> simp [ih']
+          simp [width,len]
+        rw [widthEq]
+        refine ⟨content,keep (a := a') ?_ ?_⟩
+        · rw [singleton]
+          change a' q = key y ∧ a' (q+1) = value y
+          simp [a',applyAll,pair,write]; omega
+        · intro j l _
+          exact frame j (.inr (by rw [width_cons] at l; omega))
+      · intro j out
+        exact (frame j (by rw [width_cons] at out; omega)).trans (retain j (by dsimp [q,p]; omega))
+
+theorem orderPrefix (n : Int) (a : Heap) (xs : List Row) (space : width xs ≤ n)
+    (input : Rows a 1024 xs) :
+    ∃ b, Machine.Path n .start a (.s0 (width xs)) b (fee xs.reverse) ∧
+      Rows b (1024+n) (insertion xs) := by
+  induction xs using snoc with
+  | nil => exact ⟨a,one (ws := []) rfl (by simp [Within]),by trivial⟩
+  | append_singleton xs x ih =>
+    rw [width_append,width_single] at space ⊢
+    obtain ⟨b,run,content⟩ := ih (by omega) (join.mp input).1
+    obtain ⟨hk,hv⟩ := current run (by omega) input
+    have w : width (insertRev xs) = width xs := by
+      rw [← width_rev]
+      change width (insertion xs) = _
+      rw [(agree xs).1,same]
+    have enter : Machine.Path n (.s0 (width xs)) b
+        (shiftingState (width xs) x (insertRev xs)) b 2 := by
+      apply one (ws := [])
+      · simp [Machine.step,shiftingState,w,show width xs+1 < n by omega,hk,hv]
+      · simp [Within]
+    obtain ⟨d,path,out,_⟩ := shiftHeap n (width xs) x (insertRev xs) b
+      (by omega) (by omega) content
+    rw [List.reverse_append,List.reverse_singleton,List.singleton_append,fee,List.reverse_reverse]
+    refine ⟨d,run.trans (enter.trans path),?_⟩
+    have ins : insertRev (xs ++ [x]) = shift x (insertRev xs) := by simp [insertRev]
+    rw [insertion,ins]
+    exact out
+
+theorem insertion_correct (xs : List Row) (lim : xs.length ≤ 256) :
+    Correct xs (520*(2*xs.length)+519) (fee xs.reverse+1) := by
+  apply finish lim (insertion_run xs lim).1
+  intro a input
+  obtain ⟨b,path,out⟩ := orderPrefix (width xs) a xs (Int.le_refl _) input
+  rw [(agree xs).1] at out
+  refine ⟨b,path.trans ?_,out⟩
+  apply one (ws := [])
+  · simp [Machine.step]; omega
+  · simp [Within]
+
+#print axioms insertion_correct
+end Records

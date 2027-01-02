@@ -1,0 +1,14 @@
+module segment;
+
+pub fn rotate(p: i64, n: i64, lo: i64, hi: i64) -> i64 {
+    if lo < hi {
+        let saved = load8(p + lo);
+        let mut i = lo;
+        while i + 1 < hi {
+            store8(p + i, load8(p + (i + 1)));
+            i += 1;
+        }
+        store8(p + (hi - 1), saved);
+    }
+    return p * 4294967296 + n;
+}

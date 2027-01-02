@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "revision": 1,
+  "params": [
+    [
+      "x",
+      -100,
+      100
+    ],
+    [
+      "y",
+      -100,
+      100
+    ]
+  ],
+  "abi": "scalar",
+  "states": {},
+  "body": [
+    "charge",
+    [
+      "fee",
+      "work"
+    ],
+    [
+      "return",
+      [
+        "min",
+        "x",
+        "y"
+      ]
+    ]
+  ]
+}

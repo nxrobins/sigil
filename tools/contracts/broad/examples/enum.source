@@ -1,0 +1,19 @@
+module sample;
+
+enum Pick<T> { First(T), Second(T) }
+
+fn choose<T>(left: bool, x: T, y: T) -> Pick<T> {
+    if left {
+        return Pick::First(x);
+    }
+    return Pick::Second(y);
+}
+
+pub fn smaller(x: i64, y: i64) -> i64 {
+    let result: Pick<i64> = choose(x < y, x, y);
+    match result {
+        Pick::First(a) => { return a; },
+        Pick::Second(b) => { return b; },
+    }
+    return 0;
+}

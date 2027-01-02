@@ -1,0 +1,90 @@
+namespace Intervals
+open Broad
+
+def AnswerAt (m : Memory) (n key k : Int) :=
+  0 ≤ k ∧ k ≤ n ∧ ∀ i, 0 ≤ i → i < n → (i < k ↔ (m (i+1024)).toNat ≤ key)
+
+def Sorted (m : Memory) (n : Int) :=
+  ∀ i j : Int, 0 ≤ i → i ≤ j → j < n →
+    (m (i+1024)).toNat ≤ (m (j+1024)).toNat
+
+theorem interval (m : Memory) (n key : Int)
+    (hn : 0 ≤ n ∧ n ≤ 4096) (hk : 0 ≤ key ∧ key ≤ 255)
+    (sorted : Sorted m n) (fuel : Nat) (l r : Int)
+    (dom : 0 ≤ l ∧ l ≤ r ∧ r ≤ n ∧ r-l < (2:Int)^fuel)
+    (left : ∀ i : Int, 0 ≤ i → i < l → (m (i+1024)).toNat ≤ key)
+    (right : ∀ i : Int, r ≤ i → i < n → key < (m (i+1024)).toNat) :
+    ∃ k d, AnswerAt m n key k ∧ d ≤ fuel ∧
+      Visit Move [1024,n,key] 1024 1024 [pc,l,r] m (r-l) k (2*d + exitCost.toNat) m := by
+  induction fuel using Nat.strongRecOn generalizing l r with
+  | ind fuel ih =>
+    by_cases h : l < r
+    · let mid := l + (r-l)/2
+      have span : l ≤ mid ∧ mid < r := by unfold mid; omega
+      have pos : 0 < fuel := by
+        cases fuel
+        · simp at dom; omega
+        · omega
+      have spread := dom.2.2.2
+      rw [show (2:Int)^fuel = (2:Int)^(fuel-1) * 2 by
+        rw [← Int.pow_succ, show (fuel-1).succ = fuel by omega]] at spread
+      let b : Int := (m (mid+1024)).toNat
+      have rb := (m (mid+1024)).toNat_lt
+      by_cases small : b ≤ key
+      · have lt : ∀ i : Int, 0 ≤ i → i < mid+1 → (m (i+1024)).toNat ≤ key := by
+          intro i hi hmid
+          have := sorted i mid hi (by omega) (by omega)
+          unfold b at small
+          omega
+        obtain ⟨k,d,ans,bound,run⟩ :=
+          ih (fuel-1) (by omega) (mid+1) r (by omega) lt right
+        refine ⟨k,d+1,ans,by omega,?_⟩
+        have step := Move.path2 m n key l r b
+        have e := step hn hk (by omega) (by omega) (by unfold b; omega) rfl
+        repeat' specialize e (by omega)
+        have a := Visit.more e rfl run
+        rw [show 2*(d+1)+exitCost.toNat = (2:Int).toNat + (2*d+exitCost.toNat) by omega]
+        exact a
+      · have rt : ∀ i : Int, mid ≤ i → i < n → key < (m (i+1024)).toNat := by
+          intro i hi hmid
+          have := sorted mid i (by omega) hi hmid
+          unfold b at small
+          omega
+        obtain ⟨k,d,ans,bound,run⟩ :=
+          ih (fuel-1) (by omega) l mid (by omega) left rt
+        refine ⟨k,d+1,ans,by omega,?_⟩
+        have step := Move.path5 m n key l r b
+        have e := step hn hk (by omega) (by omega) (by unfold b; omega) rfl
+        repeat' specialize e (by omega)
+        have a := Visit.more e rfl run
+        rw [show 2*(d+1)+exitCost.toNat = (2:Int).toNat + (2*d+exitCost.toNat) by omega]
+        exact a
+    · refine ⟨l,0,⟨by omega,by omega,?_⟩,by omega,?_⟩
+      · intro i hi ir
+        refine ⟨left i hi, fun small => ?_⟩
+        apply Classical.byContradiction
+        intro bad
+        have := right i (by omega) ir
+        omega
+      · have e := Move.path1 m n key l r hn hk
+        repeat' specialize e (by omega)
+        exact Visit.stop e rfl
+
+theorem all_inputs (m : Memory) (n key : Int) (hn : 0 ≤ n ∧ n ≤ 4096)
+    (hk : 0 ≤ key ∧ key ≤ 255) (sorted : Sorted m n) :
+    ∃ k d, AnswerAt m n key k ∧ d ≤ 13 ∧
+      Visit Move [1024,n,key] 1024 1024 [] m (n+1) k (2*d+1) m ∧
+      Run Branch (n+1) k k (2*d+1) (2*d+1) := by
+  obtain ⟨k,d,ans,bound,run⟩ :=
+    interval m n key hn hk sorted 13 0 n (by change 0 ≤ (0:Int) ∧ 0 ≤ n ∧ n ≤ n ∧ n-0 < 8192; omega)
+      (by intros; omega) (by intros; omega)
+  rw [Int.sub_zero] at run
+  have e := Move.path0 m n key hn hk (by omega)
+  have a := Visit.more e rfl run
+  have seen : Visit Move [1024,n,key] 1024 1024 [] m (n+1) k (2*d+1) m := by
+    rw [show 2*d+1 = enterCost.toNat + (2*d + exitCost.toNat) by unfold enterCost exitCost; omega]
+    exact a
+  exact ⟨k,d,ans,bound,seen,(visit_correct safe seen).2⟩
+
+#print axioms all_inputs
+end Intervals

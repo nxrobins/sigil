@@ -1,0 +1,56 @@
+namespace StreamChecks
+open StreamTree Postfix
+
+def full : Nat → Nat → Tree
+  | 0, i => .leaf ⟨if i = 0 then 237 else i % 256, by split <;> omega⟩
+  | n+1, i => .sub (full n (2*i)) (full n (2*i+1))
+
+def report : Flow.Result → String
+  | .complete cost [b] => s!"complete {cost} {b.val}"
+  | .stopped paid => s!"stopped {paid}"
+  | .invalid paid => s!"invalid {paid}"
+  | _ => "wrong output size"
+
+def largest (budget : Nat) : IO Unit := do
+  let tree := full 16 0
+  IO.println s!"{(wire tree).length} {(program true tree).length} {price tree 0} {(evaluate tree).val}"
+  IO.println (report (execute tree budget))
+
+def skew : Nat → Tree
+  | 0 => .leaf 255
+  | n+1 => .sub (.leaf 240) (skew n)
+
+def controls : IO Unit := do
+  let examples : List (Tree × Byte) := [
+    (.leaf 2,2), (.sub (.sub (.leaf 1) (.leaf 8)) (.leaf 0),0),
+    (.sub (.leaf 5) (.sub (.leaf 1) (.leaf 7)),5),
+    (.sub (.sub (.leaf 9) (.leaf 3)) (.leaf 2),4),
+    (.sub (.leaf 9) (.leaf 3),6), (skew 16,240)]
+  for (t,b) in examples do
+    let cost := price t 0
+    unless execute t (cost+1) == .complete cost [b] do
+      throw (IO.userError "example")
+    for budget in [:cost] do
+      unless execute t budget == .stopped budget do
+        throw (IO.userError "budget")
+  unless execute (skew 17) 999 == .invalid 0 do throw (IO.userError "depth")
+  unless (scan [0] []).isNone && (scan [2] []).isNone do throw (IO.userError "framing")
+  unless (kernel [0]).isNone && (kernel (List.replicate 19 0)).isNone do
+    throw (IO.userError "step bound")
+  let always : Flow.Kernel := fun _ => some ⟨0,[],1⟩
+  unless Flow.drive id always [List.replicate 4097 0] [] 1 == .invalid 0 &&
+    Flow.drive id always [List.replicate 4096 0] [] 1 == .complete 1 [] do
+    throw (IO.userError "transport bound")
+  let bad : Blocks.Exit := ⟨[.const 2 1,.read 3 2 true],3⟩
+  unless (bad.exec (Blocks.initial [8])).isNone do throw (IO.userError "invalid address")
+  unless (Blocks.recover 1 1028 [⟨1028,256,1⟩]).isNone &&
+    (Blocks.recover 1 1028 [⟨1029,3,1⟩]).isNone &&
+    (Blocks.recover 1 1028 [⟨1028,3,2⟩]).isNone do throw (IO.userError "store trace")
+  IO.println "controls passed"
+
+example : [Blocks.literal 63,Blocks.literal 64,Blocks.literal 127,Blocks.literal 128,
+    Blocks.literal 255] = [[66,63],[66,192,0],[66,255,0],[66,128,1],[66,255,1]] := by decide
+
+#eval controls
+
+end StreamChecks

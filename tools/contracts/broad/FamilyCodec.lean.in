@@ -1,0 +1,85 @@
+import FamilyContract
+import Wasm
+
+namespace Family.Codecs
+open CodecWasm
+open Codec (Byte Bytes)
+open Codec.Loops (Kind)
+open Codec.Typed (schedule)
+
+def encodeImage : Kind → Functional.Wasm.Bytes
+  | .block => image_encode
+  | .stream => image_stream_encode
+
+def decodeImage : Kind → Functional.Wasm.Bytes
+  | .block => image_decode
+  | .stream => image_stream_decode
+
+def read (t : Codec.Tool) (raw : Functional.Wasm.Bytes) (xs : Array Byte)
+    (b _ : Nat) (ys : Bytes) := exposure t raw expected xs b ys
+
+theorem derive {t c raw} (ok : Verified t c raw) (xs : Array Byte) (hx : xs.size ≤ t.limit) :
+    Exact (schedule t xs).fee 0 (t.compute xs.toList) (read t raw xs) ∧
+      ∀ b n, Protected t xs b (trace t xs b n).store := by
+  refine ⟨?_,fun b => (ok.execute xs hx b).prefixes⟩
+  intro b m y
+  simp only [read,exact_launch,ok.exactBytes,hx,Nat.zero_le,true_and]
+
+theorem encode (k : Kind) (xs : Array Byte) (hx : xs.size ≤ 4096) :
+    Exact (schedule k.tool xs).fee 0 (Codec.format xs.toList)
+      (read k.tool (encodeImage k) xs) := by
+  rw [←Codec.Loops.implements_format k]
+  cases k
+  · exact (derive proofW_encode xs hx).1
+  · exact (derive proofW_stream_encode xs hx).1
+
+theorem decode (k : Kind) (xs : Array Byte) (hx : xs.size ≤ 5464) :
+    let t := Codec.Decoders.tool k
+    Exact (schedule t xs).fee 0 (Codec.Decoders.result xs) (read t (decodeImage k) xs) := by
+  rw [←(Codec.Decoders.contractResult k xs).1]
+  cases k
+  · exact (derive proofW_decode xs hx).1
+  · exact (derive proofW_stream_decode xs hx).1
+
+theorem same_format (xs : Array Byte) (hx : xs.size ≤ 4096) (a b : Nat) (left right : Bytes)
+    (x : read .encode image_encode xs a 0 left)
+    (y : read .streamEncode image_stream_encode xs b 0 right) : left = right :=
+  agree (encode .block xs hx) (encode .stream xs hx) x y
+
+/-- Invalid padding or syntax is a tagged error, distinct from exhaustion. -/
+theorem malformed (k : Kind) (xs : Array Byte) (hx : xs.size ≤ 5464) (b : Nat) :
+    let t := Codec.Decoders.tool k
+    read t (decodeImage k) xs b 0 [1] ↔
+      (schedule t xs).fee ≤ b ∧ ¬Codec.Canonical xs.toList := by
+  dsimp only
+  rw [decode k xs hx b 0 [1]]
+  exact ⟨fun h => ⟨h.1,(Codec.Decoders.contractResult k xs).2.1.mp h.2.2.symm⟩,
+    fun h => ⟨h.1,Nat.zero_le _,((Codec.Decoders.contractResult k xs).2.1.mpr h.2).symm⟩⟩
+
+/-- All four encoder and decoder combinations, with independent credits. -/
+theorem round_trip (e d : Kind) (xs : Array Byte) (hx : xs.size ≤ 4096) :
+    Exact (schedule e.tool xs).fee
+      (schedule (Codec.Decoders.tool d) (Codec.format xs.toList).toArray).fee
+      (0::xs.toList) (roundTrip e d xs) := wasm_round_trips e d xs hx
+
+/-- Block encoding always consumes weakly fewer debits. The fee gap is
+    exact for every size. No CPU-time or live host speedup follows. -/
+theorem block_saving (xs : Array Byte) (hx : xs.size ≤ 4096) :
+    (schedule .encode xs).fee + (xs.size - xs.size / 3) = (schedule .streamEncode xs).fee ∧
+    ∀ b y, read .streamEncode image_stream_encode xs b 0 y →
+      read .encode image_encode xs b 0 y := by
+  have fee : (schedule .encode xs).fee + (xs.size - xs.size / 3) =
+      (schedule .streamEncode xs).fee := by
+    change Codec.Loops.cost .block xs.size + _ = Codec.Loops.cost .stream xs.size
+    simp [Codec.Loops.cost]
+    omega
+  refine ⟨fee,?_⟩
+  intro b y seen
+  obtain ⟨paid,_,rfl⟩ := (encode .stream xs hx b 0 y).mp seen
+  apply (encode .block xs hx ..).mpr
+  refine ⟨?_,Nat.zero_le _,rfl⟩
+  change (schedule .streamEncode xs).fee ≤ b at paid
+  change (schedule .encode xs).fee ≤ b
+  omega
+
+end Family.Codecs

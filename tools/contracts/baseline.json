@@ -1,0 +1,69 @@
+{
+  "inputs": {
+    "docs/formal/functional/cases.jsonl": "27cc8a8f9b67de3347202108cccf5126de578ea65dbfe5e8470b41001cdf78f5",
+    "docs/formal/functional/coverage.tsv": "c4944a6ac9565fe04904efb7813026f7ded4c4c41713628132ea33cbd5bbc0dc",
+    "docs/formal/functional/m4-launcher.sha256": "fe22b27f4960260d3251c522063913bc7b1f0832a61e0b65992ee4f8f44fe774",
+    "docs/formal/functional/m4-launcher.tsv": "fff4de3ee949be7bad34ad8aa622a37cfb5b9145f274a944ff4b5f04ab2853d5",
+    "docs/formal/functional/security.json": "40598d500d8ceadbe45b62599b3ef929c52a6debd41bfb8bc75ec138ecf8889d",
+    "docs/formal/functional/surfaces.sha256": "0771ad44ff3bd9d7e15750a320f32ab8197ec32b96ebb92ccb67467e43b9ca32",
+    "proofs/lean/m3-replay.json": "a3236c2b4bb3875d090936bc13ad257d06682bac7938a790b473b1729ae12f0a",
+    "proofs/lean/m4-replay.json": "87657e6be74e06146a697420b066424a8b6b17fb7e6941602c0f31a31b727810",
+    "proofs/lean/m5-parser-replay.json": "3303c6928e9b6a2936baada1ae3f4226b548cee1c265647274380f4c56cb904d",
+    "proofs/lean/m6-hosts.json": "419aeee36abf9ea08bed79b96084f7897986748c7a0b8380bc7b7e40d2053e45",
+    "proofs/lean/m7-actors.json": "081b353d4df6d09a86cb48c8d3292878dd856b74d44c791d69ad971ed8e8ad36",
+    "proofs/lean/worker-replay.json": "de771264bb748848e189e7542ba78f36e0cbb0732193ff97ba801596512f46ab",
+    "tests/parity/release-diagnostics.tsv": "a85477f4b3de7d0c276a5a3db3944c4b1a667c5a777a18e410a2d4f09814b855"
+  },
+  "inventory": {
+    "abi": 60,
+    "air": 108,
+    "runtime": 133,
+    "source": 750,
+    "wasm": 184
+  },
+  "legacy": {
+    "rows": 283,
+    "sha256": "2cd4b4e1447a3b13cbf019560f019d782eb2dfba95068702c6045b4a2d531a36"
+  },
+  "observations": {
+    "ephemeral": 284,
+    "legacy": 284
+  },
+  "security": {
+    "certificates": {
+      "ok": 65
+    },
+    "compiler": {
+      "ignored": 1,
+      "ok": 203
+    },
+    "entry_cli": {
+      "ok": 8
+    },
+    "entry_runtime": {
+      "ok": 3
+    },
+    "host": {
+      "ok": 22
+    },
+    "mcp_ceiling": {
+      "ok": 4
+    },
+    "resources": {
+      "ok": 6
+    },
+    "selfhost": {
+      "ok": 13
+    }
+  },
+  "solver": {
+    "headers": {
+      "error": 57,
+      "ok": 45,
+      "shape": 2
+    },
+    "rows": 104,
+    "sha256": "e6fd43ad283cb2b656b63bfcf7349da95c7ea0e908518358ddba593a6a461508"
+  },
+  "surfaces": 98
+}

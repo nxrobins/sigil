@@ -1,0 +1,15 @@
+module helper;
+
+pub fn limit(n: i64) -> i64 {
+    if n < 4 {
+        return n;
+    }
+    return 4;
+}
+
+module tool;
+use trial::helper;
+
+pub fn tool_main(p: i64, n: i64) -> i64 {
+    return p * 4294967296 + helper::limit(n);
+}

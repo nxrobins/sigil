@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "revision": 1,
+  "params": [
+    [
+      "n",
+      0,
+      4096
+    ]
+  ],
+  "abi": "tool",
+  "states": {},
+  "body": [
+    "charge",
+    [
+      "fee",
+      "work"
+    ],
+    [
+      "slice",
+      "p",
+      [
+        "min",
+        "n",
+        4
+      ]
+    ]
+  ]
+}

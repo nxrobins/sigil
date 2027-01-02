@@ -1,0 +1,11 @@
+module sample;
+
+record Pair { left: i64, right: i64 }
+
+pub fn smaller(x: i64, y: i64) -> i64 ! { Alloc } {
+    let mut p: Pair = Pair { left: x, right: y };
+    if p.right < p.left {
+        p.left = p.right;
+    }
+    return p.left;
+}

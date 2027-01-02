@@ -1,0 +1,15 @@
+namespace Contracts.Guest
+
+theorem all_budget_level (m : Memory) (x y : Int) (b : Nat)
+    (hx : 0 ≤ x ∧ x ≤ 4096) (hy : 0 ≤ y ∧ y ≤ 4096) :
+    meter (traceOf (fn9.eval m (frame [x, y]) 0 True)) b =
+      expected ⟨min 63 (max x y), [0]⟩ b := by
+  have observed := (guest.2 x y m (by unfold Fits; omega) (by unfold Fits; omega)
+    (by simp [value, applyOp]; omega)).2.2 b
+  have eqn := run_value _ (level_reference x y hx hy)
+  unfold cap at eqn
+  rw [eqn] at observed
+  simpa only [ite_self, Nat.zero_add, Nat.add_zero, show List.range 1 = [0] by decide] using observed
+
+#print axioms all_budget_level
+end Contracts.Guest

@@ -1,0 +1,11 @@
+# E5 postfix stack
+
+Run `python3 -ISB tools/contracts/broad/qualification/E2/blocked.py E5` from the repository root.
+
+**The full challenge remains unsupported.** A leaf is encoded as bytes `[0,value]`. An internal node encodes its left child, its right child, then byte `1`. The [stack interpreter](stack.source) uses 17 signed slots and checks underflow and overflow. On each operator it subtracts right from left and clamps at zero before returning the value to the stack. The output is one byte. The raw representation is immutable throughout.
+
+Taking leaf depth as zero, the maximum tree has 65,536 leaves and 65,535 operators, hence 196,607 bytes. The [operational reference](stack.contract.json) uses a mathematical byte stack and declares this full interval. The frozen tool checker refuses with `unsupported: input size` before a path proof or evidence emission. The limit is 4,096 bytes for the complete input. Even counting the root as level one permits 32,768 independently chosen leaf bytes on a single fixed shape. A complete tree encoding for that shape cannot fit losslessly in the frozen interface. The raw maximum also exceeds its one-page memory model. A new domain, precomputed evaluation result or an unverified parser could not establish the requested theorem.
+
+The operational reference sketches stack behavior. It omits the concrete array header and signed-word initialization, so lifting the input limit alone would not close the proof. Its handwritten machine hints are recorded with the failed attempt. A separate [component exercise](../postfix/) has its own scope.
+
+The 1,273-byte correct guest was executed with the ordinary solver-enabled compiler and host on the four committed examples, a right-skewed depth-16 tree and a full depth-12 tree of 12,287 raw bytes. For valid trees this guest consumed two initial array debits, one per token and one final loop check. The 1,273-byte reversed-operand control returns zero for `[9,3]`. The 1,248-byte root-only control retains negative signed intermediate values and returns 11 instead of 5 for `[5,[1,7]]`. All eight funded observations and eight one-short R801 refusals matched their predictions. The first local harness run took 1.009 seconds. No test claims a runtime run of the largest tree.

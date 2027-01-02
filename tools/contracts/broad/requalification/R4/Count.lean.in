@@ -1,0 +1,92 @@
+namespace Multiplicity
+open Broad
+
+abbrev val (m : Memory) (i : Int) : Int := (m (i+1024)).toNat
+def Sorted (m : Memory) (n : Int) :=
+  ∀ i j : Int, 0 ≤ i → i ≤ j → j < n → val m i ≤ val m j
+
+/-- Sum indicators on the half-open prefix, with no sorting assumption. -/
+def tally (p : Int → Bool) : Nat → Int
+  | 0 => 0
+  | n+1 => tally p n + if p n then 1 else 0
+
+abbrev number (p : Int → Bool) (i : Int) := tally p i.toNat
+abbrev eqKey (m : Memory) (k : Int) := fun i => decide (val m i = k)
+abbrev count (m : Memory) (k i : Int) := number (eqKey m k) i
+
+theorem bounded (p : Int → Bool) (i : Nat) : 0 ≤ tally p i ∧ tally p i ≤ i := by
+  induction i with
+  | zero => simp [tally]
+  | succ i ih => rw [tally]; split <;> omega
+
+theorem uniform (p : Int → Bool) (l r : Int) (flag : Bool) (dom : 0 ≤ l ∧ l ≤ r)
+    (same : ∀ i, l ≤ i → i < r → p i = flag) :
+    number p r - number p l = if flag then r-l else 0 := by
+  by_cases less : l < r
+  · have prev := uniform p l (r-1) flag (by omega) (fun i a b => same i a (by omega))
+    have last := same (r-1) (by omega) (by omega)
+    have step : number p r = number p (r-1) + if flag then 1 else 0 := by
+      unfold number
+      rw [show r.toNat = (r-1).toNat+1 by omega,tally,show ((r-1).toNat : Int) = r-1 by omega,last]
+    rw [step]
+    cases flag <;> simp at prev ⊢ <;> omega
+  · have : l = r := by omega
+    subst r
+    simp
+termination_by (r-l).toNat
+decreasing_by omega
+
+def Complete (m : Memory) (n k : Int) (s : List Int) (rank answer : Int) :=
+  ∃ price, Visit Move [1024,n,k] 1024 1024 s m rank answer price m
+
+theorem more {m n k s r a dest e}
+    (edge : Move [1024,n,k] 1024 1024 s m dest [] e)
+    (again : e.again = true)
+    (rank : e.rank = r)
+    (rest : Complete m n k dest e.next a) : Complete m n k s r a := by
+  obtain ⟨price,run⟩ := rest
+  subst r
+  exact ⟨_, Visit.more edge again run⟩
+
+/-- Both possible children are strictly smaller. A saved right child
+    retains the same bounds when it is resumed. -/
+theorem halves (l r : Int) (h : l < r) :
+    let i := l + (r-l)/2
+    l ≤ i ∧ i < r ∧ i-l < r-l ∧ r-(i+1) < r-l ∧
+    i-l ≤ (r-l)/2 ∧ r-(i+1) ≤ (r-l)/2 := by
+  dsimp
+  omega
+
+#print axioms halves
+
+/-- Shared observable contract. Results refer to the original caller memory. -/
+def Contract :=
+  ∀ (m : Memory) (n key : Int), 0 ≤ n ∧ n ≤ 4096 → 0 ≤ key ∧ key ≤ 255 →
+    Sorted m n →
+    let k := count m key n
+    0 ≤ k ∧ k ≤ n ∧ ∃ r cost,
+      Visit Move [1024,n,key] 1024 1024 [] m r k cost m ∧
+      Run Branch r k k cost cost ∧ ∀ b : Nat,
+        (cost ≤ b ∧ meter k cost b = .result cost k) ∨
+        (b < cost ∧ meter k cost b = .stopped b ∧
+          Prefix Move [1024,n,key] 1024 1024 [] m b m)
+
+theorem conclude (m : Memory) (n key r : Int) (hn : 0 ≤ n ∧ n ≤ 4096)
+    (proof : Complete m n key [] r (count m key n)) :
+    let k := count m key n
+    0 ≤ k ∧ k ≤ n ∧ ∃ r cost,
+      Visit Move [1024,n,key] 1024 1024 [] m r k cost m ∧
+      Run Branch r k k cost cost ∧ ∀ b : Nat,
+        (cost ≤ b ∧ meter k cost b = .result cost k) ∨
+        (b < cost ∧ meter k cost b = .stopped b ∧
+          Prefix Move [1024,n,key] 1024 1024 [] m b m) := by
+  obtain ⟨cost,run⟩ := proof
+  have bnd := bounded (eqKey m key) n.toNat
+  refine ⟨bnd.1,by unfold count number; omega, r,cost,run,(visit_correct safe run).2,?_⟩
+  intro b
+  rcases every_budget safe run b with ⟨paid,answer,_⟩ | ⟨short,stop,mem,pref,fr⟩
+  · exact .inl ⟨paid,answer⟩
+  · have same : mem = m := funext (fun i => fr i (by omega))
+    subst mem
+    exact .inr ⟨short,stop,pref⟩
+end Multiplicity

@@ -1,0 +1,80 @@
+{
+  "E1": {
+    "machine": {
+      "bytes": 49567,
+      "review": "30adb691e8fdb4f7c9f0b37f295a3d7e58954bd39e3e5a5369d5385c7a47b6db",
+      "theorem": "2d8b9651f4683eefd366a3b08cc1081227a6c645b9af3feeaeea214b8668f0c0"
+    },
+    "scan": {
+      "bytes": 42686,
+      "review": "5f34ce13c114798f843da048de9e7f25d16f442505b484b6ed640964d8010274",
+      "theorem": "c05871c04494655fb562574c6aa41768d923ca5f88183ceab840336518feca15"
+    }
+  },
+  "E1/Reference.lean.in": "e09ccb7779a6b34f53e694e953fe001dab0b99df4ce4cd2ee80e905ea8fe7208",
+  "E1/machine.lean.in": "6765701e60467ec5ad0c1193f8daf9b191f6d41e76ef58e2072055e0522a4b0c",
+  "E1/scan.lean.in": "a75ee563773d01b2160d1ab5b80231e62dff73b424a1a8b37f11a5d1b13b8f91",
+  "E2/blocked.py": "1455b0ab35b32072c4d7bc1d4cdbd3c27bf93d84a11cb16afe934420572a21a5",
+  "E3": {
+    "stream": {
+      "bytes": 65048,
+      "review": "de61eb75c537bcd1d8dc5423f5c2010fd585b5e800c3826695b2320d02866daf",
+      "theorem": "37ab4d514452ce622eaa404e462587a955e0873c2a924b03285cd2b0bbd137b0"
+    },
+    "weighted": {
+      "bytes": 112812,
+      "review": "35c46f3406c81241686b51e15f29e6a1d79d66b9d975a48f86096c54ae270130",
+      "theorem": "20cfbbf0d0175b6a58fff0a5a0796afabc805cfcd612615d938cfb70caf28b85"
+    }
+  },
+  "E3/Reference.lean.in": "22bf4bd6211fdf4944a4f868393c659c083fe17680ddf10ad7b161d5d8815063",
+  "E3/test_runtime.py": "53ee595b91a3036c6cfd6a0934343cfc158eb7746253ae62ce50ba3080c54ebc",
+  "E4/upper.lean.in": "35284a6d7aea6ea0820c5118eb9972e178f7a9cd5a071a125b19c03f92b441ec",
+  "E6": {
+    "driver": {
+      "bytes": 56161,
+      "review": "cf83b64355e4a6cc7a3e35cffc371700a7e0529585bdc53d50ca5021379bc535",
+      "theorem": "0a898aeb34252eefec01010883a1beddd9b01e92141ce60b05fe9607f8aba555"
+    }
+  },
+  "E6/frame.lean.in": "7df3beec3e09c47cbcda264139fb5e1dfa38b6bec23b5cc6a716ca0bc1d9896e",
+  "files": {
+    "broad/Encoding.lean.in": "76e5743739716410e8e5081c1260f340a985afcc7f0ad184e16e3de737df72cb",
+    "broad/Simulation.lean.in": "fd7fc0e48bed0d07c109978d5f0852fe8ec0ca6b188690e713eda8e5b23ccfea",
+    "broad/binary.py": "bf883f5bbf59984d2f8853a8ba62736d43e8e45206c8aca2f4e19aa36c2a133f",
+    "broad/build.py": "8d0aa9470c23849eec44fa3e097d4168d4a5d1430880786fd3ea569ce8ce42dd",
+    "broad/capture.rs": "5f5c9b4ae6115add62dc80796e146ed172b28853594789f81410d70b358d2004",
+    "broad/derive.py": "2a16dd6ca4e3c9b9f4104e922014001f995cfb4c8814ab0a89efb3d8aedb6868",
+    "broad/generate.py": "ddb28aa1e1b090c9ba75f7e7cfd3f1b835ee3a5873eec7e389dc708e19e8e364",
+    "broad/logic.py": "3471addae9762326abb7ff97b76863606afc578d616db495a7d4e1249e755923",
+    "broad/machine.py": "556b8aa4c43ac9961181f8f09c45becaef8dfa1a12b177063209b4c9812d3b50",
+    "broad/packages.py": "783216b2d73d9236f59c2e897fd7fd27aae201791b49b8190fe21e0e0ce5af7a",
+    "broad/prove.py": "b62c9c0ccb741773d75110b31db043ad46080f6191e9f5984c06000328f8838f",
+    "broad/reference.py": "44c32c47598c3d44e26de201f0743e5112cd85261e73beedc55eda3a9e5bc0b5",
+    "contract.py": "48cf60276f4368dbd9c33ec017d6bfbc0cea28bebfdbce66b9c878cf23ad31e9",
+    "guest/wire.py": "70ed7a2444250d90880a65ad43a5ea2bace43bd7ba12c98087912a090366489f"
+  },
+  "manifest": "fddac14b5e1d794c7bc26209165820552e5e9e1465c9e8b3f7e59c4ecdecd456",
+  "postfix/Composition.lean.in": "ba14421ff53ba1026c26650b2657094360289db93d67461c069a2ca7c1983241",
+  "postfix/test_postfix.py": "1d98bd1a40753625a5d2f8b04b386f8925716d04d84fabbdbadd74046799f6f7",
+  "stability/Reach.lean.in": "7e33d2e65b30755d3f2dfe63c0db8ea819c993911dea34b72a64eacdfa88a6c9",
+  "stability/Stable.lean.in": "d45724f2202e936018a787dd8a98e6e5deb08f7f5ddabb50e750d982ed9bbfcd",
+  "stability/check.py": "f7b112a02a266fc5dab68043cfdb0f237f6bb15ed9618ab20d6b005243778825",
+  "stability/insertion.lean.in": "f5c81b0a7522061f2894dfb83368c4dba1d035df230c38cc325bc1580e7c268c",
+  "stability/scatter.lean.in": "abe9c66945eedfe54802929c96869bd24bb3da8f861e4146daac2f33f9fa0e64",
+  "upper": {
+    "iterative": {
+      "bytes": 15117,
+      "review": "9ac0e8a5236475a5a6cec2ae8a42aa60eef95110bd59f2489ab02b505d5df812",
+      "theorem": "f06b4e00eafa362e4cc212d5716ee29230b46502b3ed128b32a52deaab118c86"
+    },
+    "recursive": {
+      "bytes": 18339,
+      "review": "027889e78a637331a41e5facc39f994a3e96709a63032a66e60a84efb34eab5c",
+      "theorem": "0645e0dc402fe1bab47fea6ef070e724a9c19c26faad5ef6209455c1c90726ca"
+    }
+  },
+  "upper/Reference.lean.in": "c4776df2d1762a2251b3e231140189811bfcda68b4b0c535e573541e27f1649b",
+  "upper/iterative.lean.in": "450dfba19c24f731539b20241a79bd88545e88eaac7860c147f45e9824ee9767",
+  "upper/recursive.lean.in": "d220644284785599f30110f99ac40a741f3e776001bf0e47125ca1b2a442947a"
+}

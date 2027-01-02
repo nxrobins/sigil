@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "entry": "service_level",
+  "kind": "scalar",
+  "params": [
+    "x",
+    "y"
+  ],
+  "helpers": [
+    {
+      "name": "saturate",
+      "params": [
+        "request"
+      ],
+      "requires": [
+        "&&",
+        [
+          "<=",
+          0,
+          "request"
+        ],
+        [
+          "<=",
+          "request",
+          4096
+        ]
+      ],
+      "body": [
+        "if",
+        [
+          ">",
+          "request",
+          63
+        ],
+        63,
+        "request"
+      ]
+    }
+  ],
+  "body": [
+    "if",
+    [
+      ">",
+      "x",
+      "y"
+    ],
+    [
+      "call",
+      "saturate",
+      "y"
+    ],
+    [
+      "call",
+      "saturate",
+      "x"
+    ]
+  ]
+}

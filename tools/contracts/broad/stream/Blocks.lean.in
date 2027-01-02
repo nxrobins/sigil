@@ -1,0 +1,185 @@
+/- Straight-line instruction groups for a restricted integer guest. Each
+   constructor has an executable meaning and an instruction encoding. The
+   model uses mathematical integers on the safe paths proved by Broad. The
+   helper at function 8 loads one unsigned byte at its argument. -/
+namespace Blocks
+
+abbrev Code := List Broad.Bytes
+abbrev Packet := Flow.Packet
+
+inductive Bin
+  | add | sub | mul | eq | ne | lt | gt | le | ge
+
+def Bin.opcode : Bin → Nat
+  | .add => 124 | .sub => 125 | .mul => 126
+  | .eq => 81 | .ne => 82 | .lt => 83 | .gt => 85 | .le => 87 | .ge => 89
+
+def Bin.apply (op : Bin) (a b : Int) : Int :=
+  match op with
+  | .add => a + b
+  | .sub => a - b
+  | .mul => a * b
+  | .eq => if a = b then 1 else 0
+  | .ne => if a ≠ b then 1 else 0
+  | .lt => if a < b then 1 else 0
+  | .gt => if a > b then 1 else 0
+  | .le => if a ≤ b then 1 else 0
+  | .ge => if a ≥ b then 1 else 0
+
+abbrev Local := Fin 128
+
+inductive Instr
+  | const (dst : Local) (value : Fin 256)
+  | shift (dst : Local)
+  | bin (op : Bin) (dst a b : Local)
+  | read (dst address : Local) (helper : Bool)
+  | setIf (flag dst : Local) (value : Fin 256)
+  | debit
+  | alloc (dst size : Local)
+  | store (address src : Local)
+
+def get (i : Local) := [32,i.val]
+def put (i : Local) := [33,i.val]
+def readByte : Code := [[167],[45,0,0],[173]]
+def helperBody : Code := [get 0] ++ readByte ++ [put 1,get 1,[15],[11]]
+
+def literal (v : Fin 256) : Broad.Bytes :=
+  if v.val < 64 then [66,v.val] else [66,v.val%128+128,v.val/128]
+
+def Instr.code : Instr → Code
+  | .const d v => [literal v,put d]
+  | .shift d => [[66,128,128,128,128,16],put d]
+  | .bin op d a b => [get a,get b,[op.opcode],put d]
+  | .read d addr helper => [get addr] ++ (if helper then [[16,8]] else readByte) ++ [put d]
+  | .setIf flag d v => [get flag,[4,64],literal v,put d,[5],[11]]
+  | .debit => [[65,1],[16,0]]
+  | .alloc d n => [get n,[167],[16,4],[173],put d]
+  | .store addr src => [get addr,[167],get src,[60,0,0]]
+
+/-- Stores retain the absolute address and the preceding cooperative debit
+    count. This records even a prefix that ends inside the copy loop. -/
+structure Write where
+  address : Int
+  value : Int
+  paid : Nat
+
+structure State where
+  regs : Nat → Int
+  input : Packet
+  paid : Nat
+  bump : Int
+  writes : List Write
+  valid : Bool
+
+def initial (p : Packet) : State :=
+  ⟨fun i => if i = 0 then 1024 else if i = 1 then p.length else 0, p, 0, 1024+p.length, [],true⟩
+
+def setReg (s : State) (d : Nat) (v : Int) :=
+  { s with regs := fun i => if i = d then v else s.regs i }
+
+def load (s : State) (addr : Int) : Int :=
+  (s.input[(addr-1024).toNat]?.getD 0).val
+
+def Instr.exec (s : State) : Instr → State
+  | .const d v => setReg s d v.val
+  | .shift d => setReg s d 4294967296
+  | .bin op d a b => setReg s d (op.apply (s.regs a) (s.regs b))
+  | .read d addr _ =>
+    let a := s.regs addr
+    { setReg s d (load s a) with
+      valid := s.valid && decide (1024 ≤ a ∧ a < 1024 + (s.input.length : Int)) }
+  | .setIf flag d v => setReg s d (if s.regs flag ≠ 0 then v.val else s.regs d)
+  | .debit => { s with paid := s.paid + 1 }
+  | .alloc d n => { setReg s d s.bump with bump := s.bump + s.regs n }
+  | .store addr src =>
+    { s with writes := s.writes ++ [⟨s.regs addr,s.regs src,s.paid⟩] }
+
+abbrev Block := List Instr
+def code (b : Block) := b.flatMap Instr.code
+def exec (b : Block) (s : State) := b.foldl Instr.exec s
+
+structure Receipt where
+  word : Int
+  paid : Nat
+  bump : Int
+  writes : List Write
+
+structure Exit where
+  body : Block
+  result : Local
+
+def Exit.code (e : Exit) := Blocks.code e.body ++ [get e.result,[15]]
+def Exit.exec (e : Exit) (s : State) : Option Receipt :=
+  let t := Blocks.exec e.body s
+  if t.valid then some ⟨t.regs e.result, t.paid, t.bump, t.writes⟩ else none
+
+structure Loop where
+  guard : Block
+  flag : Local
+  body : Block
+  finish : Exit
+
+def Loop.code (l : Loop) : Code :=
+  [[2,64],[3,64]] ++ Blocks.code l.guard ++ [get l.flag,[69],[13,1]] ++
+    Blocks.code l.body ++ [[12,0],[11],[11]] ++ l.finish.code
+
+/-- Explicit bound for executing a loop, independent of cooperative fuel.
+    Running out is a failed refinement, never a successful answer. -/
+def Loop.exec (l : Loop) : Nat → State → Option Receipt
+  | 0, _ => none
+  | k+1, s =>
+    let t := Blocks.exec l.guard s
+    if t.regs l.flag = 0 then l.finish.exec t
+    else l.exec k (Blocks.exec l.body t)
+
+inductive Program
+  | early (guard : Block) (flag : Local) (yes : Exit) (rest : Program)
+  | repeat (head : Block) (loop : Loop)
+
+def Program.code : Program → Code
+  | .early guard flag yes rest =>
+    Blocks.code guard ++ [get flag,[4,64]] ++ yes.code ++ [[5],[11]] ++ rest.code
+  | .repeat head loop => Blocks.code head ++ loop.code
+
+def Program.exec (limit : Nat) : Program → State → Option Receipt
+  | .early guard flag yes rest, s =>
+    let t := Blocks.exec guard s
+    if t.regs flag = 0 then rest.exec limit t else yes.exec t
+  | .repeat head loop, s => loop.exec limit (Blocks.exec head s)
+
+def image (program : Program) (locals : Broad.Bytes) : Broad.Bytes :=
+  Broad.encode [([126],[126]),([126,126],[126])]
+    [⟨8,[126],helperBody⟩,⟨9,locals,program.code ++ [[11]]⟩] [128,8]
+    [Broad.ascii "tool__tool_main" ++ [0,9]] []
+
+end Blocks
+
+namespace Blocks
+
+/-- Require a contiguous sequence of stores within the allocation. A gap,
+    repeated address, non-byte or uncharged write cannot supply a value. -/
+def recover (paid : Nat) (address : Int) : List Write → Option Packet
+  | [] => some []
+  | w :: ws =>
+    if w.address = address ∧ 0 < w.paid ∧ w.paid ≤ paid ∧ 0 ≤ w.value ∧ w.value < 256 then
+      (recover paid (address+1) ws).map (⟨w.value.toNat % 256,by omega⟩ :: ·)
+    else none
+
+/-- Interpret the packed ABI only for a read-only input slice or one
+    completely initialized fresh allocation on this page. -/
+def view (p : Packet) (r : Receipt) : Option Packet :=
+  let ptr := r.word / 4294967296
+  let n := r.word % 4294967296
+  let fresh : Int := 1024+p.length
+  if 1024 ≤ ptr ∧ ptr+n ≤ fresh ∧ r.bump = fresh ∧ r.writes.isEmpty then
+    some ((p.drop (ptr-1024).toNat).take n.toNat)
+  else if ptr = fresh ∧ ptr+n = r.bump ∧ r.bump ≤ 65536 ∧ n = r.writes.length then
+    recover r.paid ptr r.writes
+  else none
+
+def invoke (run : Packet → Option Receipt) : Flow.Kernel := fun p => do
+  let r ← run p
+  let bytes ← view p r
+  return ⟨r.word,bytes,r.paid⟩
+
+end Blocks

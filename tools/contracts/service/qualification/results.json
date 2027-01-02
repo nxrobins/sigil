@@ -1,0 +1,223 @@
+{
+  "F1": {
+    "authority": false,
+    "fixture": "328d05ded517dcdeefeb5d13979d089a3a5c50e2b24e7b5efae371cef85ac31b",
+    "fixture_bytes": 10927,
+    "packet": "facdeaa99b0f7755c63c428e403f467899f17f62208b126b86a60446ae1a3d9c",
+    "proof": {
+      "roots": {
+        "F1.after_zero": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "F1.all_finishes": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "F1.beforeZero": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "F1.complete": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "F1.correct": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "F1.examples": [],
+        "F1.extend": [
+          "propext"
+        ],
+        "F1.marker": [
+          "propext",
+          "Quot.sound"
+        ],
+        "F1.prefixes": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "F1.reject_denied_count": [],
+        "F1.reject_overread": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "F1.split_at_zero": [
+          "propext",
+          "Quot.sound"
+        ],
+        "F1.unauthorized": [],
+        "Service.append": [],
+        "Service.combine_refines": [],
+        "Service.compose": [],
+        "Service.decompose": [],
+        "Service.implements": [],
+        "Service.prefixes": [],
+        "Service.product_safe": [],
+        "Service.progress": [],
+        "Service.replay_iff": [
+          "propext"
+        ],
+        "Service.safe_bind": [],
+        "Service.script_trace": [
+          "propext"
+        ],
+        "Service.split": [],
+        "Service.substitute": [],
+        "Service.unique": []
+      },
+      "sha256": "98556f825b02e364e55a1d1e5b0ca20933ec5074cf6356c8f1fef67d7ffb6cee",
+      "size": 21064
+    },
+    "scope": "conditional-public-model"
+  },
+  "F2": {
+    "authority": false,
+    "fixture": "f90e8f95439838d4e1a51c170e848ba6928b203639264ea4bc376283572f064c",
+    "fixture_bytes": 11324,
+    "packet": "6ef1f2bce5b72ef18d8aa625fecc2caf188edd11be463cce0c6175ce059dc984",
+    "proof": {
+      "roots": {
+        "F2.complete": [
+          "propext",
+          "Quot.sound"
+        ],
+        "F2.correct": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "F2.examples": [],
+        "F2.negativeBoundary": [
+          "propext"
+        ],
+        "F2.negativeWrong": [
+          "propext"
+        ],
+        "F2.prefixSafe": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "F2.refines": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ],
+        "F2.retained": [
+          "propext"
+        ],
+        "Service.append": [],
+        "Service.combine_refines": [],
+        "Service.compose": [],
+        "Service.decompose": [],
+        "Service.implements": [],
+        "Service.prefixes": [],
+        "Service.product_safe": [],
+        "Service.progress": [],
+        "Service.replay_iff": [
+          "propext"
+        ],
+        "Service.safe_bind": [],
+        "Service.script_trace": [
+          "propext"
+        ],
+        "Service.split": [],
+        "Service.substitute": [],
+        "Service.unique": []
+      },
+      "sha256": "e59830dbc7bef6041b3ef50cee79602c326a8925bc45f959a78160661c1d1276",
+      "size": 21461
+    },
+    "scope": "conditional-public-model"
+  },
+  "F3": {
+    "authority": false,
+    "fixture": "15f6cd8e3f98a195d0fd179aa4eff8628bee29ed3608954f9021d46b0edb9006",
+    "fixture_bytes": 10045,
+    "packet": "8efbb0fa1d9f530ea4708d482aff1002d91504c45a4e2acba4893d804191cf57",
+    "proof": {
+      "roots": {
+        "F3.conserved": [
+          "propext",
+          "Quot.sound"
+        ],
+        "F3.count": [
+          "propext",
+          "Quot.sound"
+        ],
+        "F3.examples": [
+          "propext"
+        ],
+        "F3.execution": [
+          "propext"
+        ],
+        "F3.exhausted": [
+          "propext",
+          "Quot.sound"
+        ],
+        "F3.fallback": [
+          "propext"
+        ],
+        "F3.finish": [
+          "propext"
+        ],
+        "F3.guarantee": [
+          "propext",
+          "Quot.sound"
+        ],
+        "F3.prefix_dispatch": [
+          "propext"
+        ],
+        "F3.prefixes": [
+          "propext",
+          "Quot.sound"
+        ],
+        "F3.refines": [
+          "propext"
+        ],
+        "F3.reject_bad_toggle": [
+          "propext"
+        ],
+        "F3.reject_non_alternating": [
+          "propext"
+        ],
+        "F3.run_iff": [
+          "propext"
+        ],
+        "F3.unique": [
+          "propext"
+        ],
+        "Service.append": [],
+        "Service.combine_refines": [],
+        "Service.compose": [],
+        "Service.decompose": [],
+        "Service.implements": [],
+        "Service.prefixes": [],
+        "Service.product_safe": [],
+        "Service.progress": [],
+        "Service.replay_iff": [
+          "propext"
+        ],
+        "Service.safe_bind": [],
+        "Service.script_trace": [
+          "propext"
+        ],
+        "Service.split": [],
+        "Service.substitute": [],
+        "Service.unique": []
+      },
+      "sha256": "2a40fbd1d88e59ef2eeb2c9a05c33d5abe4b0398a25c268b417c98e4d4e3a99a",
+      "size": 20182
+    },
+    "scope": "conditional-public-model"
+  }
+}

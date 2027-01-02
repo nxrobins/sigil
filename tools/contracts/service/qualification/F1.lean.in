@@ -1,0 +1,273 @@
+namespace F1
+open Service
+
+abbrev Bytes := List UInt8
+inductive Marker where
+  | eof | failed
+  deriving DecidableEq, Repr
+inductive Reply where
+  | chunk (data : Bytes)
+  | endOf (marker : Marker)
+  deriving DecidableEq, Repr
+inductive Status where
+  | terminated | eof | failed | denied
+  deriving DecidableEq, Repr
+structure Result where
+  status : Status
+  bytes : Bytes
+  attempts : Nat
+  deriving DecidableEq, Repr
+
+abbrev Observation := Event (List Reply) Unit Reply
+abbrev Driver := Plan Unit Reply Result
+
+def history (cs : List Bytes) (last : Marker) :=
+  cs.map Reply.chunk ++ [.endOf last]
+
+/-- An external grant is required even for a marker. No event without
+    a grant or at an empty provider is legal. -/
+def Allows (grant : Bool) : Interface (List Reply) Unit Reply :=
+  fun s _ t r => grant = true ∧ s = r::t
+
+def provider : List Reply → Unit → List Reply × Reply
+  | [], _ => ([], .endOf .failed)
+  | r::rs, _ => (rs,r)
+
+def route (acc : Bytes) (n : Nat) (next : Bytes → Driver) : Reply → Driver
+    | .endOf .eof => .done ⟨.eof,acc,n+1⟩
+    | .endOf .failed => .done ⟨.failed,acc,n+1⟩
+    | .chunk x =>
+      if x.contains 0 then .done ⟨.terminated,acc ++ x.takeWhile (· != 0),n+1⟩
+      else next x
+
+def collect (acc : Bytes) (n : Nat) : Nat → Driver
+  | 0 => .done ⟨.failed,acc,n⟩
+  | left+1 => .ask () (route acc n fun x => collect (acc++x) (n+1) left)
+
+def reader (grant : Bool) (count : Nat) : Driver :=
+  if grant then collect [] 0 (count+1) else .done ⟨.denied,[],0⟩
+
+def run (grant : Bool) (cs : List Bytes) (last : Marker) :
+    List Observation × List Reply × Result :=
+  execute provider (reader grant cs.length) (history cs last)
+
+/-- Extensional specification. Split the input into the longest sequence of
+    zero-free chunks, then a terminator-containing chunk or the end marker. -/
+def clear (x : Bytes) : Bool := decide (0 ∉ x)
+def good (cs : List Bytes) := cs.takeWhile clear
+def remaining (cs : List Bytes) := cs.dropWhile clear
+
+def expected (cs : List Bytes) (last : Marker) : Result :=
+  let n := (good cs).length+1
+  let b := (good cs).flatten
+  match remaining cs with
+  | [] => ⟨match last with | .eof => .eof | .failed => .failed,b,n⟩
+  | x::_ => ⟨.terminated,b ++ x.take (x.idxOf 0),n⟩
+
+def consumed (cs : List Bytes) (last : Marker) :=
+  (history cs last).take ((good cs).length+1)
+
+theorem beforeZero (x : Bytes) :
+    x.takeWhile (· != 0) = x.take (x.idxOf 0) := by
+  induction x with
+  | nil => rfl
+  | cons a x ih =>
+    by_cases h : a = 0
+    · subst a; simp
+    · simp [List.takeWhile,List.idxOf_cons,show (a == 0) = false by simpa using h,show (a != 0) = true by simpa using h,ih]
+
+theorem complete (cs : List Bytes) (last : Marker) (acc : Bytes) (n : Nat) :
+    let initial := history cs last
+    let prog := collect acc n (cs.length+1)
+    let result := execute provider prog initial
+    let spec := expected cs last
+    Finish (Allows true) prog initial result.1 result.2.1 result.2.2 ∧
+    result.2.2 = ⟨spec.status,acc ++ spec.bytes,n+spec.attempts⟩ ∧
+    result.1.map Event.reply = consumed cs last ∧
+    result.1.length = (good cs).length+1 := by
+  induction cs generalizing acc n with
+  | nil =>
+    cases last <;> exact ⟨.call ⟨rfl,rfl⟩ .nil,by simp [expected,good,remaining,execute,collect,provider,history,route],rfl,rfl⟩
+  | cons x cs ih =>
+    by_cases hz : 0 ∈ x
+    · have hit : x.contains 0 = true := by simpa using hz
+      have input : history (x::cs) last = .chunk x :: history cs last := rfl
+      simp only [List.length_cons,input]
+      rw [collect]
+      simp only [execute,provider,route,hit,if_true]
+      refine ⟨.call ⟨rfl,rfl⟩ ?_,?_,?_,?_⟩
+      · simp only [route,hit,if_true]; exact .nil
+      · simp [expected,remaining,good,clear,hz,beforeZero]
+      · simp [consumed,good,clear,hz,history]
+      · simp [good,clear,hz]
+    · have miss : x.contains 0 = false := by simpa using hz
+      obtain ⟨path,out,replies,cost⟩ := ih (acc++x) (n+1)
+      have pre : good (x::cs) = x::good cs := by simp [good,clear,hz]
+      have rest : remaining (x::cs) = remaining cs := by simp [remaining,clear,hz]
+      have input : history (x::cs) last = .chunk x :: history cs last := rfl
+      simp only [List.length_cons,input]
+      rw [collect]
+      simp only [execute,provider,route,miss,Bool.false_eq_true,if_false]
+      refine ⟨.call ⟨rfl,rfl⟩ ?_,?_,?_,?_⟩
+      · simp only [route,miss,Bool.false_eq_true,if_false]; exact path
+      · rw [out]
+        unfold expected
+        simp only [pre,rest,List.flatten_cons,List.length_cons]
+        cases remaining cs <;> simp [List.append_assoc,Nat.add_comm,Nat.add_left_comm]
+      · simp [consumed,input,pre,replies]
+      · simp [pre,cost]
+
+def reference (grant : Bool) (cs : List Bytes) (last : Marker) :=
+  if grant then expected cs last else ⟨.denied,[],0⟩
+
+def calls (grant : Bool) (cs : List Bytes) (last : Marker) :=
+  if grant then consumed cs last else []
+
+theorem correct (g cs last) :
+    let r := run g cs last
+    Finish (Allows g) (reader g cs.length) (history cs last) r.1 r.2.1 r.2.2 ∧
+    r.2.2 = reference g cs last ∧
+    r.1.map Event.reply = calls g cs last ∧
+    r.1.length = r.2.2.attempts := by
+  cases g with
+  | false => exact ⟨.nil,rfl,rfl,rfl⟩
+  | true =>
+    obtain ⟨path,out,trace,cost⟩ := complete cs last [] 0
+    simp only [List.nil_append,Nat.zero_add] at out
+    refine ⟨path,out,trace,?_⟩
+    change _ = (execute provider (collect [] 0 (cs.length+1)) (history cs last)).2.2.attempts
+    rw [out]
+    have result : (expected cs last).attempts = (good cs).length+1 := by
+      unfold expected
+      cases remaining cs <;> rfl
+    exact cost.trans result.symm
+
+variable {g : Bool} {p t : Driver} {s u : List Reply} {es : List Observation}
+
+/-- Every legal prefix consumes just its reported provider replies and
+    extends uniquely along this deterministic provider's completed path. -/
+theorem extend (path : Cut (Allows g) p s es t u) :
+    s = es.map Event.reply ++ u ∧
+    execute provider p s = (es ++ (execute provider t u).1,(execute provider t u).2) := by
+  induction path with
+  | nil => exact ⟨rfl,rfl⟩
+  | call edge _ ih =>
+    obtain ⟨_,rfl⟩ := edge
+    simp [execute,provider,ih.1.symm,ih.2]
+
+theorem prefixes {cs last}
+    (path : Cut (Allows g) (reader g cs.length) (history cs last) es t u) :
+    es.map Event.reply <+: calls g cs last ∧
+    es.length ≤ (reference g cs last).attempts ∧
+    history cs last = es.map Event.reply ++ u ∧
+    (run g cs last).1 = es ++ (execute provider t u).1 := by
+  obtain ⟨remainingInput,follow⟩ := extend path
+  have ok := correct g cs last
+  unfold run at ok ⊢
+  simp only [follow,List.map_append,List.length_append] at ok
+  refine ⟨⟨_,ok.2.2.1⟩,?_,remainingInput,congrArg Prod.fst follow⟩
+  rw [← ok.2.1,← ok.2.2.2]
+  exact Nat.le_add_right _ _
+
+theorem all_finishes {cs last result}
+    (path : Finish (Allows g) (reader g cs.length) (history cs last) es u result) :
+    result = reference g cs last ∧ es.map Event.reply = calls g cs last ∧
+    result.attempts = es.length ∧ history cs last = es.map Event.reply ++ u := by
+  have h := (extend path).2
+  simp only [execute,List.append_nil] at h
+  have ok := correct g cs last
+  unfold run at ok
+  rw [h] at ok
+  exact ⟨ok.2.1,ok.2.2.1,ok.2.2.2.symm,(extend path).1⟩
+
+theorem split_at_zero (cs : List Bytes) (last : Marker) (x : Bytes) (tail : List Bytes)
+    (clean : ∀ y ∈ cs, 0 ∉ y) (zero : 0 ∈ x) :
+    let all := cs ++ x::tail
+    calls true all last = (cs ++ [x]).map Reply.chunk ∧
+    reference true all last = ⟨.terminated,cs.flatten ++ x.take (x.idxOf 0),cs.length+1⟩ := by
+  have pre : good (cs ++ x::tail) = cs ∧ remaining (cs ++ x::tail) = x::tail := by
+    induction cs with
+    | nil => simp [good,remaining,clear,zero]
+    | cons y ys ih =>
+      have hy := clean y (by simp)
+      obtain ⟨p,r⟩ := ih (fun z hz => clean z (by simp [hz]))
+      unfold good at p
+      unfold remaining at r
+      simp [good,remaining,clear,hy,p,r]
+  constructor
+  · simp [calls,consumed,history,pre.1,List.take_append]
+    exact List.take_of_length_le (by simp)
+  · simp [reference,expected,pre.1,pre.2]
+
+theorem marker (cs : List Bytes) (last : Marker) (clean : ∀ y ∈ cs, 0 ∉ y) :
+    calls true cs last = history cs last ∧
+    reference true cs last =
+      ⟨match last with | .eof => .eof | .failed => .failed,cs.flatten,cs.length+1⟩ := by
+  have pre : good cs = cs ∧ remaining cs = [] := by
+    induction cs with
+    | nil => exact ⟨rfl,rfl⟩
+    | cons y ys ih =>
+      have hy := clean y (by simp)
+      obtain ⟨p,r⟩ := ih (fun z hz => clean z (by simp [hz]))
+      unfold good at p
+      unfold remaining at r
+      simp [good,remaining,clear,hy,p,r]
+  constructor
+  · simp [calls,consumed,pre.1,history,List.take_append]
+    exact List.take_of_length_le (by simp)
+  · simp [reference,expected,pre.1,pre.2]
+
+theorem examples :
+    (run false [] .eof).2.2 = ⟨.denied,[],0⟩ ∧
+    (run true [[1],[2,0,3]] .eof).2.2 = ⟨.terminated,[1,2],2⟩ ∧
+    (run true [[4]] .failed).2.2 = ⟨.failed,[4],2⟩ ∧
+    (run true [[]] .eof).2.2 = ⟨.eof,[],2⟩ := by decide +kernel
+
+theorem after_zero {t u es}
+    (h : Cut (Allows true) (reader true 2) (history [[1],[2,0,3]] .eof) es t u) :
+    es.length ≠ 3 := by
+  have bound := (prefixes (cs := [[1],[2,0,3]]) (last := .eof) h).2.1
+  have n : (reference true [[1],[2,0,3]] .eof).attempts = 2 := by decide +kernel
+  omega
+
+theorem unauthorized {cs last es t u}
+    (h : Cut (Allows false) (reader false cs.length) (history cs last) es t u) :
+    es = [] ∧ (run false cs last).2.2.attempts ≠ 1 := by
+  cases h
+  exact ⟨rfl,by change 0 ≠ 1; decide⟩
+
+/-- Two faulty alternatives with concrete transcripts. -/
+theorem reject_overread :
+    let inputs := history [[1],[2,0,3]] .eof
+    let events := (execute provider (script [(),(),()]) inputs).1
+    events.map Event.reply = inputs ∧
+    ¬ ∃ t u, Cut (Allows true) (reader true 2) inputs events t u := by
+  refine ⟨rfl,?_⟩
+  rintro ⟨t,u,path⟩
+  exact after_zero path rfl
+
+theorem reject_denied_count :
+    let inputs := history [] .eof
+    let forged : Result := ⟨.denied,[],1⟩
+    ¬ (∃ es u, Finish (Allows false) (reader false 0) inputs es u forged) ∧
+    ¬ (∃ t u, Cut (Allows false) (reader false 0) inputs
+      [⟨(),[],.endOf .eof⟩] t u) := by
+  constructor
+  · rintro ⟨es,u,path⟩; cases path
+  · rintro ⟨t,u,path⟩; cases path
+
+end F1
+
+#print axioms F1.beforeZero
+#print axioms F1.complete
+#print axioms F1.correct
+#print axioms F1.extend
+#print axioms F1.prefixes
+#print axioms F1.all_finishes
+#print axioms F1.split_at_zero
+#print axioms F1.marker
+#print axioms F1.examples
+#print axioms F1.after_zero
+#print axioms F1.unauthorized
+#print axioms F1.reject_overread
+#print axioms F1.reject_denied_count

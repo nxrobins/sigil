@@ -1,0 +1,32 @@
+module runs;
+
+pub fn emit(dst: i64, j: i64, count: i64, value: i64) -> i64 ! { Alloc } {
+    store8(dst + j, count % 256);
+    store8(dst + j + 1, count / 256);
+    store8(dst + j + 2, value);
+    return j + 3;
+}
+
+module tool;
+use rle::runs;
+
+pub fn tool_main(p: i64, n: i64) -> i64 ! { Alloc } {
+    if n == 0 { return 0; }
+    let dst = alloc(3 * n);
+    let mut i = 1;
+    let mut j = 0;
+    let mut run = 1;
+    let mut current = load8(p);
+    while i < n {
+        let b = load8(p + i);
+        if current != b {
+            j = runs::emit(dst, j, run, current);
+            current = b;
+            run = 0;
+        }
+        run += 1;
+        i += 1;
+    }
+    j = runs::emit(dst, j, run, current);
+    return dst * 4294967296 + j;
+}

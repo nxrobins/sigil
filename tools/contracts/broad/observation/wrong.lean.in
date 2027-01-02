@@ -1,0 +1,20 @@
+namespace Records
+open Obs
+
+theorem reversedTie : ∀ r cost, ¬ Correct (sample 7 2) r cost := by
+  obtain ⟨b,run,rfl⟩ := two 7 2
+  let h := applyAll (data 7 2) [(1028,0),(1029,7)]
+  let d := applyAll h [(1030,0),(1031,7)]
+  let e := applyAll d [(1028,0),(1029,2)]
+  have move : Machine.Path 4 (.s1 2 2 0 2) h (.s1 2 0 0 2) d 1 :=
+    one (ws := [(1030,0),(1031,7)]) rfl (by simp [Within,Machine.limit] <;> omega)
+  have store : Machine.Path 4 (.s1 2 0 0 2) d (.s0 4) e 1 :=
+    one (ws := [(1028,0),(1029,2)]) rfl (by simp [Within,Machine.limit] <;> omega)
+  have endRun : Machine.Path 4 (.s0 4) e (.done 1028 4) e 1 :=
+    one (ws := []) rfl (by simp [Within])
+  apply rejected (((run.trans move).trans store).trans endRun)
+  right
+  decide +kernel
+
+#print axioms reversedTie
+end Records

@@ -1,0 +1,16 @@
+module tool;
+
+pub fn tool_main(p: i64, size: i64) -> i64 ! { Alloc } {
+    let dst = alloc(size + 1);
+    let mut i = 0;
+    let mut len = 0;
+    while i < size {
+        let b = load8(p + i);
+        if b != 0 {
+            store8(dst + len, b);
+            len += 1;
+        }
+        i += 1;
+    }
+    return dst * 4294967296 + len;
+}

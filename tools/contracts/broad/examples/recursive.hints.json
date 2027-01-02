@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "heads": [],
+  "summaries": [
+    {
+      "index": 8,
+      "params": [
+        [
+          "n",
+          0,
+          1000
+        ]
+      ],
+      "rank": "n",
+      "value": "n",
+      "cost": "n"
+    }
+  ],
+  "fees": {
+    "work": "n"
+  }
+}

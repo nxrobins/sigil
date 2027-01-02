@@ -1,0 +1,35 @@
+import FamilyContract
+import Simulation
+
+namespace Family.General
+open Broad
+
+/-- One completed run of the general checker, with metering applied afterwards.
+    Existence of such a run is a premise. -/
+def issued (x : Int) (n b _ : Nat) (y : Int) :=
+  ∃ paid, meter x n b = .result paid y
+
+theorem exact_run {rel r x y n k} (ok : Valid rel) (run : Run rel r x y n k) :
+    Exact k 0 y (issued x n) ∧
+    ∀ b, (meter x n b = .stopped b ↔ b < k) ∧
+      ∀ paid v, meter x n b = .result paid v → paid = k := by
+  obtain ⟨rfl,rfl,_⟩ := accurate ok _ _ _ _ _ run
+  constructor
+  · intro b _ v
+    by_cases enough : n ≤ b
+    · simp [issued,meter,enough,eq_comm]
+    simp [issued,meter,enough]
+  intro b
+  by_cases enough : n ≤ b
+  · simp [meter,enough,Nat.not_lt.mpr enough]
+  simp [meter,enough,Nat.lt_of_not_ge enough]
+
+/-- Two paths may have different lengths and fuel prices. Both still publish
+    the same reference answer under their own sufficient budgets. -/
+theorem routes {s t r q x y z n k m j a b u v}
+    (left : Valid s) (right : Valid t)
+    (one : Run s r x y n k) (two : Run t q z y m j)
+    (seen : issued x n a 0 u) (other : issued z m b 0 v) : u = v :=
+  agree (exact_run left one).1 (exact_run right two).1 seen other
+
+end Family.General

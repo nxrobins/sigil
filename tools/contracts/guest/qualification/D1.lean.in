@@ -1,0 +1,58 @@
+namespace Contracts
+open Expr
+
+private def padByte (x : UInt8) : Bool := x.toNat == 0
+
+private theorem skip_pad (xs : List UInt8) :
+    xs.drop (xs.takeWhile padByte).length = xs.dropWhile padByte := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    by_cases h : padByte x = true
+    · simp [h, ih]
+    · simp [h]
+
+private theorem count_pad (xs : List UInt8) (i : Nat) (a : Int) :
+    let n : Int := ↑(i + xs.length)
+    let r := meaning reference false n 0 i a true xs
+    let k := (xs.takeWhile padByte).length
+    r.result = ↑(i + k) ∧ r.debits.length = k + 1 := by
+  induction xs generalizing i a with
+  | nil => simp [meaning, reference, value]
+  | cons x xs ih =>
+    have add : i + (x :: xs).length = i+1+xs.length := by simp; omega
+    by_cases zero : x.toNat = 0
+    · have miss : value (reference.stop (↑(i+1+xs.length)) 0 i a x.toNat) ≠ 1 := by
+        simp [reference, value, applyOp, zero]
+      simp only [meaning, add, if_neg miss, charged, List.takeWhile_cons]
+      have yes : padByte x = true := by simp [padByte, zero]
+      simp [yes]
+      have h := ih (i+1) (value (reference.next (↑(i+1+xs.length)) 0 i a x.toNat))
+      simp at h
+      omega
+    · have stop : value (reference.stop (↑(i+1+xs.length)) 0 i a x.toNat) = 1 := by
+        simp [reference, value, applyOp, zero]
+      simp only [meaning, add, if_pos stop]
+      have no : padByte x = false := by simp [padByte, zero]
+      simp [no, charged, reference, value]
+
+/-- Drop only leading zeroes. One extra debit tests the first nonzero byte or EOF. -/
+theorem suffix_reference (xs : List UInt8) :
+    let r := meaning reference false xs.length 0 0 0 true xs
+    xs.drop r.result.toNat = xs.dropWhile (fun x => x.toNat == 0) ∧
+      r.debits.length = r.result.toNat + 1 ∧ r.debits.length ≤ xs.length + 1 := by
+  have h := count_pad xs 0 0
+  simp only [Nat.zero_add] at h
+  have bound : (xs.takeWhile padByte).length ≤ xs.length := by
+    clear h
+    induction xs with
+    | nil => exact Nat.le_refl _
+    | cons x xs ih =>
+      by_cases z : padByte x = true
+      · simp [z, ih]
+      · simp [z]
+  simp only [h.1, h.2, Int.toNat_natCast, skip_pad]
+  exact ⟨rfl, trivial, by omega⟩
+
+#print axioms suffix_reference
+end Contracts

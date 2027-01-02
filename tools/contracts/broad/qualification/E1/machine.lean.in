@@ -1,0 +1,20 @@
+namespace RLE
+theorem checked : Steps := by
+  constructor
+  intro n i j k a b lim lo hi bot top pos sz
+  have ar := a.toNat_lt
+  have br := b.toNat_lt
+  dsimp
+  by_cases h : a = b
+  · rw [if_pos h]
+    subst b
+    apply Broad.Branch.path5 n i a.toNat j k a.toNat <;> first | omega | (split <;> omega)
+  · have ne : a.toNat ≠ b.toNat := mt UInt8.toNat_inj.mp h
+    rw [if_neg h]
+    apply Broad.Branch.path4 n i b.toNat j k a.toNat <;> first | omega | (split <;> omega)
+
+theorem qualified (xs : List UInt8) (limit : xs.length ≤ 512) :
+    Broad.Linked ∧ Broad.Valid Broad.Branch ∧ Broad.Accurate Broad.Branch ∧ Claim xs :=
+  ⟨Broad.linked, Broad.every, Broad.accurate Broad.every, verified checked xs limit⟩
+#print axioms qualified
+end RLE

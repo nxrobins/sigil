@@ -1,0 +1,470 @@
+/- A closed, finite, local-to-local subset of the Wasm instruction grammar.
+   Each primitive starts and ends at stack height zero, except return. Its
+   operands are pushed in wire order. No ambient interpreter, store mutation,
+   indirect call, guest-written data segment, or arbitrary host callback. -/
+namespace Contracts.Guest
+
+abbrev Locals := Nat → Int
+abbrev Memory := Int → Option UInt8
+
+def put (l : Locals) (d : Nat) (v : Int) : Locals := fun j => if j = d then v else l j
+def frame (args : List Int) : Locals := fun j => args[j]?.getD 0
+
+inductive Bin where
+  | add | sub | mul | lt | gt | le | ge | eq | ne | eq32 | ne32
+  deriving DecidableEq
+
+def Bin.byte : Bin → Nat
+  | .add => 124
+  | .sub => 125
+  | .mul => 126
+  | .lt => 83
+  | .gt => 85
+  | .le => 87
+  | .ge => 89
+  | .eq => 81
+  | .ne => 82
+  | .eq32 => 70
+  | .ne32 => 71
+
+def Bin.apply : Bin → Int → Int → Int
+  | .add, x, y => x+y
+  | .sub, x, y => x-y
+  | .mul, x, y => x*y
+  | .lt, x, y => if x < y then 1 else 0
+  | .gt, x, y => if x > y then 1 else 0
+  | .le, x, y => if x ≤ y then 1 else 0
+  | .ge, x, y => if x ≥ y then 1 else 0
+  | .eq, x, y | .eq32, x, y => if x = y then 1 else 0
+  | .ne, x, y | .ne32, x, y => if x ≠ y then 1 else 0
+
+/- Locals and function numbers in this profile are single-byte unsigned LEBs.
+   The separate section checker enforces the bounds before elaboration. -/
+def signed : Nat → Int → List Nat
+  | 0, _ => []
+  | k+1, n =>
+    let b := (n % 128).toNat
+    if -64 ≤ n ∧ n < 64 then [b] else (128+b) :: signed k (n / 128)
+
+inductive Code where
+  | stop
+  | trap
+  | ret (x : Nat)
+  | const (d : Nat) (v : Int) (small : Bool) (next : Code)
+  | copy (d x : Nat) (next : Code)
+  | bin (op : Bin) (d x y : Nat) (next : Code)
+  | load (d x : Nat) (next : Code)
+  | branch (x : Nat) (yes no next : Code)
+  | call (d target : Nat) (args : List Nat) (callee next : Code)
+  deriving DecidableEq
+
+def getArgs (args : List Nat) := args.flatMap fun i => [32,i]
+
+def Code.wire : Code → List Nat
+  | .stop => []
+  | .trap => [0]
+  | .ret x => [32,x,15]
+  | .const d v small c => [if small then 65 else 66] ++ signed 10 v ++ [33,d] ++ c.wire
+  | .copy d x c => [32,x,33,d] ++ c.wire
+  | .bin op d x y c => [32,x,32,y,op.byte,33,d] ++ c.wire
+  | .load d x c => [32,x,167,45,0,0,173,33,d] ++ c.wire
+  | .branch x t f c => [32,x,4,64] ++ t.wire ++ [5] ++ f.wire ++ [11] ++ c.wire
+  | .call d target args _ c =>
+    [65,1,16,0] ++ getArgs args ++ [16,target,33,d] ++ c.wire
+
+/- A reached overflow or invalid load poisons the entire run. The simulation
+   requires valid=true even after a subsequent overwrite. Checked arithmetic
+   agrees with signed two's complement in this range. The access check also
+   makes i32.wrap and the unsigned extension of load8 lossless. -/
+inductive Flow where
+  | fail
+  | fall (l : Locals) (cost : Nat) (valid : Prop)
+  | out (v : Int) (cost : Nat) (valid : Prop)
+
+def continueWith (k : Locals → Nat → Prop → Flow) : Flow → Flow
+  | .fall l' n h => k l' n h
+  | .out v n ok => .out v n ok
+  | .fail => .fail
+
+def resumeWith (k : Int → Nat → Prop → Flow) : Flow → Flow
+  | .out v n h => k v n h
+  | .fall _ _ _ => .fail
+  | .fail => .fail
+
+theorem flow_ite {α : Sort u} (f : Flow → α) (P : Prop) [Decidable P] (x y : Flow) :
+    f (if P then x else y) = if P then f x else f y := apply_ite f P x y
+
+def Code.eval (m : Memory) (l : Locals) (ticks : Nat) (ok : Prop) : Code → Flow
+  | .stop => .fall l ticks ok
+  | .trap => .fail
+  | .ret x => .out (l x) ticks ok
+  | .const d v _ c => c.eval m (put l d v) ticks (ok ∧ Fits v)
+  | .copy d x c => c.eval m (put l d (l x)) ticks ok
+  | .bin op d x y c =>
+    let v := op.apply (l x) (l y)
+    c.eval m (put l d v) ticks (ok ∧ Fits v)
+  | .load d x c =>
+    let p := l x
+    c.eval m (put l d ((m p).getD 0).toNat) ticks (ok ∧ 0 ≤ p ∧ p < 65536 ∧ m p ≠ none)
+  | .branch x t f c =>
+    continueWith (fun l' n h => c.eval m l' n h)
+      (if l x ≠ 0 then t.eval m l ticks ok else f.eval m l ticks ok)
+  | .call d _ args f c =>
+    resumeWith (fun v n h => c.eval m (put l d v) n h)
+      (f.eval m (frame (args.map l)) (ticks+1) ok)
+
+def returned (v : Int) (cost : Nat) : Flow → Prop
+  | .out x n ok => ok ∧ x = v ∧ n = cost
+  | .fall _ _ _ => False
+  | .fail => False
+
+def traceOf : Flow → Trace
+  | .out v n _ => emit v (List.range n)
+  | _ => .fault
+
+theorem scalar_meter {r : Flow} {v : Int} {cost : Nat} (h : returned v cost r) (b : Nat) :
+    meter (traceOf r) b = expected ⟨v,List.range cost⟩ b := by
+  cases r <;> simp [returned] at h
+  obtain ⟨_,rfl,rfl⟩ := h
+  exact exact_fuel _ _ b
+
+structure Loop where
+  init : Code
+  first : Code
+  second : Code
+  finish : Code
+  pair : Bool
+  keyed : Bool
+  packed : Bool
+  suffix : Bool
+  n : Nat
+  key : Nat
+  i : Nat
+  a : Nat
+  test : Nat
+  test2 : Nat
+
+def guardBytes (i n t : Nat) : List Nat := [32,i,32,n,83,33,t]
+
+/-- block loop; signed comparison; one unit to import 0; exit at depth 1.
+    The optional second arm has no debit. Both of its back edges target the
+    loop through the enclosing if. Only pure guards can be contracted. -/
+def Loop.wire (w : Loop) : List Nat :=
+  w.init.wire ++ [2,64,3,64] ++ guardBytes w.i w.n w.test ++
+  [65,1,16,0,32,w.test,69,13,1] ++ w.first.wire ++
+  (if w.pair then guardBytes w.i w.n w.test2 ++ [32,w.test2,4,64] ++
+    w.second.wire ++ [12,1,5,12,1,11] else [12,0]) ++ [11,11] ++ w.finish.wire
+
+def off (keyed : Bool) : Int := if keyed then 1 else 0
+def encode (w : Loop) (p n v : Int) :=
+  if w.packed then
+    if w.suffix then (p+v)*4294967296 + (n-v) else p*4294967296 + v
+  else v
+
+def Loop.rel (w : Loop) (p n k i a : Int) (l : Locals) : Prop :=
+  l 0 = p ∧ l 1 = n + off w.keyed ∧ l w.n = n ∧ l w.key = k ∧ l w.i = i ∧ l w.a = a
+
+def enters (w : Loop) (p n k : Int) : Flow → Prop
+  | .fall l cost ok => ok ∧ cost = 0 ∧ w.rel p n k 0 0 l
+  | .out _ _ _ => False
+  | .fail => False
+
+def follows (w : Loop) (s : Fold) (p n k i a b : Int) : Flow → Prop
+  | .out v c ok => ok ∧ c = 0 ∧ value (s.stop n k i a b) = 1 ∧
+      v = encode w (p + off w.keyed) n (value (s.hit n k i a b))
+  | .fall l c ok => ok ∧ c = 0 ∧ value (s.stop n k i a b) ≠ 1 ∧
+      w.rel p n k (i+1) (value (s.next n k i a b)) l
+  | .fail => False
+
+def limits (w : Loop) (p n k : Int) : Prop :=
+  0 ≤ p ∧ p+n+off w.keyed ≤ 65536 ∧ 0 ≤ n ∧ n + off w.keyed ≤ 4096 ∧
+  0 ≤ k ∧ k ≤ 255 ∧ (w.keyed = false → k = 0)
+
+def pick (w : Loop) (pay : Bool) := if pay then w.first else w.second
+
+/-- The loop test is the only value changed between the header and br_if.
+    With an odd number of bytes the second guard fails and immediately
+    returns to the header for the final paid test. -/
+def prep (w : Loop) (pay : Bool) (l : Locals) : Locals :=
+  put l (if pay then w.test else w.test2) (if l w.i < l w.n then 1 else 0)
+
+def terminal (w : Loop) (pay : Bool) (l : Locals) :=
+  if pay then prep w true l else prep w true (prep w false l)
+
+structure Obligations (w : Loop) (s : Fold) (inv : Bound) : Prop where
+  setup : ∀ (m : Memory) p n (key : UInt8), limits w p n key.toNat →
+    (w.keyed = true → m p = some key) →
+    enters w p n key.toNat (w.init.eval m (frame [p,n + off w.keyed]) 0 True)
+  step : ∀ (m : Memory) p n k i a (x : UInt8) (pay : Bool) (l : Locals), limits w p n k →
+    0 ≤ i → i < n → Inv inv i a → w.rel p n k i a l →
+    (pay = false → w.pair = true) → m (p+off w.keyed+i) = some x →
+    follows w s p n k i a x.toNat ((pick w pay).eval m (prep w pay l) 0 True)
+  done : ∀ (m : Memory) p n k a (l : Locals) (pay : Bool), limits w p n k → Inv inv n a → w.rel p n k n a l →
+    (pay = false → w.pair = true) →
+    returned (encode w (p + off w.keyed) n (value (s.finish n k n a)))
+      0 (w.finish.eval m (terminal w pay l) 0 True)
+
+def debit (pay : Bool) (i : Nat) (t : Trace) := if pay then Trace.debit i t else t
+
+open Classical in
+noncomputable def drive (w : Loop) (m : Memory) : Nat → Bool → Locals → Trace
+  | 0, _, _ => .fault
+  | left+1, pay, l =>
+    if l w.i < l w.n then
+      debit pay (l w.i).toNat
+        (match (pick w pay).eval m (prep w pay l) 0 True with
+         | .out v 0 ok => if ok then .returned v else .fault
+         | .fall l' 0 ok => if ok then drive w m left (!(w.pair && pay)) l' else .fault
+         | _ => .fault)
+    else
+      .debit (l w.i).toNat (match w.finish.eval m (terminal w pay l) 0 True with
+         | .out v 0 ok => if ok then .returned v else .fault
+         | _ => .fault)
+
+open Classical in
+noncomputable def invoke (w : Loop) (m : Memory) (p size : Int) : Trace :=
+  match w.init.eval m (frame [p,size]) 0 True with
+  | .fall l 0 ok => if ok then drive w m ((size - off w.keyed).toNat + 1) true l else .fault
+  | _ => .fault
+
+def packedAnswer (w : Loop) (p n : Int) (r : Answer) : Answer :=
+  ⟨encode w (p + off w.keyed) n r.result, r.debits⟩
+
+def reads (m : Memory) (p : Int) (i : Nat) (xs : List UInt8) :=
+  ∀ j : Nat, ∀ hj : j < xs.length, m (p + (↑(i+j) : Int)) = some xs[j]
+
+theorem drive_correct {w : Loop} {s impl : Fold} {inv : Bound}
+    (vc : ScanVC impl s inv w.packed) (cert : Obligations w s inv)
+    (m : Memory) (p n k : Int) (hl : limits w p n k) (xs : List UInt8)
+    (i : Nat) (a : Int) (pay : Bool) (l : Locals)
+    (pos : (i : Int) + xs.length = n) (hi : Inv inv i a)
+    (hr : w.rel p n k i a l) (hp : pay = false → w.pair = true)
+    (mem : reads m (p + off w.keyed) i xs) :
+    let ans := packedAnswer w p n (meaning s w.pair n k i a pay xs)
+    drive w m (xs.length + 1) pay l = emit ans.result ans.debits := by
+  have ⟨_,_,hn,len,hk,hk',_⟩ := hl
+  have bound : n ≤ 4096 := by unfold off at len; split at len <;> omega
+  induction xs generalizing i a pay l with
+  | nil =>
+    simp at pos
+    subst n
+    have endTest : ¬ (i : Int) < l w.n := by rw [hr.2.2.1]; omega
+    have post := cert.done m p i k a l pay hl hi hr hp
+    simp only [List.length_nil, drive, if_neg endTest, meaning, packedAnswer, emit, List.foldr,
+      hr.2.2.2.2.1, Int.toNat_natCast]
+    cases he : w.finish.eval m (terminal w pay l) 0 True <;> rw [he] at post <;>
+      simp [returned] at post
+    obtain ⟨ok, rfl, rfl⟩ := post
+    simp [ok]
+  | cons x xs ih =>
+    simp at pos
+    have test : (i : Int) < l w.n := by rw [hr.2.2.1]; omega
+    have read : m (p + off w.keyed + ↑i) = some x := mem 0 (by simp)
+    have step := cert.step m p n k i a x pay l hl (by omega) (by omega) hi hr hp read
+    have more := vc.step n k i a x.toNat (by omega) (by omega) bound hk hk' (by omega) (byte_bound x) hi
+    rw [List.length_cons, drive]
+    simp only [if_pos test, meaning, hr.2.2.2.2.1, Int.toNat_natCast]
+    cases he : (pick w pay).eval m (prep w pay l) 0 True <;>
+      rw [he] at step <;> simp only [follows] at step
+    · obtain ⟨ok, rfl, miss, next⟩ := step
+      have tail : reads m (p + off w.keyed) (i+1) xs := by
+        intro j hj
+        have h := mem (j+1) (by simp [hj])
+        rw [show i + (j + 1) = i + 1 + j by omega] at h
+        exact h
+      have recStep := ih (i+1) _ (!(w.pair && pay)) _ (by omega)
+        (by simpa using (more.2.2 miss).2) next (by simp; grind) tail
+      simp only [if_neg miss, if_pos ok, recStep]
+      cases pay <;> rfl
+    · obtain ⟨ok,rfl,hit,rfl⟩ := step
+      simp only [if_pos hit, if_pos ok]
+      cases pay <;> rfl
+
+def GuestCorrect (w : Loop) (s : Fold) : Prop :=
+  ∀ (m : Memory) (p : Int) (key : UInt8) (xs : List UInt8),
+    limits w p xs.length key.toNat → (w.keyed = true → m p = some key) →
+    reads m (p + off w.keyed) 0 xs →
+    ∀ b : Nat,
+      let ans := packedAnswer w p xs.length (meaning s w.pair xs.length key.toNat 0 0 true xs)
+      meter (invoke w m p (xs.length + off w.keyed)) b = expected ans b
+
+theorem loop_sound {w : Loop} {s impl : Fold} {inv : Bound}
+    (vc : ScanVC impl s inv w.packed) (cert : Obligations w s inv) : GuestCorrect w s := by
+  intro m p key xs hl hkey mem b
+  have entry := cert.setup m p xs.length key hl hkey
+  unfold invoke
+  cases he : w.init.eval m (frame [p,↑xs.length + off w.keyed]) 0 True <;>
+    rw [he] at entry <;> simp only [enters] at entry
+  · obtain ⟨ok,rfl,start⟩ := entry
+    have sim := drive_correct vc cert m p xs.length key.toNat hl xs 0 0 true _
+      (by simp) (by cases inv <;> simp [Inv]) start (by simp) mem
+    simp only [if_pos ok, Int.add_sub_cancel, Int.toNat_natCast, sim]
+    exact exact_fuel _ _ b
+
+/-- The scan computes a cut. Check both orientations of the slice and recover
+    the selected bytes from the returned integer, including zero length. -/
+def SliceCorrect (w : Loop) (s : Fold) : Prop :=
+  w.packed = true →
+  ∀ (m : Memory) (p : Int) (key : UInt8) (xs : List UInt8),
+    limits w p xs.length key.toNat → reads m (p + off w.keyed) 0 xs →
+    let r := meaning s w.pair xs.length key.toNat 0 0 true xs
+    let v := (packedAnswer w p xs.length r).result
+    let part := if w.suffix then xs.drop r.result.toNat else xs.take r.result.toNat
+    Fits v ∧ p + off w.keyed ≤ v / 4294967296 ∧
+    v / 4294967296 + v % 4294967296 ≤ p + off w.keyed + xs.length ∧
+    v % 4294967296 = (part.length : Int) ∧ reads m (v / 4294967296) 0 part
+
+theorem slice_sound {w : Loop} {s impl : Fold}
+    (h : ScanCorrect impl s w.packed w.pair) : SliceCorrect w s := by
+  intro hp m p key xs hl mem
+  obtain ⟨base,top,_,len,_⟩ := hl
+  have nonneg : 0 ≤ off w.keyed := by unfold off; split <;> decide
+  have ⟨lo,hi⟩ := (h key xs (by omega) 0).2.2 hp
+  let v := (meaning s w.pair xs.length key.toNat 0 0 true xs).result
+  change 0 ≤ v at lo
+  change v ≤ (xs.length : Int) at hi
+  dsimp only [packedAnswer]
+  change Fits (encode w (p + off w.keyed) xs.length v) ∧ _
+  simp only [← show v = (meaning s w.pair xs.length key.toNat 0 0 true xs).result from rfl]
+  cases hs : w.suffix
+  · simp only [encode, hp, hs, if_true, Bool.false_eq_true, if_false, List.length_take]
+    have ptr : ((p + off w.keyed)*4294967296 + v) / 4294967296 = p + off w.keyed := by omega
+    rw [ptr]
+    refine ⟨?_,by omega,?_,?_,?_⟩
+    · unfold Fits; omega
+    · omega
+    · omega
+    · intro j hj
+      rw [List.getElem_take]
+      exact mem j _
+  · simp only [encode, hp, hs, if_true, List.length_drop]
+    have ptr : ((p + off w.keyed + v)*4294967296 + (xs.length - v)) / 4294967296 =
+        p + off w.keyed + v := by omega
+    rw [ptr]
+    refine ⟨?_,?_,?_,?_,?_⟩
+    · unfold Fits; omega
+    · omega
+    · omega
+    · omega
+    · intro j hj
+      rw [List.getElem_drop]
+      have fact := mem (v.toNat+j) (by simp only [List.length_drop] at hj; omega)
+      rw [show p + off w.keyed + v + ↑(0+j) = p + off w.keyed + ↑(0+(v.toNat+j)) by omega]
+      exact fact
+
+theorem continueWith_branch (k : Locals → Nat → Prop → Flow)
+    (P : Prop) [Decidable P] (x y : Flow) :
+    continueWith k (if P then x else y) =
+    (if P then continueWith k x else continueWith k y) := flow_ite _ P x y
+
+theorem resumeWith_branch (k : Int → Nat → Prop → Flow)
+    (P : Prop) [Decidable P] (x y : Flow) :
+    resumeWith k (if P then x else y) =
+    (if P then resumeWith k x else resumeWith k y) := flow_ite _ P x y
+
+theorem enters_branch (w : Loop) (p n k : Int)
+    (P : Prop) [Decidable P] (x y : Flow) :
+    enters w p n k (if P then x else y) =
+    (if P then enters w p n k x else enters w p n k y) := flow_ite _ P x y
+
+theorem follows_branch (w : Loop) (s : Fold) (p n k i a b : Int)
+    (P : Prop) [Decidable P] (x y : Flow) :
+    follows w s p n k i a b (if P then x else y) =
+    (if P then follows w s p n k i a b x else follows w s p n k i a b y) := flow_ite _ P x y
+
+theorem returned_branch (v : Int) (c : Nat)
+    (P : Prop) [Decidable P] (x y : Flow) :
+    returned v c (if P then x else y) =
+    (if P then returned v c x else returned v c y) := flow_ite _ P x y
+
+/- The call operand carries a proof-time copy of its target. Verify every copy
+   structurally against the earlier functions of this very module. -/
+def Code.linked (previous : List Code) : Code → Bool
+  | .stop | .ret _ | .trap => true
+  | .bin _ _ _ _ c | .copy _ _ c | .load _ _ c | .const _ _ _ c => c.linked previous
+  | .branch _ t f c => t.linked previous && f.linked previous && c.linked previous
+  | .call _ idx _ body c =>
+    decide (8 ≤ idx ∧ previous[idx-8]? = some body) && c.linked previous
+
+def Loop.linked (w : Loop) : Bool :=
+  w.init.linked [] && w.first.linked [] && w.second.linked [] && w.finish.linked []
+
+/- Canonical binary grammar. Only the supported host functions are present.
+   Section lengths in this bounded model use at most two LEB bytes. -/
+abbrev Bytes := List Nat
+def size (xs : Bytes) : Bytes :=
+  if xs.length < 128 then xs.length :: xs
+  else (xs.length % 128 + 128) :: (xs.length / 128) :: xs
+
+def sectionBytes (tag : Nat) (xs : Bytes) : Bytes := tag :: size xs
+def ascii (s : String) : Bytes := size (s.toList.map Char.toNat)
+def numbered (xs : List Bytes) : Bytes := xs.length :: xs.flatten
+def fixedTypes : List Bytes :=
+  [[96,1,127,0],[96,4,127,127,127,127,0],[96,5,127,127,127,127,126,1,126],
+   [96,5,127,127,127,127,127,1,127],[96,1,127,1,127],[96,2,127,127,1,127],
+   [96,2,127,126,1,127],[96,0,1,127]]
+
+def imports : List String := ["fuel_decrement","send","ask","spawn","alloc",
+  "cap_restrict","cap_split","cap_mint"]
+def hostTypes : Bytes := numbered (imports.zipIdx.map fun (name, i) =>
+  ascii "sigil" ++ ascii name ++ [0,i])
+def profile : Bytes := ascii "sigil.host-profile" ++ [1,0,0,0,
+  158,145,175,193,173,214,157,132,175,87,113,16,204,192,44,80,
+  246,97,232,24,135,223,151,124,56,108,149,151,97,183,116,59]
+
+structure Body where
+  arity : Nat
+  locals : Bytes
+  instructions : Bytes
+
+def Body.wire (b : Body) : Bytes :=
+  size (numbered (b.locals.map fun t => [1,t]) ++ b.instructions ++ [11])
+
+def moduleBytes (name : Bytes) (fs : List Body) : Bytes :=
+  let n := fs.length
+  let ids := n :: (List.range n).map (· + 8)
+  let types := fixedTypes ++ fs.map fun f =>
+    [96,f.arity] ++ List.replicate f.arity 126 ++ [1,126]
+  [0,97,115,109,1,0,0,0] ++ sectionBytes 1 (numbered types) ++
+  sectionBytes 2 hostTypes ++ sectionBytes 3 ids ++
+  sectionBytes 4 [1,112,1,n,n] ++ sectionBytes 5 [1,0,1] ++
+  sectionBytes 6 [1,127,1,65,128,8,11] ++
+  sectionBytes 7 ([3] ++ ascii "memory" ++ [2,0] ++ ascii "BUMP_PTR" ++
+    [3,0] ++ size name ++ [0,7+n]) ++
+  sectionBytes 9 ([1,2,0,65,0,11,0] ++ ids) ++
+  sectionBytes 10 (numbered (fs.map Body.wire)) ++ sectionBytes 0 profile
+
+/- A scalar contract in the expression core already requires a successful
+   checked run. Recover its mathematical result to compose the postcondition. -/
+theorem run_value (e : Expr) {r : Int} (h : run e = some r) : value e = r := by
+  induction e generalizing r with
+  | num x =>
+    simp [run,checked] at h
+    simp [value,h.2]
+  | bin op x y ihx ihy =>
+    cases hx : run x <;> cases hy : run y <;> simp [run,hx,hy,checked] at h
+    simp [value,ihx hx,ihy hy,h.2]
+  | choose c t f ic it iff =>
+    cases hc : run c <;> simp [run,hc] at h
+    simp [value,ic hc]
+    split at h
+    · rename_i cond
+      rw [if_pos cond]
+      exact it h
+    · rename_i cond
+      rw [if_neg cond]
+      exact iff h
+  | check c b _ ib =>
+    cases hc : run c <;> simp [run,hc] at h
+    exact ib h.2
+  | arg a b _ ib =>
+    cases ha : run a <;> simp [run,ha] at h
+    exact ib h
+
+theorem contract_post {e : Expr} {post : Int → Expr} (h : Correct e post) :
+    value (post (value e)) = 1 := by
+  obtain ⟨r, ok, spec⟩ := h
+  rw [run_value e ok]
+  exact spec
+
+end Contracts.Guest

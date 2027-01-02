@@ -1,0 +1,20 @@
+module tool;
+
+pub fn tool_main(p: i64, n: i64) -> i64 {
+    let len = n - 4;
+    let lo = load8(p) + load8(p + 1) * 256;
+    let hi = load8(p + 2) + load8(p + 3) * 256;
+    let d = p + 4;
+    if lo < hi {
+        if hi <= len {
+            let saved = load8(d + lo);
+            let mut i = lo;
+            while i + 1 < hi {
+                store8(d + i, load8(d + (i + 1)));
+                i += 1;
+            }
+            store8(d + (hi - 1), saved);
+        }
+    }
+    return d * 4294967296 + len;
+}

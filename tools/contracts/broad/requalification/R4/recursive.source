@@ -1,0 +1,37 @@
+module indexer;
+
+pub fn middle(lo: i64, hi: i64) -> i64 {
+    return lo + (hi - lo) / 2;
+}
+
+module bounds;
+use equal::indexer;
+
+fn count(p: i64, key: i64, lo: i64, hi: i64,
+         phase: i64, start: i64, stop: i64, total: i64) -> i64 {
+    if lo >= hi {
+        if phase == 1 {
+            return count(p, key, start, stop, 0, 0, 0, total);
+        }
+        return total;
+    }
+    let mid = indexer::middle(lo, hi);
+    let x = load8(p + mid);
+    if x < key {
+        return count(p, key, mid + 1, hi, phase, start, stop, total);
+    }
+    if x > key {
+        return count(p, key, lo, mid, phase, start, stop, total);
+    }
+    if phase == 2 {
+        return count(p, key, lo, mid, 1, mid + 1, hi, total + 1);
+    }
+    if phase == 1 {
+        return count(p, key, lo, mid, 1, start, stop, total + (hi - mid));
+    }
+    return count(p, key, mid + 1, hi, 0, start, stop, total + (mid - lo + 1));
+}
+
+pub fn multiplicity(p: i64, n: i64, key: i64) -> i64 {
+    return count(p, key, 0, n, 2, 0, 0, 0);
+}

@@ -1,0 +1,267 @@
+namespace Records
+open Stable Obs
+
+def dest (n : Int) := 1024+n
+def bin (n : Int) (k : Key) := dest n+4096+512*(k.val : Int)
+def slot (n : Int) (k : Key) := dest n+8192+2*(k.val : Int)
+def countAt (a : Heap) (p : Int) := a p + 256*a (p+1)
+def Stored (n : Int) (a : Heap) (bs : Bins) :=
+  ∀ k, countAt a (slot n k) = (bs k).length ∧ Rows a (bin n k) (bs k)
+theorem count_bound (xs : List Row) (k : Key) : (distribute xs k).length ≤ xs.length := by
+  rw [contents]
+  exact List.length_filter_le _ _
+
+theorem clearCounts (n : Int) (a : Heap) (i : Nat) (lim : i ≤ 16) :
+    ∃ b, Machine.Path n .start a (.s0 i) b i ∧
+      ∀ j : Int, 0 ≤ j → j < i → b (dest n+8192+j) = 0 := by
+  induction i with
+  | zero =>
+    refine ⟨a,one (ws := []) rfl (by simp [Within]),?_⟩
+    intro j l u
+    omega
+  | succ i ih =>
+    obtain ⟨b,path,zero⟩ := ih (by omega)
+    let q := dest n + 8192 + i
+    have edge : Machine.step n (.s0 i) b = some ⟨.s0 (i+1),1,[(q,0)]⟩ := by
+      simp [Machine.step,show (i : Int) < 16 by omega,q,dest]
+    have safe : Within (1024+n) (Machine.limit n) [(q,0)] := by
+      simp [Within,q,dest,Machine.limit]; omega
+    rw [Int.natCast_succ]
+    refine ⟨_,path.trans (one edge safe),?_⟩
+    intro j l u
+    by_cases eq : j = i
+    · simp [applyAll,write,q,eq]
+    · simp only [applyAll,write,if_neg (show dest n+8192+j ≠ q by dsimp [q]; omega)]
+      exact zero _ l (by omega)
+
+def recordWrites (n : Int) (x : Row) (xs : List Row) : Writes :=
+  let ys := distribute xs x.1
+  let s := slot n x.1
+  let c : Int := ys.length + 1
+  pair (bin n x.1+width ys) x ++ [(s,c%256),(s+1,c/256)]
+
+theorem safeRecord (n : Int) (x : Row) (xs : List Row) (lim : xs.length < 256) :
+    Within (1024+n) (Machine.limit n) (recordWrites n x xs) := by
+  have := count_bound xs x.1
+  have := bounds x
+  simp [Within,recordWrites,Machine.limit,bin,slot,dest,pair,width]
+  omega
+
+theorem update (n : Int) (x : Row) (xs : List Row) (a : Heap)
+    (lim : xs.length < 256) (stored : Stored n a (distribute xs)) :
+    Stored n (applyAll a (recordWrites n x xs)) (distribute (xs ++ [x])) := by
+  have extend : distribute (xs ++ [x]) = put (distribute xs) x := by simp [distribute]
+  rw [extend]
+  intro k
+  let ys := distribute xs x.1
+  let q := bin n x.1 + width ys
+  let s := slot n x.1
+  let c : Int := ys.length+1
+  let b := applyAll a (pair q x)
+  let d := write (write b s (c%256)) (s+1) (c/256)
+  have cap : ys.length < 256 := Nat.lt_of_le_of_lt (count_bound _ _) lim
+  have range : dest n+4096 ≤ q ∧ q+1 < dest n+8192 := by
+    dsimp [q,bin,width]; omega
+  have last : dest n+8192 ≤ s := by dsimp [s,slot]; omega
+  have keepBins : Frame b d s (s+2) := by
+    intro i out
+    simp only [d,write,if_neg (show i ≠ s+1 by omega),if_neg (show i ≠ s by omega)]
+  have keepOther : Frame a b q (q+2) := outside (safe _ (by omega) (by omega)) _
+  change countAt d (slot n k) = _ ∧ Rows d (bin n k) _
+  by_cases eq : x.1 = k
+  · subst k
+    simp only [put,beq_self_eq_true,if_true,List.length_append,List.length_cons,
+      List.length_nil,Int.natCast_add,Int.natCast_one]
+    constructor
+    · change d s + 256*d (s+1) = c
+      simp [d,write,if_neg (show s ≠ s+1 by omega)]
+      omega
+    · refine keep (placed a (bin n x.1) ys x (stored x.1).2) ?_
+      rw [width_append,width_single]
+      intro i _ u
+      apply keepBins
+      dsimp [q,ys] at range
+      omega
+  · have neq : (x.1.val : Int) ≠ k.val := by exact_mod_cast (fun h => eq (Fin.ext h) : x.1.val ≠ k.val)
+    simp [put,eq]
+    have count (i : Int) (l : slot n k ≤ i) (u : i ≤ slot n k+1) : d i = a i := by
+      rw [keepBins i (by dsimp [s,slot] at *; omega),keepOther i (by dsimp [slot] at l; omega)]
+    constructor
+    · unfold countAt
+      rw [count _ (by omega) (by omega),count _ (by omega) (by omega)]
+      exact (stored k).1
+    · have small := count_bound xs k
+      refine keep (stored k).2 ?_
+      intro i l u
+      rw [keepBins i (by dsimp [bin,width] at u; omega),keepOther i ?_]
+      dsimp [q,bin,width] at *
+      omega
+
+theorem fillBins (n : Int) (a : Heap) (xs : List Row) (lim : xs.length ≤ 256)
+    (space : width xs ≤ n) (input : Rows a 1024 xs) :
+    ∃ b, Machine.Path n .start a (.s1 (width xs)) b (17+2*xs.length) ∧
+      Stored n b (distribute xs) := by
+  induction xs using snoc with
+  | nil =>
+    obtain ⟨b,path,zero⟩ := clearCounts n a 16 (by omega)
+    have leave : Machine.Path n (.s0 16) b (.s1 0) b 1 :=
+      one (ws := []) (by simp [Machine.step]) (by simp [Within])
+    refine ⟨b,path.trans leave,?_⟩
+    intro k
+    have lo : b (slot n k) = 0 := zero _ (by omega) (by omega)
+    have hi : b (slot n k+1) = 0 := by
+      rw [slot,Int.add_assoc (dest n+8192)]
+      apply zero <;> omega
+    exact ⟨by simp [countAt,lo,hi,distribute],by trivial⟩
+  | append_singleton xs x ih =>
+    rw [width_append,width_single] at space ⊢
+    simp only [List.length_append,List.length_cons,List.length_nil] at lim ⊢
+    obtain ⟨b,path,stored⟩ := ih (by omega) (by omega) (join.mp input).1
+    obtain ⟨hk,hv⟩ := current path (by omega) input
+    have bound := count_bound xs x.1
+    have offset := (stored x.1).1
+    unfold countAt slot dest at offset
+    have addr : 1024+(width xs+1) ≠
+        1024+n+4096+512*(x.1.val : Int)+2*(distribute xs x.1).length := by omega
+    have edge : Machine.step n (.s1 (width xs)) b =
+        some ⟨.s1 (width xs+2),2,recordWrites n x xs⟩ := by
+      simp only [Machine.step,if_pos (show width xs+1 < n by omega),hk,key,offset,
+        if_pos (show ((distribute xs x.1).length : Int) < 256 by omega),
+        write,if_neg addr,hv]
+      rfl
+    rw [show 17+2*(xs.length+1) = 17+2*xs.length+2 by omega]
+    exact ⟨_,path.trans (one edge (safeRecord _ _ _ (by omega))),update _ _ _ _ (by omega) stored⟩
+
+theorem copyRows (n : Int) (a : Heap) (k : Key) (j l c : Int) (xs : List Row)
+    (read : Rows a (bin n k+2*j) xs)
+    (start : 0 ≤ j) (count : j+xs.length = c) (cap : c ≤ 256)
+    (pos : 0 ≤ l) (room : l+width xs ≤ 4096) :
+    ∃ b, Machine.Path n (.s3 k.val l c j) a (.s2 (k.val+1) (l+width xs)) b (xs.length+1) ∧
+      Rows b (dest n+l) xs ∧ Frame a b (dest n+l) (dest n+4096) := by
+  induction xs generalizing j l a with
+  | nil =>
+    refine ⟨a,one (ws := []) ?_ (by simp [Within]),by trivial,fun _ _ => rfl⟩
+    simp [Machine.step,show ¬j < c by simp at count; omega]
+  | cons x xs ih =>
+    have more : j < c := by simp only [List.length_cons,Int.natCast_succ] at count; omega
+    have rest : j+1+xs.length = c := by simp only [List.length_cons,Int.natCast_succ] at count; omega
+    rw [width_cons] at room
+    have non := nonneg xs
+    let q := dest n+l
+    let b := applyAll a (pair q x)
+    have preserve : Frame a b q (q+2) := outside (safe _ (by omega) (by omega)) _
+    have source : q+1 < bin n k+2*j := by dsimp [q,bin]; omega
+    obtain ⟨head,tail⟩ := join.mp (show Rows a (bin n k+2*j) ([x] ++ xs) from read)
+    rw [width_single,show bin n k+2*j+2 = bin n k+2*(j+1) by omega] at tail
+    obtain ⟨hk,hv⟩ := singleton.mp head
+    have edge : Machine.step n (.s3 k.val l c j) a =
+        some ⟨.s3 k.val (l+2) c (j+1),1,pair q x⟩ := by
+      unfold bin dest at hk hv
+      have neq : 1024+n+4096+512*(k.val : Int)+2*j+1 ≠ 1024+n+l := by omega
+      simp only [Machine.step,if_pos (show j < c ∧ j < 256 by omega),hk,write,if_neg neq,hv]
+      rfl
+    have valid : Within (1024+n) (Machine.limit n) (pair q x) :=
+      safe _ (by dsimp [q,dest]; omega) (by dsimp [q,dest,Machine.limit]; omega)
+    have tail' : Rows b (bin n k+2*(j+1)) xs := keep tail (by
+      intro i low _
+      exact preserve i (.inr (by omega)))
+    obtain ⟨d,path,out,frame⟩ := ih b (j+1) (l+2) tail' (by omega) rest (by omega) (by omega)
+    rw [width_cons, show l+(width xs+2) = l+2+width xs by omega,
+      List.length_cons,show xs.length+1+1 = 1+(xs.length+1) by omega]
+    refine ⟨d,(one edge valid).trans path,?_,?_⟩
+    · apply (join (xs := [x]) (ys := xs)).mpr
+      rw [width_single,Int.add_assoc]
+      refine ⟨keep (a := b) ?_ ?_,out⟩
+      · rw [singleton]
+        simp [b,pair,q,applyAll,write]; omega
+      · intro i _ u
+        rw [width_single] at u
+        exact frame i (.inl (by omega))
+    · intro i outside
+      exact (frame i (by omega)).trans (preserve i (by dsimp [q]; omega))
+
+theorem collect (n : Int) (a : Heap) (xs : List Row) (lim : xs.length ≤ 256)
+    (ks : List Key) (k : Nat) (l : Int) (left : k+ks.length = 8)
+    (order : ks.map Fin.val = List.range' k ks.length)
+    (pos : 0 ≤ l) (room : l+width (ks.flatMap (distribute xs)) ≤ 4096)
+    (stored : Stored n a (distribute xs)) :
+    let ys := ks.flatMap (distribute xs)
+    ∃ b, Machine.Path n (.s2 k l) a (.s2 8 (l+width ys)) b (ys.length+2*ks.length) ∧
+      Rows b (dest n+l) ys ∧ Frame a b (dest n+l) (dest n+4096) := by
+  induction ks generalizing k l a with
+  | nil =>
+    simp at left
+    subst k
+    simp only [List.flatMap_nil,width_nil,Int.add_zero,List.length_nil,Nat.mul_zero]
+    exact ⟨a,.refl,by trivial,fun _ _ => rfl⟩
+  | cons key ks ih =>
+    simp only [List.map_cons,List.length_cons,List.range'_succ,List.cons.injEq] at order
+    rcases order with ⟨rfl,next⟩
+    simp only [List.flatMap_cons,width_append] at room
+    let ys := distribute xs key
+    let zs := ks.flatMap (distribute xs)
+    have y := nonneg ys
+    have z := nonneg zs
+    change l+(width ys+width zs) ≤ 4096 at room
+    have count : (ys.length : Int) ≤ 256 := by
+      have := Nat.le_trans (count_bound xs key) lim
+      unfold ys; omega
+    obtain ⟨num,data⟩ := stored key
+    have enter : Machine.Path n (.s2 key.val l) a (.s3 key.val l ys.length 0) a 1 := by
+      apply one (ws := [])
+      · unfold countAt slot dest at num
+        simp only [Machine.step,if_pos (show (key.val : Int) < 8 by omega),num]
+        rfl
+      · simp [Within]
+    obtain ⟨b,copy,out,frame⟩ := copyRows n a key 0 l ys.length ys
+      (by simpa using data) (by omega) (by omega) count pos (by omega)
+    have preservedBins : Stored n b (distribute xs) := by
+      intro i
+      obtain ⟨c,r⟩ := stored i
+      constructor
+      · unfold countAt
+        rw [frame _ (.inr (by dsimp [slot]; omega)),frame _ (.inr (by dsimp [slot]; omega))]
+        exact c
+      · exact keep r (by intro j low _; exact frame _ (.inr (by dsimp [bin] at low; omega)))
+    obtain ⟨d,path,out',frame'⟩ := ih b (key.val+1) (l+width ys)
+      (by simp at left; omega) next (by omega) (by change l+width ys+width zs ≤ 4096; omega)
+      preservedBins
+    rw [Int.natCast_succ] at path
+    simp only [List.flatMap_cons,width_append,List.length_append,List.length_cons]
+    change ∃ d, Machine.Path n _ _ (.s2 8 (l+(width ys+width zs))) d
+      (ys.length+zs.length+2*(ks.length+1)) ∧ Rows d _ (ys ++ zs) ∧ Frame _ d _ _
+    rw [← Int.add_assoc,show ys.length+zs.length+2*(ks.length+1) =
+      1+(ys.length+1)+(zs.length+2*ks.length) by omega]
+    refine ⟨d,(enter.trans copy).trans path,?_,?_⟩
+    · rw [join,Int.add_assoc]
+      exact ⟨keep out (by intro j _ u; exact frame' _ (.inl (by omega))),out'⟩
+    · intro j outside
+      exact (frame' j (by omega)).trans (frame j outside)
+
+theorem scatter_correct (xs : List Row) (lim : xs.length ≤ 256) :
+    Correct xs 10001 (3*xs.length+35) := by
+  apply finish lim (scatter_run xs lim).1
+  intro a input
+  let n := width xs
+  obtain ⟨b,path,stored⟩ := fillBins n a xs lim (Int.le_refl _) input
+  have beginGather : Machine.Path n (.s1 n) b (.s2 0 0) b 1 := by
+    apply one (ws := [])
+    · simp [Machine.step]; omega
+    · simp [Within]
+  have sortedEq : (List.finRange 8).flatMap (distribute xs) = sorted xs := (agree xs).2
+  have bound : 0+width ((List.finRange 8).flatMap (distribute xs)) ≤ 4096 := by
+    rw [sortedEq,same]
+    unfold width
+    omega
+  obtain ⟨d,gather,content,_⟩ := collect n b xs lim (List.finRange 8) 0 0
+    (by simp) (by decide +kernel) (by omega) bound stored
+  rw [sortedEq,same,Int.zero_add,(preserved xs).1.length_eq,List.length_finRange] at gather
+  rw [sortedEq,Int.add_zero] at content
+  have leave : Machine.Path n (.s2 8 n) d (.done (dest n) n) d 1 :=
+    one (ws := []) (by simp [Machine.step,dest]) (by simp [Within])
+  have run := ((path.trans beginGather).trans gather).trans leave
+  rw [show 17+2*xs.length+1+(xs.length+2*8)+1 = 3*xs.length+35 by omega] at run
+  exact ⟨d,run,content⟩
+
+#print axioms scatter_correct
+end Records

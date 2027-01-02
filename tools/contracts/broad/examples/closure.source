@@ -1,0 +1,10 @@
+module sample;
+
+fn apply(f: Fn(i64) -> i64, x: i64) -> i64 {
+    return f(x);
+}
+
+pub fn add(x: i64, y: i64) -> i64 {
+    let offset: Fn(i64) -> i64 = fn(t: i64) -> i64 { return t + y; };
+    return apply(offset, x);
+}

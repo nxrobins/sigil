@@ -1,0 +1,38 @@
+namespace Contracts.Guest
+
+theorem all_budget_prefix (m : Memory) (p : Int) (xs : List UInt8)
+    (hl : limits fn8 p xs.length 0) (hx : reads m p 0 xs) (b : Nat) :
+    let r := meaning reference false xs.length 0 0 0 true xs
+    let part := xs.takeWhile fun x => x.toNat < 128
+    let v := (packedAnswer fn8 p xs.length r).result
+    meter (invoke fn8 m p xs.length) b = expected ⟨v, r.debits⟩ b ∧
+      r.debits.length = part.length + 1 ∧ v % 4294967296 = (part.length : Int) ∧
+      reads m (v / 4294967296) 0 part := by
+  have ⟨c, o⟩ := guest.2
+  have model := c m p 0 xs hl (by intro h; cases h) (by rw [show off fn8.keyed = 0 from rfl, Int.add_zero]; exact hx) b
+  have selected := (o rfl m p 0 xs hl (by rw [show off fn8.keyed = 0 from rfl, Int.add_zero]; exact hx)).2.2.2
+  have paid := prefix_reference xs 0 0
+  simp only [Nat.zero_add] at paid
+  have eqn := paid.1
+  refine ⟨?_,paid.2,?_⟩
+  · rw [show off fn8.keyed = 0 from rfl, Int.add_zero] at model
+    exact model
+  · have equal : ∀ k : Nat, (xs.takeWhile fun x => x.toNat < 128).length = k →
+        xs.take k = xs.takeWhile fun x => x.toNat < 128 := by
+      intro k h
+      subst k
+      clear selected model hl paid eqn hx
+      induction xs with
+      | nil => rfl
+      | cons x xs ih =>
+        by_cases seven : x.toNat < 128 <;> simp [seven, ih]
+    have takeEq := equal _ rfl
+    let r := meaning reference false xs.length 0 0 0 true xs
+    have part : xs.take r.result.toNat = xs.takeWhile fun x => x.toNat < 128 := by
+      dsimp only [r]
+      rw [eqn, Int.toNat_natCast, takeEq]
+    rw [← part]
+    exact selected
+
+#print axioms all_budget_prefix
+end Contracts.Guest

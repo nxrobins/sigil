@@ -1,0 +1,10 @@
+end Stable
+namespace Records
+open Obs Stable
+
+/-- Both negative cases use two records with key zero. -/
+def sample (x y : UInt8) : List Row := [(0,x),(0,y)]
+def data (x y : UInt8) : Heap :=
+  fun i => if i = 1025 then x.toNat else if i = 1027 then y.toNat else 0
+
+end Records

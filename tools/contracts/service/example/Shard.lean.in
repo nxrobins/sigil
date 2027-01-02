@@ -1,0 +1,67 @@
+namespace Inbox
+open Broad
+
+/-- The Public shard index is a byte sum. It is not a unique content ID. -/
+def slot (xs : List UInt8) (seed : Int := 0) : Int :=
+  xs.foldl (fun a b => (a+b.toNat) % 256) seed
+
+def laidOut (m : Memory) (i : Int) : List UInt8 → Prop
+  | [] => True
+  | x::xs => m (i+1024) = x ∧ laidOut m (i+1) xs
+
+theorem layout (m : Memory) (i : Int) (xs : List UInt8) :
+    ∃ init, laidOut init i xs ∧ Frame m init (i+1024) (i+1024+xs.length) := by
+  induction xs generalizing i with
+  | nil => exact ⟨m,trivial,fun _ _ => rfl⟩
+  | cons x xs ih =>
+    obtain ⟨a,h,f⟩ := ih (i+1)
+    refine ⟨store a (i+1024) x, ?_, ?_⟩
+    · have unchanged (ys : List UInt8) (j : Int) (hj : i < j) (ok : laidOut a j ys) :
+          laidOut (store a (i+1024) x) j ys := by
+        induction ys generalizing j with
+        | nil => trivial
+        | cons y ys tail =>
+          exact ⟨by simpa [store,show j+1024 ≠ i+1024 by omega] using ok.1,
+            tail (j+1) (by omega) ok.2⟩
+      exact ⟨by simp [store],unchanged xs (i+1) (by omega) h⟩
+    · intro j hj
+      simp only [List.length_cons,Int.natCast_succ] at hj
+      rw [store,if_neg (by omega)]
+      exact f j (by omega)
+
+theorem scan (m : Memory) (n i a : Int) (xs : List UInt8)
+    (dom : 0 ≤ i ∧ i+xs.length = n ∧ n ≤ 4096 ∧ 0 ≤ a ∧ a < 256)
+    (input : laidOut m i xs) :
+    Visit Move [1024,n] 1024 1024 [5,i,a] m (n-i) (slot xs a) (xs.length+1) m := by
+  induction xs generalizing i a with
+  | nil =>
+    simp only [List.length_nil,Int.natCast_zero] at dom
+    have e := Move.path1 m n i a
+    repeat' specialize e (by omega)
+    exact Visit.stop e rfl
+  | cons x xs ih =>
+    simp only [List.length_cons,Int.natCast_succ] at dom
+    have rb := x.toNat_lt
+    have e := Move.path2 m n i a x.toNat
+    repeat' specialize e (by first | rw [input.1] | omega)
+    have next := ih (i+1) ((a+x.toNat)%256) (by omega) input.2
+    have run := Visit.more e rfl next
+    rw [show (x::xs).length+1 = (1:Int).toNat+(xs.length+1) by simp; omega]
+    exact run
+
+theorem guest (xs : List UInt8) (fits : xs.length ≤ 4096) (m : Memory)
+    (input : laidOut m 0 xs) :
+    let n : Int := xs.length
+    Visit Move [1024,n] 1024 1024 [] m (n+1) (slot xs) (xs.length+1) m ∧
+    Run Branch (n+1) (slot xs) (slot xs) (xs.length+1) (xs.length+1) := by
+  have e := Move.path0 m xs.length (by omega) (by omega)
+  have next := scan m xs.length 0 0 xs (by omega) input
+  rw [Int.sub_zero] at next
+  have result := Visit.more e rfl next
+  change Visit Move _ _ _ _ _ _ _ ((0:Int).toNat+(xs.length+1)) _ at result
+  simp only [Int.toNat_zero,Nat.zero_add] at result
+  exact ⟨result,(visit_correct safe result).2⟩
+
+#print axioms layout
+#print axioms guest
+end Inbox

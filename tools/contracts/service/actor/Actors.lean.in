@@ -1,0 +1,393 @@
+import Std
+
+/- A serialized mailbox. The coordinator supplies authenticated principals
+   and an immutable policy. All values here are public model data. -/
+namespace ServiceActors
+
+structure Ticket (α : Type) where
+  id : Nat
+  sender : Nat
+  payload : α
+  deriving DecidableEq
+
+inductive Request (α : Type) where
+  | post (ticket : Ticket α)
+  | pump (actor : Nat)
+  | cancel (actor id : Nat)
+  | resume (actor : Nat)
+  | yield
+  deriving DecidableEq
+
+inductive Reason where
+  | denied | invalid | spent | full | paused | notHead | active
+  deriving DecidableEq
+
+inductive Outcome where
+  | delivered | restarted | fault
+  deriving DecidableEq
+
+inductive Reply (α σ : Type) where
+  | accepted (ticket : Ticket α)
+  | attempted (ticket : Ticket α) (dirty : σ) (result : Outcome)
+  | cancelled (ticket : Ticket α)
+  | refused (reason : Reason)
+  | resumed | idle
+  deriving DecidableEq
+
+structure Policy (α σ : Type) where
+  issue : Nat → Option (Nat × α)
+  grant : Request α → Bool
+  capacity : Nat
+  maxRestarts : Nat
+  initial : σ
+  reset : σ
+  /-- Dirty state includes any writes before a fault. True signals a fault. -/
+  handle : σ → α → σ × Bool
+
+structure State (α σ : Type) where
+  queue : List (Ticket α)
+  retired : List (Ticket α)
+  data : σ
+  restarts : Nat
+  stopped : Bool
+  deriving DecidableEq
+
+variable {α σ : Type}
+
+def start (p : Policy α σ) : State α σ := ⟨[], [], p.initial, 0, false⟩
+
+def State.transferred (s : State α σ) := s.retired ++ s.queue
+
+def Valid (p : Policy α σ) (s : State α σ) : Prop :=
+  (s.transferred.map Ticket.id).Nodup ∧
+  (∀ t ∈ s.transferred, p.issue t.id = some (t.sender, t.payload) ∧ p.grant (.post t) = true) ∧
+  s.queue.length ≤ p.capacity ∧ s.restarts ≤ p.maxRestarts
+
+def Reply.added : Reply α σ → List (Ticket α)
+  | .accepted t => [t]
+  | _ => []
+
+def Reply.removed : Reply α σ → List (Ticket α)
+  | .cancelled t | .attempted t .. => [t]
+  | _ => []
+
+def serve (p : Policy α σ) (s : State α σ) (t : Ticket α) (tail : List (Ticket α)) :
+    State α σ × Reply α σ :=
+  let cut := {s with retired := s.retired ++ [t], queue := tail}
+  let (dirty, failed) := p.handle s.data t.payload
+  if failed then
+    if s.restarts < p.maxRestarts then
+      ({cut with data := p.reset, restarts := s.restarts + 1}, .attempted t dirty .restarted)
+    else
+      ({cut with data := dirty, stopped := true}, .attempted t dirty .fault)
+  else
+    ({cut with data := dirty}, .attempted t dirty .delivered)
+
+variable [DecidableEq α]
+
+def step (p : Policy α σ) (s : State α σ) (r : Request α) : State α σ × Reply α σ :=
+  if p.grant r then
+    match r with
+    | .post t =>
+      if p.issue t.id ≠ some (t.sender, t.payload) then (s, .refused .invalid)
+      else if t.id ∈ s.transferred.map Ticket.id then (s, .refused .spent)
+      else if s.queue.length < p.capacity then
+        ({s with queue := s.queue ++ [t]}, .accepted t)
+      else (s, .refused .full)
+    | .cancel actor id =>
+      match s.queue with
+      | t :: tail =>
+        if actor = t.sender ∧ id = t.id then
+          ({s with retired := s.retired ++ [t], queue := tail}, .cancelled t)
+        else (s, .refused .notHead)
+      | [] => (s, .refused .notHead)
+    | .resume _ =>
+      if s.stopped then ({s with stopped := false}, .resumed) else (s, .refused .active)
+    | .pump _ =>
+      if s.stopped then (s, .refused .paused)
+      else match s.queue with
+        | [] => (s, .idle)
+        | t :: tail => serve p s t tail
+    | .yield => (s, .idle)
+  else (s, .refused .denied)
+
+def run (p : Policy α σ) (s : State α σ) : List (Request α) → State α σ × List (Reply α σ)
+  | [] => (s, [])
+  | r :: rs =>
+    let next := step p s r
+    let rest := run p next.1 rs
+    (rest.1, next.2 :: rest.2)
+
+theorem denial (p : Policy α σ) (s : State α σ) (r : Request α) (h : p.grant r = false) :
+    step p s r = (s, .refused .denied) := by simp [step, h]
+
+theorem fault_retains {p : Policy α σ} {s : State α σ} {actor t tail dirty}
+    (grant : p.grant (.pump actor) = true) (live : s.stopped = false)
+    (q : s.queue = t :: tail) (failed : p.handle s.data t.payload = (dirty, true))
+    (used : p.maxRestarts ≤ s.restarts) :
+    step p s (.pump actor) =
+      ({s with queue := tail, retired := s.retired ++ [t], data := dirty, stopped := true},
+       .attempted t dirty .fault) := by
+  simp [step, grant, live, q, serve, failed, Nat.not_lt.mpr used]
+
+theorem restart {p : Policy α σ} {s : State α σ} {actor t tail dirty}
+    (grant : p.grant (.pump actor) = true) (live : s.stopped = false)
+    (q : s.queue = t :: tail) (failed : p.handle s.data t.payload = (dirty, true))
+    (room : s.restarts < p.maxRestarts) :
+    step p s (.pump actor) =
+      ({s with queue := tail, retired := s.retired ++ [t], data := p.reset, restarts := s.restarts + 1}, .attempted t dirty .restarted) := by
+  simp [step, grant, live, q, serve, failed, room]
+
+theorem resume_retains {p : Policy α σ} {s : State α σ} {actor}
+    (grant : p.grant (.resume actor) = true) (stopped : s.stopped = true) :
+    step p s (.resume actor) = ({s with stopped := false}, .resumed) := by
+  simp [step, grant, stopped]
+
+theorem cancellation {p : Policy α σ} {s : State α σ} {t : Ticket α} {tail}
+    (grant : p.grant (.cancel t.sender t.id) = true) (q : s.queue = t :: tail) :
+    step p s (.cancel t.sender t.id) =
+      ({s with queue := tail, retired := s.retired ++ [t]}, .cancelled t) := by
+  simp [step, grant, q]
+
+theorem transfer {p : Policy α σ} {s : State α σ} {t : Ticket α}
+    (grant : p.grant (.post t) = true) (issued : p.issue t.id = some (t.sender, t.payload))
+    (fresh : t.id ∉ s.transferred.map Ticket.id) (room : s.queue.length < p.capacity) :
+    step p s (.post t) = ({s with queue := s.queue ++ [t]}, .accepted t) := by
+  simp [step, grant, issued, fresh, room]
+
+theorem no_reuse {p : Policy α σ} {s : State α σ} {t : Ticket α}
+    (grant : p.grant (.post t) = true) (issued : p.issue t.id = some (t.sender, t.payload))
+    (used : t.id ∈ s.transferred.map Ticket.id) :
+    step p s (.post t) = (s, .refused .spent) := by
+  simp [step, grant, issued, used]
+
+theorem compose (p : Policy α σ) (s : State α σ) (xs ys : List (Request α)) :
+    run p s (xs ++ ys) =
+      ((run p (run p s xs).1 ys).1, (run p s xs).2 ++ (run p (run p s xs).1 ys).2) := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons x xs ih => simp only [run, List.cons_append, ih]
+
+omit [DecidableEq α] in
+theorem start_valid (p : Policy α σ) : Valid p (start p) := by
+  simp [start, Valid, State.transferred]
+
+omit [DecidableEq α] in
+private theorem posted {p : Policy α σ} {s : State α σ} {t : Ticket α}
+    (v : Valid p s) (grant : p.grant (.post t) = true)
+    (issued : p.issue t.id = some (t.sender, t.payload))
+    (fresh : t.id ∉ s.transferred.map Ticket.id) (room : s.queue.length < p.capacity) :
+    Valid p {s with queue := s.queue ++ [t]} := by
+  have eq : ({s with queue := s.queue ++ [t]} : State α σ).transferred = s.transferred ++ [t] := (List.append_assoc s.retired s.queue [t]).symm
+  simp only [Valid, eq, List.map_append, List.map_singleton]
+  refine ⟨List.nodup_append.mpr ⟨v.1, by simp, ?_⟩, ?_, by simpa using Nat.succ_le_of_lt room, v.2.2.2⟩
+  · intro a ha b hb
+    obtain rfl := List.mem_singleton.mp hb
+    exact fun e => fresh (e ▸ ha)
+  · intro u hu
+    rcases List.mem_append.mp hu with h | h
+    · exact v.2.1 u h
+    obtain rfl := List.mem_singleton.mp h
+    exact ⟨issued, grant⟩
+
+omit [DecidableEq α] in
+private theorem cut {p : Policy α σ} {s : State α σ} {t tail}
+    (v : Valid p s) (q : s.queue = t :: tail) (d : σ) (n : Nat)
+    (bound : n ≤ p.maxRestarts) (paused : Bool) :
+    Valid p ⟨tail, s.retired ++ [t], d, n, paused⟩ := by
+  have len := v.2.2.1
+  rw [q, List.length_cons] at len
+  have eq : s.retired ++ [t] ++ tail = s.transferred := by
+    simp [State.transferred, q]
+  simp only [Valid, State.transferred, eq]
+  exact ⟨v.1, v.2.1, by omega, bound⟩
+
+theorem preserves {p : Policy α σ} {s : State α σ} (v : Valid p s) (r : Request α) :
+    Valid p (step p s r).1 := by
+  by_cases g : p.grant r = true
+  · cases r with
+    | post t =>
+      simp only [step, g, if_true]
+      split
+      · exact v
+      next issued =>
+        split
+        · exact v
+        next fresh =>
+          split
+          · exact posted v g (by simpa using issued) fresh (by assumption)
+          exact v
+    | cancel a id =>
+      cases q : s.queue with
+      | nil => simpa [step, g, q] using v
+      | cons t ts =>
+        simp only [step, g, if_true, q]
+        split
+        · exact cut v q _ _ v.2.2.2 _
+        exact v
+    | resume a =>
+      simp only [step, g, if_true]
+      split <;> exact v
+    | yield => simpa [step, g] using v
+    | pump a =>
+      cases q : s.queue with
+      | nil => simp only [step, g, if_true, q]; split <;> exact v
+      | cons t ts =>
+        simp only [step, g, if_true, q]
+        split
+        · exact v
+        simp only [serve]
+        split
+        · split
+          · exact cut v q _ _ (by assumption) _
+          exact cut v q _ _ v.2.2.2 _
+        exact cut v q _ _ v.2.2.2 _
+  simpa [step, g] using v
+
+
+/-- Every terminal event consumes the current head, including cancellation
+    and both kinds of fault. The two equations expose every retained item. -/
+def Ordered (s f : State α σ) (rs : List (Reply α σ)) : Prop :=
+  s.queue ++ rs.flatMap Reply.added = rs.flatMap Reply.removed ++ f.queue ∧
+  f.retired = s.retired ++ rs.flatMap Reply.removed
+
+theorem one_ordered (p : Policy α σ) (s : State α σ) (r : Request α) :
+    Ordered s (step p s r).1 [(step p s r).2] := by
+  by_cases g : p.grant r = true
+  · cases r <;> simp only [step, g, if_true]
+    all_goals try simp only [serve]
+    all_goals repeat' split
+    all_goals simp_all [Ordered, Reply.added, Reply.removed]
+  simp [step, g, Ordered, Reply.added, Reply.removed]
+
+theorem ordered (p : Policy α σ) (s : State α σ) (rs : List (Request α)) :
+    Ordered s (run p s rs).1 (run p s rs).2 := by
+  induction rs generalizing s with
+  | nil => simp [Ordered, run]
+  | cons r rs ih =>
+    obtain ⟨a, b⟩ := one_ordered p s r
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil] at a b
+    obtain ⟨c, d⟩ := ih (step p s r).1
+    simp only [run, Ordered, List.flatMap_cons]
+    constructor
+    · rw [← List.append_assoc, a, List.append_assoc, c, List.append_assoc]
+    rw [d, b, List.append_assoc]
+
+theorem safety {p : Policy α σ} {s : State α σ} (v : Valid p s) (rs : List (Request α)) :
+    Valid p (run p s rs).1 ∧ Ordered s (run p s rs).1 (run p s rs).2 := by
+  refine ⟨?_, ordered ..⟩
+  induction rs generalizing s with
+  | nil => exact v
+  | cons r rs ih => exact ih (preserves v r)
+
+theorem all_schedules (p : Policy α σ) (rs : List (Request α)) :
+    let out := run p (start p) rs
+    ((out.2.flatMap Reply.added).map Ticket.id).Nodup ∧
+    out.2.flatMap Reply.added = out.2.flatMap Reply.removed ++ out.1.queue ∧
+    Valid p out.1 := by
+  obtain ⟨v, q, retired⟩ := safety (start_valid p) rs
+  simp only [show (start p).queue = [] from rfl, show (start p).retired = [] from rfl,
+    List.nil_append] at q retired
+  refine ⟨?_, q, v⟩
+  change ((run p (start p) rs).2.flatMap Reply.added |>.map Ticket.id).Nodup
+  rw [q, ← retired]
+  exact v.1
+
+
+/-- Scheduling lower bound computed from requests alone. A granted resume
+    makes the next granted pump eligible to count even if the previous
+    pump failed. Other pumps may also remove work. -/
+def credit (p : Policy α σ) (ready : Bool) (r : Request α) : Nat × Bool :=
+  if p.grant r then
+    match r with
+    | .pump _ => (if ready then 1 else 0, false)
+    | .resume _ => (0, true)
+    | _ => (0, ready)
+  else (0, ready)
+
+def opportunities (p : Policy α σ) (ready : Bool) : List (Request α) → Nat
+  | [] => 0
+  | r :: rs => (credit p ready r).1 + opportunities p (credit p ready r).2 rs
+
+private theorem ready_next (p : Policy α σ) (s : State α σ) (r : Request α) (ready : Bool)
+    (h : ready = true → s.stopped = false) :
+    (credit p ready r).2 = true → (step p s r).1.stopped = false := by
+  by_cases g : p.grant r = true
+  · cases r <;> simp only [step, credit, g, if_true]
+    all_goals repeat' split
+    all_goals simp_all
+  simpa [credit, step, g] using h
+
+private theorem paid (p : Policy α σ) (s : State α σ) (r : Request α) (ready : Bool)
+    (h : ready = true → s.stopped = false) (q : 0 < s.queue.length) :
+    (credit p ready r).1 ≤ (step p s r).2.removed.length := by
+  by_cases g : p.grant r = true
+  · cases r <;> simp [credit, g]
+    cases ready with
+    | false => simp
+    | true =>
+      cases eq : s.queue with
+      | nil => simp [eq] at q
+      | cons t ts =>
+        simp only [step, g, if_true, h rfl, eq, serve, Bool.false_eq_true, if_false]
+        repeat' split
+        all_goals simp [Reply.removed]
+  simp [credit, g]
+
+theorem lower_bound (p : Policy α σ) (s : State α σ) (rs : List (Request α)) (ready : Bool)
+    (h : ready = true → s.stopped = false) :
+    min s.queue.length (opportunities p ready rs) ≤
+      ((run p s rs).2.flatMap Reply.removed).length := by
+  induction rs generalizing s ready with
+  | nil => simp [opportunities]
+  | cons r rs ih =>
+    by_cases q : 0 < s.queue.length
+    · have count := congrArg List.length (one_ordered p s r).1
+      simp only [List.length_append, List.flatMap_cons, List.flatMap_nil, List.append_nil] at count
+      have cost := paid p s r ready h q
+      have next := ih _ _ (ready_next p s r ready h)
+      simp only [opportunities, run, List.flatMap_cons, List.length_append]
+      omega
+    omega
+
+theorem progress (p : Policy α σ) (s : State α σ) (rs : List (Request α))
+    {front : List (Ticket α)} (waiting : front <+: s.queue)
+    (enough : front.length ≤ opportunities p (!s.stopped) rs) :
+    front <+: (run p s rs).2.flatMap Reply.removed := by
+  have bound := lower_bound p s rs (!s.stopped) (by simp)
+  have le := Nat.le_trans (Nat.le_min.mpr ⟨waiting.length_le, enough⟩) bound
+  have order := (ordered p s rs).1
+  have pref := waiting.trans (List.prefix_append _ ((run p s rs).2.flatMap Reply.added))
+  rw [order] at pref
+  obtain ⟨rest, eq⟩ := pref
+  have same := congrArg (List.take front.length) eq
+  rw [List.take_append_of_le_length (Nat.le_refl _), List.take_of_length_le (Nat.le_refl _),
+    List.take_append_of_le_length le] at same
+  exact same.symm ▸ List.take_prefix front.length _
+
+def segment (rs : Nat → Request α) (offset n : Nat) : List (Request α) :=
+  List.ofFn (fun i : Fin n => rs (offset + i.val))
+
+def Fair (p : Policy α σ) (rs : Nat → Request α) : Prop :=
+  ∀ offset count (ready : Bool), ∃ n, count ≤ opportunities p ready (segment rs offset n)
+
+theorem eventual {p : Policy α σ} {rs : Nat → Request α} (h : Fair p rs)
+    (s : State α σ) (offset : Nat) :
+    ∃ n, s.queue <+: (run p s (segment rs offset n)).2.flatMap Reply.removed := by
+  obtain ⟨n, enough⟩ := h offset s.queue.length (!s.stopped)
+  exact ⟨n, progress p s _ (List.prefix_refl _) enough⟩
+
+end ServiceActors
+
+#print axioms ServiceActors.all_schedules
+#print axioms ServiceActors.safety
+#print axioms ServiceActors.compose
+#print axioms ServiceActors.denial
+#print axioms ServiceActors.transfer
+#print axioms ServiceActors.no_reuse
+#print axioms ServiceActors.cancellation
+#print axioms ServiceActors.restart
+#print axioms ServiceActors.fault_retains
+#print axioms ServiceActors.resume_retains
+#print axioms ServiceActors.progress
+#print axioms ServiceActors.eventual

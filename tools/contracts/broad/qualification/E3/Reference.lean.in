@@ -1,0 +1,111 @@
+import Std
+
+/- Independent mathematical reading of the decimal contract. The connection
+   between this list presentation and the reviewed JSON remains a human check. -/
+namespace Decimal
+
+def digit (b : Nat) : Prop := 48 ≤ b ∧ b ≤ 57
+instance (b : Nat) : Decidable (digit b) := by unfold digit; infer_instance
+
+def value (xs : List Nat) (a : Nat) : Nat :=
+  xs.foldl (fun v b => 10 * v + (b - 48)) a
+
+def canonical (xs : List Nat) : Prop :=
+  xs ≠ [] ∧ (1 < xs.length → xs.head? ≠ some 48) ∧ ∀ b ∈ xs, digit b
+
+instance (xs : List Nat) : Decidable (canonical xs) := by unfold canonical; infer_instance
+
+def encode : Option Nat → List Nat
+  | none => []
+  | some v => [v % 256, v / 256]
+
+def scan (v : Nat) : List Nat → Nat × List Nat
+  | [] => (1, if v > 65535 then [] else [v % 256, v / 256])
+  | b :: bs =>
+    if digit b then
+      let next := scan (10 * v + (b - 48)) bs
+      (2 + next.1, next.2)
+    else (2, [])
+
+def parse (xs : List Nat) : Nat × List Nat :=
+  if xs = [] ∨ xs.length > 5 then (0, [])
+  else if 1 < xs.length ∧ xs.head? = some 48 then (0, [])
+  else scan 0 xs
+
+theorem scan_value (xs : List Nat) (v : Nat) :
+    (scan v xs).2 =
+      (if (∀ b ∈ xs, digit b) ∧ value xs v ≤ 65535
+       then encode (some (value xs v)) else encode none) := by
+  induction xs generalizing v with
+  | nil =>
+    simp [scan, value, encode]
+    split <;> simp_all
+  | cons b bs ih =>
+    by_cases h : digit b
+    · simp [scan, h, ih, value]
+    · simp [scan, h, encode]
+
+theorem mono (xs : List Nat) (v : Nat) : v ≤ value xs v := by
+  induction xs generalizing v with
+  | nil => exact Nat.le_refl _
+  | cons b bs ih =>
+    change v ≤ value bs (10 * v + (b - 48))
+    exact Nat.le_trans (by omega) (ih (10 * v + (b - 48)))
+
+theorem growth (xs : List Nat) (v : Nat) (len : 5 ≤ xs.length) (pos : 0 < v) :
+    65535 < value xs v := by
+  match xs with
+  | b :: c :: d :: e :: f :: rest =>
+    simp only [value, List.foldl_cons]
+    apply Nat.lt_of_lt_of_le _ (mono rest _)
+    omega
+  | [] | [_] | [_,_] | [_,_,_] | [_,_,_,_] => simp at len
+
+theorem length_ok (xs : List Nat) (ok : canonical xs) (bounded : value xs 0 ≤ 65535) :
+    xs.length ≤ 5 := by
+  cases xs with
+  | nil => simp
+  | cons b bs =>
+    apply Classical.byContradiction
+    intro bad
+    have long : 5 ≤ bs.length := by simp at bad; omega
+    have ne := ok.2.1 (by simp; omega)
+    have first := ok.2.2 b (by simp)
+    simp at ne
+    unfold digit at first
+    have over := growth bs (10 * 0 + (b - 48)) long (by omega)
+    change value bs (10 * 0 + (b - 48)) ≤ 65535 at bounded
+    omega
+
+theorem specification (xs : List Nat) :
+    ((parse xs).2 =
+     if canonical xs ∧ value xs 0 ≤ 65535
+     then encode (some (value xs 0)) else encode none) ∧
+    (canonical xs → value xs 0 ≤ 65535 →
+      value xs 0 % 256 + 256 * (value xs 0 / 256) = value xs 0 ∧ value xs 0 / 256 < 256) := by
+  constructor
+  · unfold parse
+    split
+    · rename_i bad
+      have invalid : ¬(canonical xs ∧ value xs 0 ≤ 65535) := by
+        rintro ⟨ok,limit⟩
+        exact bad.elim ok.1 (Nat.not_lt_of_ge (length_ok xs ok limit))
+      simp [invalid,encode]
+    · rename_i len
+      split
+      · rename_i bad
+        have invalid : ¬(canonical xs ∧ value xs 0 ≤ 65535) := by
+          rintro ⟨ok,_⟩
+          exact ok.2.1 bad.1 bad.2
+        simp [invalid,encode]
+      · rename_i leading
+        have h : 1 < xs.length → xs.head? ≠ some 48 := fun a b => leading ⟨a,b⟩
+        have n : xs ≠ [] := fun e => len (Or.inl e)
+        have iff' : canonical xs ↔ ∀ b ∈ xs, digit b := ⟨fun ok => ok.2.2, fun ds => ⟨n,h,ds⟩⟩
+        simp [scan_value,iff']
+  · intro _ bound
+    exact ⟨Nat.mod_add_div _ _,by omega⟩
+
+end Decimal
+
+#print axioms Decimal.specification

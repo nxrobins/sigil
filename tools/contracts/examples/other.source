@@ -1,0 +1,9 @@
+module tool;
+
+pub fn maximum(x: i64, y: i64) -> i64 {
+    if (y > x) {
+        return y;
+    } else {
+        return x;
+    }
+}

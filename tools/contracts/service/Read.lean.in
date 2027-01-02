@@ -1,0 +1,256 @@
+import Std
+
+namespace ServiceRead
+open Service
+
+abbrev Bytes := List UInt8
+
+structure Policy where
+  principal : Nat
+  resource : Nat
+  generation : Nat
+  invocation : Nat
+  bytes : Bytes
+  cap : Nat
+  grant : Bool
+  deriving DecidableEq, Repr
+
+structure Request where
+  principal : Nat
+  resource : Nat
+  generation : Nat
+  invocation : Nat
+  ticket : Nat
+  offset : Nat
+  limit : Nat
+  deriving DecidableEq, Repr
+
+structure State where
+  received : Bytes
+  ticket : Nat
+  fuel : Nat
+  deriving DecidableEq, Repr
+
+inductive End where
+  | delivered | cancelled | failed
+  deriving DecidableEq, Repr
+
+inductive Reply where
+  | denied | exhausted | eof
+  | data (tag : End) (bytes : Bytes)
+  deriving DecidableEq, Repr
+
+structure Choice where
+  tag : End
+  amount : Nat
+  deriving DecidableEq, Repr
+
+def issue (p : Policy) (s : State) (limit : Nat) : Request :=
+  ⟨p.principal,p.resource,p.generation,p.invocation,s.ticket,s.received.length,limit⟩
+
+def authorized (p : Policy) (s : State) (q : Request) :=
+  p.grant && decide (q = issue p s q.limit ∧ 0 < q.limit ∧ q.limit ≤ p.cap)
+
+def advance (s : State) (chunk : Bytes) : State :=
+  ⟨s.received ++ chunk,s.ticket+1,s.fuel-1⟩
+
+def rest (p : Policy) (s : State) := p.bytes.drop s.received.length
+
+/-- One cooperative session unit precedes every funded import, even at EOF.
+    An unsuccessful provider may already have transferred a prefix. -/
+def step (p : Policy) (s : State) (q : Request) (env : Choice) : State × Reply :=
+  if !authorized p s q then (s,.denied) else
+  if s.fuel = 0 then (s,.exhausted) else
+  if rest p s = [] then (advance s [],.eof) else
+  let n := if env.tag = .delivered then env.amount+1 else env.amount
+  let chunk := (rest p s).take (min q.limit n)
+  (advance s chunk,.data env.tag chunk)
+
+/-- The protocol describes possible replies without trusting the provider's
+    scheduling choices. Endpoints and committed bytes are mandatory. -/
+def Allows (p : Policy) : Interface State Request Reply := fun s q t r =>
+  match r with
+  | .denied => authorized p s q = false ∧ t = s
+  | .exhausted => authorized p s q = true ∧ s.fuel = 0 ∧ t = s
+  | .eof => authorized p s q = true ∧ 0 < s.fuel ∧ rest p s = [] ∧ t = advance s []
+  | .data tag chunk =>
+    authorized p s q = true ∧ 0 < s.fuel ∧ rest p s ≠ [] ∧
+    chunk.length ≤ q.limit ∧ chunk = (rest p s).take chunk.length ∧
+    (tag = .delivered → 0 < chunk.length) ∧ t = advance s chunk
+
+def accepts (p : Policy) (s : State) (q : Request) (t : State) (r : Reply) : Bool :=
+  match r with
+  | .denied => decide (authorized p s q = false ∧ t = s)
+  | .exhausted => decide (authorized p s q = true ∧ s.fuel = 0 ∧ t = s)
+  | .eof => decide (authorized p s q = true ∧ 0 < s.fuel ∧ rest p s = [] ∧ t = advance s [])
+  | .data tag chunk => decide (authorized p s q = true ∧ 0 < s.fuel ∧ rest p s ≠ [] ∧
+    chunk.length ≤ q.limit ∧ chunk = (rest p s).take chunk.length ∧
+    (tag = .delivered → 0 < chunk.length) ∧ t = advance s chunk)
+
+theorem checked (p : Policy) (s : State) (q : Request) (t : State) (r : Reply) :
+    accepts p s q t r = true ↔ Allows p s q t r := by
+  cases r <;> simp only [accepts,Allows,decide_eq_true_eq]
+
+theorem refines (p : Policy) (env : State → Request → Choice) :
+    Refines (Allows p) (fun s q => step p s q (env s q)) := by
+  intro s q
+  simp only [step]
+  split
+  · rename_i ha
+    exact ⟨by simpa using ha,rfl⟩
+  rename_i ha
+  have ok : authorized p s q = true := by simpa using ha
+  split
+  · exact ⟨ok,by assumption,rfl⟩
+  rename_i paid
+  split
+  · exact ⟨ok,by omega,by assumption,rfl⟩
+  rename_i nonempty
+  have cap : 0 < q.limit := by simp [authorized] at ok; exact ok.2.2.1
+  have avail : 0 < (rest p s).length := List.length_pos_iff.mpr nonempty
+  refine ⟨ok,by omega,nonempty,?_,?_,?_,rfl⟩
+  · simp only [List.length_take]; omega
+  · rw [List.length_take]
+    generalize min q.limit _ = k
+    by_cases h : k ≤ (rest p s).length
+    · rw [Nat.min_eq_left h]
+    · rw [Nat.min_eq_right (by omega),List.take_of_length_le (by omega),List.take_length]
+  · intro delivered
+    simp only [List.length_take,if_pos delivered]
+    omega
+
+def Valid (p : Policy) (s : State) := s.received <+: p.bytes
+
+theorem extend {p : Policy} {s : State} {z : Bytes} (valid : Valid p s)
+    (chunk : z = (rest p s).take z.length) : Valid p (advance s z) := by
+  refine ⟨(rest p s).drop z.length,?_⟩
+  change s.received ++ z ++ _ = _
+  rw [List.append_assoc,show z ++ (rest p s).drop z.length = rest p s by
+    exact (congrArg (fun xs => xs ++ (rest p s).drop z.length) chunk).trans (List.take_append_drop _ _)]
+  obtain ⟨suffix,h⟩ := valid
+  simp [rest,← h]
+
+theorem preserve (p : Policy) (s : State) (q : Request) (t : State) (r : Reply)
+    (valid : Valid p s) (ok : Allows p s q t r) : Valid p t := by
+  cases r with
+  | denied => exact ok.2.symm ▸ valid
+  | exhausted => exact ok.2.2.symm ▸ valid
+  | eof => rw [ok.2.2.2]; exact extend valid (by simp)
+  | data tag chunk =>
+    obtain ⟨_,_,_,_,eq,_,rfl⟩ := ok
+    exact extend valid eq
+
+theorem safety {p : Policy} {A : Type} {s t : State} {driver next : Plan Request Reply A}
+    {events : List (Event State Request Reply)} (valid : Valid p s)
+    (run : Cut (Allows p) driver s events next t) : Valid p t :=
+  invariant (Valid p) valid (preserve p) run
+
+theorem denial {p s q t} (h : Allows p s q t .denied) :
+    authorized p s q = false ∧ t = s := h
+
+theorem retained {p s q t tag xs} (h : Allows p s q t (.data tag xs)) :
+    t.received = s.received ++ xs ∧ t.ticket = s.ticket+1 ∧ t.fuel+1 = s.fuel ∧
+    (issue p t q.limit).offset = s.received.length+xs.length := by
+  obtain ⟨_,paid,_,_,_,_,rfl⟩ := h
+  simp [issue,advance]
+  omega
+
+theorem complete {p s q t} (v : Valid p s) (h : Allows p s q t .eof) :
+    t.received = p.bytes := by
+  obtain ⟨_,_,empty,rfl⟩ := h
+  obtain ⟨xs,eq⟩ := v
+  simp [rest,← eq] at empty
+  simp [advance,← eq,empty]
+
+theorem progress {p s q t xs} (v : Valid p s)
+    (h : Allows p s q t (.data .delivered xs)) :
+    p.bytes.length - t.received.length < p.bytes.length - s.received.length := by
+  have more := h.2.2.2.2.2.1 rfl
+  have next := (preserve p s q t _ v h).length_le
+  have len := congrArg List.length (retained h).1
+  rw [List.length_append] at len
+  omega
+/-- Two successful transfers in the same session, even across cancellation
+    or failure, must use consecutive tickets and the committed cursor. -/
+theorem resumed {p s q t tag xs u q' tag' ys}
+    (a : Allows p s q t (.data tag xs)) (b : Allows p t q' u (.data tag' ys)) :
+    q'.ticket = q.ticket+1 ∧ q'.offset = q.offset+xs.length ∧
+    u.received = s.received ++ xs ++ ys := by
+  have qa := a.1
+  have qb := b.1
+  simp only [authorized,Bool.and_eq_true,decide_eq_true_eq] at qa qb
+  have e := qa.2.1
+  have f := qb.2.1
+  have h := retained a
+  have j := retained b
+  rw [e,f]
+  simp [issue,h.1,h.2.1,j.1]
+
+/-- Productive replies reduce remaining work. This particular environment
+    takes at least one byte, charges one unit per call and eventually returns
+    EOF if the caller provides enough requests and fuel.
+    A zero tick bound stops the driver locally with no event. Import fuel
+    exhaustion is instead visible in an exhausted reply event. -/
+def drain (p : Policy) (limit : Nat) : Nat → State → Plan Request Reply Reply
+  | 0, _ => .done .exhausted
+  | ticks+1,s => .ask (issue p s limit) fun r => match r with
+    | .data .delivered xs => drain p limit ticks (advance s xs)
+    | _ => .done r
+
+theorem drain_stop (p limit ticks s tag xs) (h : tag ≠ End.delivered)
+    (f : State → Request → State × Reply) (t : State)
+    (e : f s (issue p s limit) = (t,.data tag xs)) :
+    execute f (drain p limit (ticks+1) s) s =
+      ([⟨issue p s limit,t,.data tag xs⟩],t,.data tag xs) := by
+  rw [drain,execute,e]
+  cases tag with
+  | delivered => contradiction
+  | _ => rfl
+
+def responsive (p : Policy) (offer : Nat) (s : State) (q : Request) :=
+  step p s q ⟨.delivered,offer⟩
+
+theorem eventual (p : Policy) (limit offer : Nat) (grant : p.grant = true)
+    (ok : 0 < limit ∧ limit ≤ p.cap) (s : State) (ticks : Nat) (valid : Valid p s)
+    (enough : p.bytes.length - s.received.length < ticks ∧ ticks ≤ s.fuel) :
+    let result := execute (responsive p offer) (drain p limit ticks s) s
+    result.2.2 = .eof ∧ result.2.1.received = p.bytes := by
+  induction ticks generalizing s with
+  | zero => omega
+  | succ ticks ih =>
+    let q := issue p s limit
+    have auth : authorized p s q = true := by simp [q,authorized,issue,grant,ok.1,ok.2]
+    have paid : s.fuel ≠ 0 := by omega
+    have edge := refines p (fun _ _ => ⟨.delivered,offer⟩) s q
+    rw [drain,execute]
+    by_cases restEmpty : rest p s = []
+    · have eq : responsive p offer s q = (advance s [],.eof) := by
+        simp [responsive,step,auth,paid,restEmpty]
+      change Allows p s q (responsive p offer s q).1 (responsive p offer s q).2 at edge
+      rw [eq] at edge
+      unfold q at eq
+      rw [eq]
+      exact ⟨rfl,complete valid edge⟩
+    · let chunk := (rest p s).take (min q.limit (offer+1))
+      have eq : responsive p offer s q = (advance s chunk,.data .delivered chunk) := by
+        simp [responsive,step,auth,paid,restEmpty,chunk]
+      change Allows p s q (responsive p offer s q).1 (responsive p offer s q).2 at edge
+      rw [eq] at edge
+      have good : Allows p s q (advance s chunk) (.data .delivered chunk) := edge
+      have dec := progress valid good
+      have fuel := (retained good).2.2.1
+      unfold q at eq
+      rw [eq]
+      exact ih _ (preserve p _ _ _ _ valid good) (by omega)
+
+#print axioms checked
+#print axioms refines
+#print axioms safety
+#print axioms denial
+#print axioms retained
+#print axioms complete
+#print axioms progress
+#print axioms resumed
+#print axioms drain_stop
+#print axioms eventual
+end ServiceRead

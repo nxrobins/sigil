@@ -1,0 +1,218 @@
+/- Appended only to a freshly generated and locally pinned step statement.
+   Each successful instruction constructs a run of the guest's own Branch.
+   Input packets and the modeled byte stores are specified here explicitly. -/
+namespace Postfix
+open Broad
+abbrev Byte := Fin 256
+abbrev Stack := List Byte
+
+inductive Tree
+  | leaf (b : Byte)
+  | sub (left right : Tree)
+
+def diff (left right : Byte) : Byte := ⟨left.val - right.val, by omega⟩
+
+def evaluate : Tree → Byte
+  | .leaf v => v
+  | .sub l r => diff (evaluate l) (evaluate r)
+
+def depth : Tree → Nat
+  | .leaf _ => 0
+  | .sub l r => max (depth l) (depth r) + 1
+
+inductive Op
+  | push (b : Byte)
+  | sub (root : Bool)
+
+def program (root : Bool) : Tree → List Op
+  | .leaf b => [.push b]
+  | .sub l r => program false l ++ program false r ++ [.sub root]
+
+def packet : Op → Stack → Stack
+  | .push b, s => 0 :: b :: s
+  | .sub root, s => (if root then 2 else 1) :: s
+
+def price : Tree → Nat → Nat
+  | .leaf _, _ => 1
+  | .sub l r, k => price l k + price r (k+1) + (k+2)
+
+def copy (written : Stack) : Stack → Stack
+  | [] => written
+  | b :: rest => copy (written ++ [b]) rest
+
+def packed (n : Int) := 4294967296 * (n + 1024) + (n + (-2))
+
+/-- Every copied byte is at the corresponding tail offset. Path 7 pays one
+    debit per copied byte and path 6 pays one debit for the exit test. -/
+theorem copied (n : Int) (xs acc : Stack) (size : 3 + xs.length ≤ n ∧ n ≤ 18) :
+    copy acc xs = acc ++ xs ∧
+    Run Branch xs.length (packed n) (packed n) (xs.length+1) (xs.length+1) := by
+  induction xs generalizing acc with
+  | nil =>
+    have stop := Run.done (Branch.path6 n n (by omega) (by omega) (by omega)
+      (by omega) (by omega) (by omega)) rfl
+    rw [Int.sub_self] at stop
+    exact ⟨by simp [copy],stop⟩
+  | cons b bs ih =>
+    simp only [List.length_cons] at size
+    let i := n - (bs.length + 1 : Int)
+    have start : 3 ≤ i ∧ i < n := by unfold i; omega
+    have store := safe13 n i b.val (by omega) (by omega) (by omega)
+      (by omega) (by omega) (by omega) start.2
+    have index := store.1
+    have path := Branch.path7 n i (by omega) (by omega) (by omega)
+      (by omega) (by omega) (by omega)
+    obtain ⟨bytes,run⟩ := ih (acc ++ [b]) (by omega)
+    have next : n - (i + 1) = bs.length := by unfold i; omega
+    have enter : n - i = (b :: bs).length := by simp only [List.length_cons]; unfold i; omega
+    rw [← next] at run
+    have step := Run.step path rfl run
+    rw [enter] at step
+    change Run Branch _ _ _ (1 + (bs.length + 1)) (1 + (bs.length + 1)) at step
+    rw [Nat.add_comm 1 (bs.length + 1)] at step
+    exact ⟨by simp [copy,bytes],step⟩
+
+/-- Concrete push and reduce packets return their entire new stack.
+    The tag at a root is distinct to make the misplaced-clamp control exact. -/
+def ret (s : Stack) : Int :=
+  if s.head? = some 0 then s.length + 4402341478399 else packed s.length
+
+def rank (s : Stack) : Int :=
+  if s.head? = some 0 then 0 else (s.length : Int) - 2
+
+def written : Stack → Stack
+  | 0 :: b :: tail => b :: tail
+  | _ :: r :: l :: tail =>
+    let v : Int := (l.val : Int) - r.val
+    let byte : Byte := ⟨(if v < 0 then 0 else v).toNat, by unfold v; split <;> omega⟩
+    copy [byte] tail
+  | _ => []
+
+def Call (op : Op) (s out : Stack) (paid : Nat) : Prop :=
+  let input := packet op s
+  2 ≤ input.length ∧ input.length ≤ 18 ∧ out.length ≤ 17 ∧
+  written input = out ∧ Run Branch (rank input) (ret input) (ret input) paid paid
+
+theorem push (b : Byte) (s : Stack) (space : s.length ≤ 16) :
+    Call (.push b) s (b :: s) 1 := by
+  have action := Run.done (Branch.path0 (s.length+2) 0 (by omega) (by omega) rfl) rfl
+  simp only [Call,packet,List.length_cons,rank,ret,List.head?_cons,if_true,Int.natCast_add,Int.natCast_one]
+  exact ⟨by omega, by omega, by omega, rfl, by simpa [Int.add_assoc] using action⟩
+
+theorem reduce (root : Bool) (r l : Byte) (s : Stack) (space : s.length ≤ 15) :
+    Call (.sub root) (r :: l :: s) (diff l r :: s) (s.length+2) := by
+  let n : Int := ↑s.length + 3
+  let tag : Byte := if root then 2 else 1
+  have nonzero : tag ≠ 0 := by unfold tag; cases root <;> decide
+  have lo : 2 ≤ n ∧ n ≤ 18 := by unfold n; omega
+  have len : n ≠ 2 := by unfold n; omega
+  have t : (tag.val : Int) ≠ 0 := by unfold tag; cases root <;> decide
+  have tagOk : (tag.val : Int) ≥ 0 ∧ (tag.val : Int) ≤ 255 := by omega
+  have left : (l.val : Int) ≥ 0 ∧ (l.val : Int) ≤ 255 := by omega
+  have right : (r.val : Int) ≥ 0 ∧ (r.val : Int) ≤ 255 := by omega
+  let v : Int := (l.val : Int) - r.val
+  let byte : Byte := ⟨(if v < 0 then 0 else v).toNat, by unfold v; split <;> omega⟩
+  have first : Branch ⟨n + (-2), n + (-3), 0,0,1,1,true⟩ ∧ byte = diff l r := by
+    by_cases neg : (l.val : Int) - r.val < 0
+    · have store := safe7 n tag.val l.val r.val lo tagOk left right t len neg
+      have eq := store.2.2.2.2.2.2.2.2.1
+      refine ⟨Branch.path4 _ _ _ _ lo tagOk left right t len neg, ?_⟩
+      apply Fin.ext
+      simp only [byte,v,diff,if_pos neg]
+      omega
+    · have store := safe10 n tag.val l.val r.val lo tagOk left right t len neg
+      have eq := store.2.2.2.2.2.2.2.2.2.1
+      refine ⟨Branch.path5 _ _ _ _ lo tagOk left right t len neg, ?_⟩
+      apply Fin.ext
+      simp only [byte,v,diff,if_neg neg]
+      omega
+  obtain ⟨bytes,run⟩ := copied n s [byte] (by unfold n; omega)
+  have link : n + (-3) = (s.length : Int) := by unfold n; omega
+  rw [← link] at run
+  have combine := Run.step first.1 rfl run
+  change Run Branch _ _ _ (1 + (s.length + 1)) (1 + (s.length + 1)) at combine
+  rw [Nat.add_comm 1 (s.length + 1)] at combine
+  change 2 ≤ (tag :: r :: l :: s).length ∧ (tag :: r :: l :: s).length ≤ 18 ∧
+    (diff l r :: s).length ≤ 17 ∧ written (tag :: r :: l :: s) = diff l r :: s ∧
+    Run Branch (rank (tag :: r :: l :: s)) (ret (tag :: r :: l :: s))
+      (ret (tag :: r :: l :: s)) (s.length + 2) (s.length + 2)
+  simp only [rank,ret,List.head?_cons,Option.some.injEq,if_neg nonzero,List.length_cons]
+  refine ⟨by omega,by omega,by omega,?_,?_⟩
+  · have eq : written (tag :: r :: l :: s) = copy [byte] s := by
+      unfold tag
+      cases root <;> rfl
+    rw [eq,bytes,first.2]
+    rfl
+  · have size : ((s.length + 1 + 1 + 1 : Nat) : Int) = n := by unfold n; omega
+    rw [size]
+    exact combine
+
+def fee : Op → Stack → Nat
+  | .push _, _ => 1
+  | .sub _, s => s.length
+
+/-- The execution witness carries a run with the exact packed answer and
+    charge for each invocation in order, including intermediate saturations. -/
+inductive Trace : List Op → Stack → Stack → Nat → Prop
+  | done {s} : Trace [] s s 0
+  | more {op ops s next final cost} :
+    Call op s next (fee op s) →
+    Trace ops next final cost →
+    Trace (op :: ops) s final (fee op s + cost)
+
+theorem concat {a b s m t i j}
+    (ha : Trace a s m i) (hb : Trace b m t j) : Trace (a ++ b) s t (i+j) := by
+  induction ha with
+  | done => simpa using hb
+  | more call _ ih =>
+    rw [Nat.add_assoc,List.cons_append]
+    exact .more call (ih hb)
+
+theorem stack (tree : Tree) (root : Bool) (s : Stack)
+    (space : s.length + depth tree ≤ 16) :
+    Trace (program root tree) s (evaluate tree :: s) (price tree s.length) := by
+  induction tree generalizing root s with
+  | leaf b =>
+    have room : s.length ≤ 16 := by simpa [depth] using space
+    exact .more (push b s room) .done
+  | sub l r il ir =>
+    simp only [depth] at space
+    have first := il false s (by omega)
+    have second := ir false (evaluate l :: s) (by simp only [List.length_cons]; omega)
+    have last : Trace [.sub root] (evaluate r :: evaluate l :: s) (evaluate (.sub l r) :: s)
+        (s.length + 2) := .more (reduce root _ _ _ (by omega)) .done
+    exact concat (concat first second) last
+
+/-- Charge one call at a time. An unfunded call never supplies an output to
+    the next step. This is a model of composition, without a live driver. -/
+def drive : List Op → Stack → Nat → Option Stack
+  | [], s, _ => some s
+  | op :: ops, s, budget =>
+    let input := packet op s
+    match meter (ret input) (fee op s) budget with
+    | .stopped _ => none
+    | .result paid _ => drive ops (written input) (budget-paid)
+
+theorem metered {ops s final cost} (run : Trace ops s final cost) (budget : Nat) :
+    drive ops s budget = if cost ≤ budget then some final else none := by
+  induction run generalizing budget with
+  | done => simp [drive]
+  | @more op ops s next final cost step _ ih =>
+    obtain ⟨_,_,_,output,_⟩ := step
+    by_cases funded : fee op s ≤ budget
+    · have eq : (cost ≤ budget - fee op s) ↔ fee op s + cost ≤ budget := by omega
+      simp only [drive,meter,if_pos funded,output,ih,eq]
+    · have short : ¬ fee op s + cost ≤ budget := by omega
+      simp only [drive,meter,if_neg funded,if_neg short]
+
+theorem specification (tree : Tree) (bound : depth tree ≤ 16) :
+    Linked ∧ Accurate Branch ∧
+    Trace (program true tree) [] [evaluate tree] (price tree 0) ∧
+    ∀ budget, drive (program true tree) [] budget =
+       if price tree 0 ≤ budget then some [evaluate tree] else none := by
+  have runs := stack tree true [] (by simpa using bound)
+  exact ⟨linked,accurate every,runs,metered runs⟩
+
+end Postfix
+
+#print axioms Postfix.specification

@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "entry": "tool_main",
+  "kind": "scan",
+  "input": "keyed",
+  "output": "prefix",
+  "width": 1,
+  "stride": 1,
+  "helpers": [],
+  "fold": {
+    "stop": [
+      "==",
+      "b",
+      "key"
+    ],
+    "hit": [
+      "+",
+      "i",
+      1
+    ],
+    "next": "a",
+    "finish": 0
+  }
+}

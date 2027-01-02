@@ -1,0 +1,55 @@
+import Std
+namespace Family
+
+/-- A result relation under two independently bounded resource coordinates.
+    Unused coordinates have cost zero. Each specialization names both units.
+    This relation deliberately quantifies over *every* supplied budget. -/
+def Exact {Y : Type} (fuel reserve : Nat) (out : Y) (seen : Nat → Nat → Y → Prop) :=
+  ∀ b m y, seen b m y ↔ fuel ≤ b ∧ reserve ≤ m ∧ y = out
+
+variable {Y : Type} {fuel reserve : Nat} {out : Y} {seen : Nat → Nat → Y → Prop}
+
+/-- An exact profile rules out every wrong answer, a one-unit error in
+    either threshold and missing results at or above both thresholds. -/
+structure Checks (f r : Nat) (x : Y) (obs : Nat → Nat → Y → Prop) : Prop where
+  paid : obs f r x
+  wrong : ∀ b m y, y ≠ x → ¬obs b m y
+  short : ∀ b m y, b < f ∨ m < r → ¬obs b m y
+  more : ∀ b m y, obs b m y → ∀ u v, obs (b + u) (m + v) y
+
+theorem Exact.checks (h : Exact fuel reserve out seen) : Checks fuel reserve out seen := by
+  refine ⟨(h ..).mpr ⟨Nat.le_refl _, Nat.le_refl _, rfl⟩, ?_, ?_, ?_⟩
+  · intro b m y ne yes
+    exact ne ((h b m y).mp yes).2.2
+  · intro b m y low yes
+    obtain ⟨hb,hm,_⟩ := (h b m y).mp yes
+    omega
+  · intro b m y yes u v
+    obtain ⟨hb,hm,eq⟩ := (h b m y).mp yes
+    exact (h ..).mpr ⟨by omega, by omega, eq⟩
+
+theorem Checks.exact (h : Checks fuel reserve out seen) : Exact fuel reserve out seen := by
+  intro b m y
+  constructor
+  · intro yes
+    have good : ¬(b < fuel ∨ m < reserve) := fun low => h.short b m y low yes
+    exact ⟨by omega, by omega, Classical.byContradiction fun ne => h.wrong b m y ne yes⟩
+  · rintro ⟨hb,hm,rfl⟩
+    simpa only [Nat.add_sub_of_le hb, Nat.add_sub_of_le hm] using h.more _ _ _ h.paid (b-fuel) (m-reserve)
+
+/-- No changed fee, changed reserve or wrong result can also be exact. -/
+theorem unique {f r : Nat} {x : Y}
+    (h : Exact fuel reserve out seen) (other : Exact f r x seen) :
+    fuel = f ∧ reserve = r ∧ out = x := by
+  obtain ⟨a,b,_⟩ := (h ..).mp other.checks.paid
+  obtain ⟨c,d,eq⟩ := (other ..).mp h.checks.paid
+  exact ⟨by omega, by omega, eq⟩
+
+/-- Two implementations may use different resources. Their answers agree
+    whenever both publish a value under their own budgets. -/
+theorem agree {f r b m u v : Nat} {left right : Y} {other : Nat → Nat → Y → Prop}
+    (a : Exact fuel reserve out seen) (c : Exact f r out other)
+    (x : seen b m left) (y : other u v right) : left = right :=
+  ((a ..).mp x).2.2.trans ((c ..).mp y).2.2.symm
+
+end Family

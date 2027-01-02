@@ -1,0 +1,87 @@
+import StreamLine.Examples
+import StreamLine.Guarantee
+import FileWrite.Examples
+import KeyValue.Examples
+import ActorBatches.Witness
+
+namespace ServiceHistory
+set_option maxRecDepth 16384
+
+section
+open StreamLine StreamLine.Examples
+
+/-- M6's read/write protocol is a separate instance with in-flight events. -/
+theorem stream :
+    replay policy full = some (.stop .ok) ∧
+    (view full).written = [13,10] ∧ (view full).received = [13,10,255] ∧
+    replay policy first = some (.ready 3 (.write [10] true)) ∧
+    replay policy (first ++ [.ask 3 (.close 7)]) = none ∧
+    replay {policy with readGrant := none} [] = some (.stop .denied) :=
+  ⟨success.1,success.2.1,success.2.2,split_write,truncate,by decide +kernel⟩
+end
+
+section
+open FileWrite FileWrite.Sample
+
+theorem write :
+    let stopped := test [.quota 1,.interrupted,.failed]
+    observed old stopped target = some [0,255] ∧
+    observed old stopped other = some [42] ∧ replies stopped = [-500] ∧
+    observed old (test [.quota 1,.interrupted]) target = some [0,255,10] ∧
+    replies (history (tiny []) file [.quota 1]) = [-403] := by decide +kernel
+end
+
+section
+open KeyValue KeyValue.Example
+
+/-- Historical fixed temporary cell only. A new full request may publish. -/
+theorem storage :
+    let stopped := put slot {turns := [.quota 0,.failed]} [255,0,10]
+    let staged := applyCell (base slot) stopped.events
+    let retry := put slot {} [255,0,10]
+    stopped.code = -500 ∧ staged = ⟨some [42],some [255]⟩ ∧
+    retry.code = 0 ∧ applyCell staged retry.events = ⟨some [255,0,10],none⟩ :=
+  ⟨partial_commit.1,partial_commit.2,by decide +kernel,by decide +kernel⟩
+end
+
+section
+open ActorBatches ActorBatches.Witness
+
+theorem retained :
+    let r := predicted workload interrupted
+    let t := predicted workload schedule
+    accepts subject workload interrupted r = true ∧
+    (predicted workload (submissions ++ [.service 0])).final =
+      (predicted workload submissions).final ∧
+    (predicted workload submissions).final.queue.length = 5 ∧
+    r.receipts.filterMap response = [(0,0,.ok 0),(8,4,.error .exhausted)] ∧
+    r.final.count = 5 ∧ r.final.balance = 0 ∧ r.final.restarts = 2 ∧
+    r.final.queue = [⟨false,5,1⟩] ∧
+    accepts subject workload interrupted {r with final := {r.final with count := 0}} = false ∧
+    (batch r.final 2).final = t.final ∧
+    accepts subject workload schedule t = true ∧
+    t.receipts.filterMap response = [(0,0,.ok 0),(8,4,.error .exhausted),(2,1,.ok 1)] ∧
+    t.final.count = 6 ∧ t.final.balance = 3 ∧ t.final.restarts = 2 ∧ t.final.queue = [] := by
+  obtain ⟨ok,rs,c,b,restarts,q⟩ := interrupted_drain
+  exact ⟨ok,by decide +kernel,by decide +kernel,rs,c,b,restarts,q,by decide +kernel,
+    by decide +kernel,continued⟩
+end
+end ServiceHistory
+
+#print axioms StreamLine.sound
+#print axioms StreamLine.no_grants
+#print axioms FileWrite.sound
+#print axioms FileWrite.no_rollback
+#print axioms KeyValue.sound
+#print axioms KeyValue.put_cut
+#print axioms ActorTransfer.unique_move
+#print axioms ActorTransfer.no_rollback
+#print axioms ActorBatches.schedule_prefix
+#print axioms ActorBatches.interior
+#print axioms ActorBatches.eventual
+#print axioms ActorBatches.Witness.interrupted_drain
+#print axioms ActorBatches.Witness.continued
+#print axioms ServiceHistory.stream
+#print axioms ServiceHistory.write
+#print axioms ServiceHistory.storage
+#print axioms ServiceHistory.retained

@@ -1,0 +1,32 @@
+module ascii;
+
+pub fn digit(b: i64) -> i64 {
+    if b < 48 { return 10; }
+    if b > 57 { return 10; }
+    return b - 48;
+}
+
+module tool;
+use decimal::ascii;
+
+pub fn tool_main(p: i64, n: i64) -> i64 ! { Alloc } {
+    if n == 0 { return 0; }
+    if n > 5 { return 0; }
+    if n > 1 {
+        if load8(p) == 48 { return 0; }
+    }
+    let mut i = 5 - n;
+    let mut v = 0;
+    while i < 5 {
+        let b = load8(p + (i + n - 5));
+        let d = ascii::digit(b);
+        if d > 9 { return 0; }
+        v = v * 10 + d;
+        i += 1;
+    }
+    v = v % 65536;
+    let dst = alloc(2);
+    store8(dst, v % 256);
+    store8(dst + 1, v / 256);
+    return dst * 4294967296 + 2;
+}

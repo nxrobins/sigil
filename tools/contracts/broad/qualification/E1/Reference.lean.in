@@ -1,0 +1,150 @@
+namespace RLE
+open Broad
+
+abbrev Runs := List (Nat × UInt8)
+
+/-- The pending run starts at index i-count and ends just before the suffix. -/
+def collect (v : UInt8) (count : Nat) : List UInt8 → Runs
+  | [] => [(count,v)]
+  | x :: xs => if v = x then collect v (count+1) xs
+    else (count,v) :: collect x 1 xs
+
+def encode : List UInt8 → Runs
+  | [] => []
+  | x :: xs => collect x 1 xs
+
+def wire : Runs → List Nat
+  | [] => []
+  | (count,v) :: rest => count % 256 :: count / 256 :: v.toNat :: wire rest
+
+def read : List Nat → List UInt8
+  | a :: b :: v :: todo => List.replicate (a + 256*b) (UInt8.ofNat v) ++ read todo
+  | _ => []
+
+inductive Canonical : Option UInt8 → Runs → Prop
+  | nil {prev} : Canonical prev []
+  | cons {prev v count rest} : prev ≠ some v → 0 < count → count ≤ 512 →
+      Canonical (some v) rest → Canonical prev ((count,v) :: rest)
+
+theorem exact_bytes (prev rs) (ok : Canonical prev rs) :
+    (wire rs).length = 3 * rs.length ∧ ∀ b ∈ wire rs, b < 256 := by
+  induction ok with
+  | nil => simp [wire]
+  | @cons prev v count rest _ _ _ _ ih =>
+    have range := v.toNat_lt
+    simp only [wire, List.length_cons, List.mem_cons]
+    constructor
+    · omega
+    · intro b h
+      rcases h with rfl | rfl | rfl | h
+      · omega
+      · omega
+      · exact range
+      · exact ih.2 b h
+
+theorem collect_ok (prev : Option UInt8) (v : UInt8) (k : Nat) (xs : List UInt8)
+    (diff : prev ≠ some v) (pos : 0 < k) (room : k + xs.length ≤ 512) :
+    Canonical prev (collect v k xs) ∧
+    read (wire (collect v k xs)) = List.replicate k v ++ xs := by
+  induction xs generalizing prev v k with
+  | nil =>
+    refine ⟨.cons diff pos (by omega) .nil, ?_⟩
+    simp [collect,wire,read,show k % 256 + 256 * (k / 256) = k by omega]
+  | cons x xs ih =>
+    simp only [List.length_cons] at room
+    rw [collect]
+    by_cases eq : v = x
+    · subst x
+      obtain ⟨h,t⟩ := ih prev v (k+1) diff (by omega) (by omega)
+      rw [if_pos rfl]
+      exact ⟨h,by rw [t,List.replicate_succ',List.append_assoc]; rfl⟩
+    · obtain ⟨h,t⟩ := ih (some v) x 1 (by simpa) (by omega) (by omega)
+      rw [if_neg eq]
+      refine ⟨.cons diff pos (by omega) h, ?_⟩
+      rw [wire,read,UInt8.ofNat_toNat,t,show k % 256 + 256 * (k / 256) = k by omega]
+      rfl
+
+theorem canonical (xs : List UInt8) (limit : xs.length ≤ 512) :
+    Canonical none (encode xs) ∧ read (wire (encode xs)) = xs := by
+  cases xs with
+  | nil => exact ⟨.nil,rfl⟩
+  | cons v rest =>
+    simp only [List.length_cons] at limit
+    exact collect_ok none v 1 rest (by simp) (by omega) (by omega)
+
+def ptr (n j : Int) := 4294967296 * (n + 1024) + j
+
+structure Steps : Prop where
+  extend : ∀ (n i j k : Int) (a b : UInt8),
+    n ≤ 512 → 1 ≤ i → i < n → 0 ≤ j → j ≤ 3*(i-k) → 1 ≤ k → k ≤ i →
+    let debit : Int := if a = b then 1 else 2
+    Branch ⟨n-i,n-(i+1),0,0,debit,debit,true⟩
+
+theorem run_scan (steps : Steps) (n i j : Int) (k : Nat) (v : UInt8) (xs : List UInt8)
+    (limit : n ≤ 512) (idx : 1 ≤ i) (len : n = i + xs.length)
+    (lo : 0 ≤ j) (hi : j ≤ 3*(i-(k:Int))) (pos : 1 ≤ k) :
+    let rs := collect v k xs
+    let out := ptr n (j+3*rs.length)
+    let price := xs.length+1+rs.length
+    Run Branch (n-i) out out price price := by
+  induction xs generalizing i j k v with
+  | nil =>
+    have h := Branch.path2 n i j k (by simp at len; omega) (by omega) (by omega) (by omega)
+      (by simp at len; omega) (by simp at len; omega) (by simp at len; omega) (by simp at len; omega)
+    simpa [collect,ptr] using Run.done h rfl
+  | cons x xs ih =>
+    simp only [List.length_cons,Int.natCast_add,Int.natCast_one] at len
+    have next := steps.extend n i j k v x limit idx (by omega) lo hi (by omega) (by omega)
+    dsimp only at next
+    by_cases eq : v = x
+    · subst x
+      rw [if_pos rfl] at next
+      have sub := ih (i+1) j (k+1) v (by omega) (by omega) lo (by omega) (by omega)
+      simp only [collect,if_true,List.length_cons]
+      rw [show xs.length + 1 + 1 + (collect v (k+1) xs).length =
+        1 + (xs.length+1+(collect v (k+1) xs).length) by omega]
+      exact Run.step next rfl sub
+    · rw [if_neg eq] at next
+      have sub := ih (i+1) (j+3) 1 x (by omega) (by omega) (by omega) (by omega) (by omega)
+      have result := Run.step next rfl sub
+      have add : j + 3 * (((collect x 1 xs).length : Int) + 1) = j+3 + 3*(collect x 1 xs).length := by omega
+      simp only [collect,if_neg eq,List.length_cons,Int.natCast_add,Int.natCast_one,add]
+      rw [show xs.length + 1 + 1 + ((collect x 1 xs).length + 1) =
+        2 + (xs.length+1+(collect x 1 xs).length) by omega]
+      exact result
+
+def address (xs : List UInt8) :=
+  if xs = [] then 0 else ptr xs.length (wire (encode xs)).length
+
+def Claim (xs : List UInt8) : Prop :=
+    let rs := encode xs
+    let price := xs.length + rs.length
+    Canonical none rs ∧ read (wire rs) = xs ∧ (∀ b ∈ wire rs, b < 256) ∧
+    Run Branch xs.length (address xs) (address xs) price price ∧
+    ∀ budget,
+      (meter (address xs) price budget = .result price (address xs) ↔ price ≤ budget) ∧
+      (meter (address xs) price budget = .stopped budget ↔ budget < price)
+
+theorem verified (steps : Steps) (xs : List UInt8) (limit : xs.length ≤ 512) :
+    Claim xs := by
+  unfold Claim
+  obtain ⟨h,t⟩ := canonical xs limit
+  obtain ⟨len,range⟩ := exact_bytes _ _ h
+  refine ⟨h,t,range,?_,?_⟩
+  case refine_2 =>
+    intro b
+    by_cases ok : xs.length + (encode xs).length ≤ b
+    · simp [meter,ok,Nat.not_lt.mpr ok]
+    · simp [meter,ok,Nat.lt_of_not_ge ok]
+  cases xs with
+  | nil => exact Run.done (Branch.path0 0 (by omega) rfl) rfl
+  | cons v rest =>
+    let n : Int := (v :: rest).length
+    have len' : n = 1 + rest.length := by simp [n]; omega
+    have bound : n ≤ 512 := by dsimp [n]; omega
+    have start := Branch.path1 n (by omega) (by omega)
+    have next := run_scan steps n 1 0 1 v rest bound (by omega) len' (by omega) (by omega) (by omega)
+    have r := Run.step start rfl next
+    rw [address,if_neg (by simp),len]
+    simpa [encode,n] using r
+end RLE

@@ -1,0 +1,59 @@
+import FamilyContract
+import Guests
+
+namespace Family.Expressions
+open ExpressionWasm Expressions.Air
+open ExpressionTyped (fee)
+open _root_.Expressions (bad bound interpret compile WellFormed invoke recover render)
+
+def pair (xs : Array UInt8) (a b : Nat) (out : _root_.Expressions.Bytes × _root_.Expressions.Bytes) :=
+  ∃ n k, delivers interpret_binary compile_binary xs a n b k out.1 out.2
+
+theorem both (xs : Array UInt8) (hx : xs.size ≤ bound) :
+    Exact (fee .interpreter xs) (fee .compiler xs) (interpret (bytes xs), compile (bytes xs))
+      (pair xs) := by
+  intro a b out
+  constructor
+  · rintro ⟨n,k,done⟩
+    obtain ⟨_,pa,_,pb,_,first,second⟩ := (both_guests.threshold ..).mp done
+    exact ⟨pa,pb,Prod.ext first second⟩
+  · rintro ⟨pa,pb,rfl⟩
+    exact ⟨_,_,(both_guests.threshold ..).mpr ⟨hx,pa,Nat.le_refl _,pb,Nat.le_refl _,rfl,rfl⟩⟩
+
+/-- At any two sufficient budgets, the compiler result recovers the exact
+    source and its modeled value renders the interpreter's output. -/
+theorem valid (xs : Array UInt8) (hx : xs.size ≤ bound)
+    (well : WellFormed (bytes xs)) (a b : Nat)
+    (pa : fee .interpreter xs ≤ a) (pb : fee .compiler xs ≤ b) :
+    ∃ text raw v, pair xs a b (text,raw) ∧ recover raw = some (bytes xs) ∧
+      invoke raw = some v ∧ render v = some text ∧ raw.length ≤ 12309 := by
+  have done := (both xs hx a b _).mpr ⟨pa,pb,rfl⟩
+  have seen := done
+  obtain ⟨_,_,observed⟩ := seen
+  rcases (both_guests.agreement _ _ _ _ _ _ _ observed).2 with ⟨ne,_⟩|⟨t,_,_,value,text,src,size,_⟩
+  · exact False.elim (ne well)
+  exact ⟨_,_,t.value,done,src,value,text,size⟩
+
+/-- Malformed input still requires both charges, and the returned error
+    cannot be run as an expression. The output remains data. -/
+theorem invalid (xs : Array UInt8) (hx : xs.size ≤ bound)
+    (badSource : ¬WellFormed (bytes xs)) :
+    Exact (fee .interpreter xs) (fee .compiler xs) (bad,bad) (pair xs) ∧ invoke bad = none := by
+  have good := both xs hx
+  obtain ⟨_,_,observed⟩ := good.checks.paid
+  rcases (both_guests.agreement _ _ _ _ _ _ _ observed).2 with ⟨_,a,b,invalid⟩|⟨t,eq,_⟩
+  · change interpret (bytes xs) = bad at a
+    change compile (bytes xs) = bad at b
+    change invoke (compile (bytes xs)) = none at invalid
+    rw [a,b] at good
+    rw [b] at invalid
+    exact ⟨good,invalid⟩
+  exact False.elim (badSource ⟨t,eq⟩)
+
+theorem no_late_output (xs : Array UInt8) (hx : xs.size ≤ bound)
+    (a b : Nat) (short : a < fee .interpreter xs ∨ b < fee .compiler xs) :
+    ∀ y z n k, ¬delivers interpret_binary compile_binary xs a n b k y z := by
+  intro y z n k produced
+  exact (both xs hx).checks.short a b (y,z) short ⟨n,k,produced⟩
+
+end Family.Expressions

@@ -1,0 +1,31 @@
+module tool;
+
+pub fn tool_main(p: i64, n: i64) -> i64 ! { Alloc } {
+    let mut values: [i64; 17] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut i = 0;
+    let mut depth = 0;
+    while i < n {
+        if load8(p + i) == 0 {
+            if depth >= 17 || i + 1 >= n { return 0; }
+            values[depth] = load8(p + i + 1);
+            depth += 1;
+            i += 2;
+        } else {
+            if depth < 2 { return 0; }
+            let left = values[depth - 2];
+            let right = values[depth - 1];
+            let mut diff = left + left - right;
+            if diff < 0 { diff = 0; }
+            values[depth - 2] = diff;
+            depth -= 1;
+            i += 1;
+        }
+    }
+    if depth != 1 { return 0; }
+    let mut answer = values[0];
+    if answer < 0 { answer = 0; }
+    if answer > 255 { answer = 255; }
+    let dst = alloc(1);
+    store8(dst, answer);
+    return dst * 4294967296 + 1;
+}

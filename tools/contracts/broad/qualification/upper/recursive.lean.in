@@ -1,0 +1,7 @@
+namespace Chunk
+theorem recursive : Qualified 4 := by
+  apply compose
+  intro key a b c hk ha hb hc
+  exact Broad.Run.done (Broad.Branch.path0 key a b c hk ha hb hc) rfl
+#print axioms recursive
+end Chunk

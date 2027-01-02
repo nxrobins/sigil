@@ -1,0 +1,146 @@
+namespace ServiceActors
+
+/- Public example. Two producers may transfer distinct tickets. A payload
+   of at least five commits a partial increment of five before reporting failure. -/
+namespace Example
+
+def policy : Policy Nat Nat where
+  issue
+    | 0 => some (0, 3)
+    | 1 => some (1, 2)
+    | 2 => some (0, 7)
+    | 3 => some (1, 1)
+    | _ => none
+  grant
+    | .pump a | .resume a => a == 2
+    | .post t => t.sender < 2
+    | .cancel a _ => a < 2
+    | .yield => true
+  capacity := 2
+  maxRestarts := 0
+  initial := 0
+  reset := 0
+  handle n x := (n + min x 5, decide (5 ≤ x))
+
+def a : Ticket Nat := ⟨0, 0, 3⟩
+def b : Ticket Nat := ⟨1, 1, 2⟩
+def c : Ticket Nat := ⟨2, 0, 7⟩
+def d : Ticket Nat := ⟨3, 1, 1⟩
+
+def calls : List (Request Nat) :=
+  [.post a, .post b, .cancel 1 1, .cancel 0 0, .post c, .pump 1, .pump 2, .post d, .pump 2]
+
+def replies : List (Reply Nat Nat) :=
+  [.accepted a, .accepted b, .refused .notHead, .cancelled a, .accepted c, .refused .denied,
+    .attempted b 2 .delivered, .accepted d, .attempted c 7 .fault]
+
+def partialState : State Nat Nat := ⟨[d], [a, b, c], 7, 0, true⟩
+def partialRun := run policy (start policy) calls
+def fullQueue : State Nat Nat := ⟨[a, b], [], 0, 0, false⟩
+
+end Example
+
+open Example in
+theorem development :
+    partialRun = (partialState, replies) ∧
+    run policy (start policy) (calls ++ [.resume 2, .pump 2]) =
+      (⟨[], [a, b, c, d], 8, 0, false⟩, replies ++ [.resumed, .attempted d 8 .delivered]) ∧
+    run policy (start policy) [.post b, .post a, .pump 2, .pump 2] =
+      (⟨[], [b, a], 5, 0, false⟩,
+       [.accepted b, .accepted a, .attempted b 2 .delivered, .attempted a 5 .delivered]) ∧
+    opportunities policy false [.resume 2, .pump 2] = 1 := by decide +kernel
+
+open Example in
+theorem refusals :
+    step policy (start policy) (.post ⟨0, 1, 3⟩) = (start policy, .refused .invalid) ∧
+    step policy (start policy) (.post ⟨0, 0, 4⟩) = (start policy, .refused .invalid) ∧
+    step policy (start policy) (.post ⟨0, 2, 3⟩) = (start policy, .refused .denied) ∧
+    step policy fullQueue (.post c) = (fullQueue, .refused .full) ∧
+    step policy fullQueue (.post b) = (fullQueue, .refused .spent) ∧
+    step policy fullQueue (.cancel 1 0) = (fullQueue, .refused .notHead) ∧
+    step policy fullQueue (.cancel 1 1) = (fullQueue, .refused .notHead) ∧
+    step policy partialState (.resume 1) = (partialState, .refused .denied) ∧
+    step policy partialState (.post a) = (partialState, .refused .spent) ∧
+    step policy partialState (.post c) = (partialState, .refused .spent) ∧
+    step policy partialState (.pump 2) = (partialState, .refused .paused) ∧
+    partialRun.1.data ≠ 2 ∧ partialRun.1.queue ≠ [c, d] ∧
+    opportunities policy false [.yield, .pump 2, .resume 1, .pump 2] = 0 := by decide +kernel
+
+/- An independent projection of the M7 example, not an import of its
+   proof. Sender 2 denotes the bootstrap message. IDs are model labels. -/
+namespace BatchExample
+
+abbrev Job := Nat × Nat
+abbrev Counter := Nat × Nat
+
+def deferred : Ticket Job := ⟨0, 2, (3, 1)⟩
+def first : Ticket Job := ⟨1, 0, (4, 5)⟩
+def second : Ticket Job := ⟨2, 1, (6, 0)⟩
+def third : Ticket Job := ⟨3, 0, (0, 5)⟩
+def last : Ticket Job := ⟨4, 1, (5, 1)⟩
+
+def worker : Policy Job Counter where
+  issue id := ([deferred, first, second, third, last][id]?).map fun t => (t.sender, t.payload)
+  grant
+    | .pump a | .resume a => a == 2
+    | .post t => decide (t.sender < 2) || t == deferred
+    | .cancel .. => false
+    | .yield => true
+  capacity := 65536
+  maxRestarts := 2
+  initial := (3, 0)
+  reset := (0, 5)
+  handle s j :=
+    if s.1 = j.1 then
+      let n := if j.2 < 9223372036854775808 then j.2 else 0
+      (((s.1 + min n 5) % 18446744073709551616, 5 - (n + 1)), decide (5 ≤ n))
+    else ((s.1, 5), true)
+
+def boot := {start worker with queue := [deferred]}
+theorem boot_valid : Valid worker boot := by
+  simp [Valid, boot, State.transferred, worker, deferred, start]
+
+def posts : List (Request Job) := [.post first, .post second, .post third, .post last]
+def waiting := (run worker boot posts).1
+
+/-- Emit one request per attempt. Neither exhausted service nor an empty
+    mailbox can spend the rest of the drain limit. -/
+def pumps (s : State Job Counter) : Nat → List (Request Job)
+  | 0 => []
+  | n+1 =>
+    if s.stopped || s.queue.isEmpty then []
+    else .pump 2 :: pumps (step worker s (.pump 2)).1 n
+
+def partialBatch := run worker waiting (pumps waiting 8)
+def resumed := (step worker partialBatch.1 (.resume 2)).1
+def nextBatch := run worker resumed (pumps resumed 2)
+
+end BatchExample
+
+open BatchExample in
+theorem interrupted :
+    waiting.queue = [deferred, first, second, third, last] ∧
+    run worker waiting (pumps waiting 0) = (waiting, []) ∧
+    (pumps waiting 8).length = 4 ∧
+    partialBatch =
+      (⟨[last], [deferred, first, second, third], (5, 0), 2, true⟩,
+       [.attempted deferred (4, 3) .delivered, .attempted first (9, 0) .restarted,
+        .attempted second (0, 5) .restarted, .attempted third (5, 0) .fault]) := by
+  decide +kernel
+
+open BatchExample in
+theorem continued :
+    step worker partialBatch.1 (.resume 2) = ({partialBatch.1 with stopped := false}, .resumed) ∧
+    (pumps resumed 2).length = 1 ∧
+    nextBatch =
+      (⟨[], [deferred, first, second, third, last], (6, 3), 2, false⟩,
+       [.attempted last (6, 3) .delivered]) := by
+  decide +kernel
+
+end ServiceActors
+
+#print axioms ServiceActors.development
+#print axioms ServiceActors.refusals
+#print axioms ServiceActors.BatchExample.boot_valid
+#print axioms ServiceActors.interrupted
+#print axioms ServiceActors.continued

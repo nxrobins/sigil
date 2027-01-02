@@ -1,0 +1,1 @@
+{"version":1,"heads":[{"state":"outer","pc":12,"steps":1,"locals":[[0,"p"],[1,"n"],[2,["+","p","n"]],[4,"k"],[5,"l"]]},{"state":"scan","pc":27,"steps":1,"locals":[[0,"p"],[1,"n"],[2,["+","p","n"]],[4,"k"],[5,"l"],[8,"i"]]}],"summaries":[]}

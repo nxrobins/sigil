@@ -1,0 +1,67 @@
+
+def outer (n i : Int) := 520 * (n - i) + 518
+def inner (n i j : Int) := 520 * (n - i) + j
+def moves (x : Row) : List Row → Nat
+  | [] => 0
+  | y :: ys => if y.1 ≤ x.1 then 0 else 1 + moves x ys
+def fee : List Row → Nat
+  | [] => 0
+  | x :: xs => fee xs + (2 + (moves x (insertRev xs.reverse) + 1))
+
+theorem shifting (n i : Int) (x : Row) (ys : List Row) (cap : n ≤ 512)
+    (small : 2*i+1 < n) (enough : (ys.length : Int) ≤ i) :
+    Reach (inner n (2*i) (2*ys.length)) (outer n (2*i+2)) (moves x ys + 1) := by
+  have v := x.2.toNat_lt
+  induction ys with
+  | nil =>
+    apply oneStep
+    apply Branch.path4 n (2*i) 0 x.1.val x.2.toNat <;> simp at enough <;> omega
+  | cons y ys ih =>
+    simp only [List.length_cons] at enough ⊢
+    rw [moves]
+    split
+    · rename_i stop
+      change y.1.val ≤ x.1.val at stop
+      apply oneStep
+      apply Branch.path5 n (2*i) (2*((ys.length : Int)+1)) x.1.val x.2.toNat y.1.val <;> omega
+    · rename_i move
+      change ¬ y.1.val ≤ x.1.val at move
+      rw [Nat.add_assoc]
+      refine compose ?_ (ih (by omega))
+      apply oneStep
+      rw [show (2 : Int)*↑ys.length = 2*(↑(ys.length+1) : Int) + (-2) by omega]
+      apply Branch.path7 n (2*i) (2*↑(ys.length+1)) x.1.val x.2.toNat y.1.val <;> omega
+
+theorem process (n : Int) (xs : List Row) (cap : n ≤ 512) (room : 2*(xs.length : Int) ≤ n) :
+    Reach (outer n 0) (outer n (2*xs.length)) (fee xs.reverse) := by
+  induction xs using snoc with
+  | nil => exact reflexive _
+  | append_singleton ys y ih =>
+    have h : (insertRev ys).length = ys.length := by
+      rw [← List.length_reverse]
+      change (insertion ys).length = _
+      rw [(agree ys).1]
+      exact (preserved ys).1.length_eq
+    simp only [List.length_append,List.length_cons,List.length_nil,Int.natCast_add,Int.natCast_one] at room ⊢
+    rw [List.reverse_append,List.reverse_singleton,List.singleton_append,fee,List.reverse_reverse]
+    refine compose (ih (by omega)) (compose ?_ (shifting n ys.length y (insertRev ys) cap (by omega) (by omega)))
+    apply oneStep
+    rw [h]
+    apply Branch.path2 n (2*ys.length) <;> omega
+
+theorem insertion_run (xs : List Row) (lim : xs.length ≤ 256) :
+    issued xs (520*(2*xs.length)+519) (fee xs.reverse + 1) ∧ insertion xs = sorted xs := by
+  let n : Int := 2*xs.length
+  have init : Reach (520*n+519) (outer n 0) 0 := by
+    apply oneStep
+    simp only [outer, Int.sub_zero]
+    apply Branch.path0 n <;> dsimp [n] <;> omega
+  have finish : Run Branch (outer n n) (answer n) (answer n) 1 1 := by
+    have e := Branch.path1 n n (by dsimp [n]; omega) (by dsimp [n]; omega)
+      (by dsimp [n]; omega) (by omega) (by dsimp [n]; omega) (by omega)
+    exact Run.done e rfl
+  have run := init _ _ (process n xs (by dsimp [n]; omega) (by dsimp [n]; omega) _ _ finish)
+  rw [Nat.zero_add] at run
+  exact ⟨⟨linked,run,fun _ => rfl⟩,(agree xs).1⟩
+#print axioms insertion_run
+end Stable

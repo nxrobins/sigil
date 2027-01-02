@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "entry": "count_stars",
+  "kind": "scan",
+  "input": "plain",
+  "output": "value",
+  "fold": {
+    "stop": [
+      "==",
+      0,
+      1
+    ],
+    "hit": 0,
+    "next": [
+      "if",
+      [
+        "==",
+        "b",
+        42
+      ],
+      [
+        "+",
+        "a",
+        1
+      ],
+      "a"
+    ],
+    "finish": "a"
+  },
+  "width": 2,
+  "stride": 1,
+  "helpers": []
+}

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "heads": [
+    {
+      "state": "copy",
+      "pc": 119,
+      "locals": [[0, "p"], [1, "n"], [26, ["+", "p", "n"]], [30, "i"]],
+      "steps": 1
+    }
+  ],
+  "summaries": []
+}

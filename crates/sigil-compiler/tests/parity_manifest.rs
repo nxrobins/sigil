@@ -61,13 +61,15 @@
 //!
 //! ## Corpus scope, and the exclusions with reasons
 //!
-//! Included roots are listed in `ROOTS`. Excluded deliberately:
+//! Included roots are listed in `ROOTS`. The solver corpus has a solver-off
+//! pin here, plus independent solver-on tests. Thirteen I013 rejections have
+//! additional node detail when debug assertions are enabled (formal.rs).
+//! Pin the release form separately. Never strip that detail or weaken the
+//! comparison of other diagnostics. Regenerate the main file in debug mode,
+//! then review any release-only diagnostic differences against both hashes.
 //!
-//! * `crates/sigil-compiler/tests/z3_corpus` — verdicts are feature-
-//!   dependent by design (the solver lane proves what the default lane
-//!   fails closed on), so those fixtures have no single-lane byte pin.
-//!   This whole file is compiled out under the solver feature for the same
-//!   reason: the manifest pins the DEFAULT (shipped-CLI) configuration.
+//! Excluded deliberately:
+//!
 //! * `selfhost/` — already byte-pinned to the ledger, and the composed
 //!   artifact (not the per-file compile) is the meaningful unit there.
 //! * `bench/fixtures/` — checked out `-text` as byte-exact forge inputs
@@ -107,6 +109,7 @@ const ROOTS: &[&str] = &[
     "crates/sigil-compiler/tests/fixtures",
     "crates/sigil-compiler/tests/precision_corpus",
     "crates/sigil-compiler/tests/cve_corpus",
+    "crates/sigil-compiler/tests/z3_corpus",
     "stdlib",
 ];
 
@@ -115,7 +118,7 @@ const ROOTS: &[&str] = &[
 /// a broken walker or a mass fixture deletion cannot quietly shrink the
 /// pinned surface. Measured at introduction (SC-P1: pin the measured value);
 /// raise freely as the corpus grows, lower only with a stated reason.
-const PARITY_FLOOR: usize = 243;
+const PARITY_FLOOR: usize = 387;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -376,7 +379,26 @@ fn parity_manifest_matches_the_committed_rows() {
             "cannot read {MANIFEST_REL}: {e}\nIf this is a fresh corpus, regenerate:\n  {REGEN_CMD}"
         )
     });
-    let committed = parse(&text);
+    let mut committed = parse(&text);
+    let mut seen = std::collections::BTreeSet::new();
+    for line in include_str!("../../../tests/parity/release-diagnostics.tsv").lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        let [path, debug, release] = fields.as_slice() else {
+            panic!("invalid release diagnostic entry {line}");
+        };
+        assert!(path.starts_with("crates/sigil-compiler/tests/z3_corpus/"));
+        assert!(seen.insert(*path), "duplicate diagnostic entry {path}");
+        let row = committed
+            .get_mut(*path)
+            .expect("unknown diagnostic fixture");
+        assert_eq!(row.class, "reject");
+        assert_eq!(&row.diag, debug, "stale debug diagnostic for {path}");
+        assert_ne!(release, debug);
+        if !cfg!(debug_assertions) {
+            row.diag = (*release).to_owned();
+        }
+    }
+    assert_eq!(seen.len(), 13, "review changed I013 coverage");
     assert!(
         committed.len() >= PARITY_FLOOR,
         "committed manifest has {} rows, below the deletion floor {PARITY_FLOOR}. \
@@ -521,8 +543,8 @@ fn parity_regenerator_stays_ignored_and_env_armed() {
 fn regenerate_parity_manifest() {
     let armed = std::env::var("SIGIL_PARITY_REGENERATE").is_ok_and(|v| v == "1");
     assert!(
-        armed,
-        "refusing to regenerate: set SIGIL_PARITY_REGENERATE=1 to arm \
+        armed && cfg!(debug_assertions),
+        "refusing to regenerate outside the default test profile or unarmed: set SIGIL_PARITY_REGENERATE=1 to arm \
          (--include-ignored alone must not rewrite the pin)"
     );
     let rows = compute_all();

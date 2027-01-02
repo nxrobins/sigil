@@ -1,0 +1,8 @@
+namespace Dispatch
+theorem bypass :
+    ∀ r cost, ¬ Correct [(4,1),(2,3)] r cost := by
+  apply reject _ _ [2,3,4,1]
+  · decide +kernel
+  · decide +kernel
+#print axioms bypass
+end Dispatch

@@ -1,0 +1,11 @@
+module sample;
+
+pub fn add(x: i64, y: i64) -> i64 ! { Alloc } {
+    let mut total: i64 = 0;
+    let mut data: [i64; 2] = [x, 0];
+    data[1] = y;
+    for i in 0..2 {
+        total = total + data[i];
+    }
+    return total;
+}

@@ -1,0 +1,147 @@
+namespace Dispatch
+open Obs Stable Records Broad
+
+def price (s : Machine.State) : Int :=
+  match s with
+  | .start => 4676
+  | .s0 k _ => 520*(8-k)+515
+  | .s1 k _ i => 520*(8-k)+(512-i)
+  | .done _ _ => -1
+
+def Prefix (n : Int) (a : Heap) (s : Machine.State) (b : Heap) (cost : Nat) :=
+  Machine.Path n .start a s b cost ∧ Stable.Reach 4676 (price s) cost
+
+theorem Prefix.next {n a s b cost t d k} (path : Prefix n a s b cost)
+    (edge : Machine.Path n s b t d k) (ticket : Branch ⟨price s,price t,0,0,k,k,true⟩) :
+    Prefix n a t d (cost+k) :=
+  ⟨path.1.trans edge, compose path.2 (oneStep ticket)⟩
+
+theorem scanned (n k l i v : Int) (size : 0 ≤ n ∧ n ≤ 512) (laneBound : 0 ≤ k ∧ k < 8)
+    (pos : 0 ≤ i ∧ i+1 < n) (out : 0 ≤ l ∧ l ≤ 512*k+i) (key : 0 ≤ v ∧ v < 8) (l' : Int) :
+    Branch ⟨price (.s1 k l i),price (.s1 k l' (i+2)),0,0,2,2,true⟩ := by
+  by_cases h : v%8 < 4
+  · by_cases e : 6-2*(v%8) = k
+    · apply Branch.path8 n k l i v <;> first | omega | (rw [if_pos h]; omega)
+    · apply Branch.path11 n k l i v <;> first | omega | (rw [if_pos h]; omega)
+  · by_cases e : 2*(v%8)-7 = k
+    · apply Branch.path4 n k l i v <;> first | omega | (rw [if_neg h]; omega)
+    · apply Branch.path7 n k l i v <;> first | omega | (rw [if_neg h]; omega)
+
+theorem scan (n : Int) (a b : Heap) (k : Key) (ys : List Row) (paid : Nat)
+    (beginRun : Prefix n a (.s0 k.val (width ys)) b paid)
+    (size : 0 ≤ n ∧ n ≤ 512) (startPos : width ys ≤ 512*(k.val : Int))
+    (earlier : Rows b (1024+n) ys)
+    (xs : List Row) (space : width xs ≤ n) (input : Rows a 1024 xs) :
+    let zs := ys ++ groupRows xs k
+    ∃ d, Prefix n a (.s1 k.val (width zs) (width xs)) d (paid+1+2*xs.length) ∧
+      Rows d (1024+n) zs := by
+  induction xs using snoc with
+  | nil =>
+    have valid := nonneg ys
+    have enter : Machine.Path n (.s0 k.val (width ys)) b (.s1 k.val (width ys) 0) b 1 :=
+      one (ws := []) (by simp [Machine.step,show (k.val : Int) < 8 by omega]) (by simp [Within])
+    have path := beginRun.next enter (by apply Branch.path2 n k.val (width ys) <;> omega)
+    simpa [groupRows,bucket] using (show ∃ d,
+      Prefix n a (.s1 k.val (width ys) 0) d (paid+1) ∧ Rows d (1024+n) ys from ⟨b,path,earlier⟩)
+  | append_singleton xs x ih =>
+    rw [width_append,width_single] at space
+    obtain ⟨d,path,out⟩ := ih (by omega) (join.mp input).1
+    obtain ⟨hk,hv⟩ := current path.1 (by omega) input
+    have h := bounds x
+    have small : width (groupRows xs k) ≤ width xs := by
+      have len : (groupRows xs k).length ≤ xs.length := List.length_filter_le _ _
+      unfold width; omega
+    let zs := ys ++ groupRows xs k
+    have lo := nonneg zs
+    have bound : width zs ≤ 512*(k.val : Int)+width xs := by
+      dsimp [zs]
+      rw [width_append]; omega
+    have ticket := scanned n k.val (width zs) (width xs) (key x) size (by omega)
+      ⟨nonneg _,by omega⟩ ⟨lo,bound⟩ ⟨h.1,h.2.1⟩
+    have lk := arithmetic x.1
+    change (if key x < 4 then 6-2*key x else 2*key x-7) = (rank x.1).val at lk
+    dsimp only
+    rw [growth,width_append xs,width_single,List.length_append,List.length_singleton,
+      show paid+1+2*(xs.length+1) = paid+1+2*xs.length+2 by omega]
+    by_cases hit : rank x.1 = k
+    · rw [if_pos hit,← List.append_assoc,width_append _ [x],width_single]
+      have edge : Machine.step n (.s1 k.val (width zs) (width xs)) d =
+          some ⟨.s1 k.val (width zs+2) (width xs+2),2,pair (1024+n+width zs) x⟩ := by
+        simp only [Machine.step,if_pos (show width xs+1 < n by omega),hk,lk,hit,
+          write,if_neg (show 1024+(width xs+1) ≠ 1024+n+width zs by omega),hv]
+        rfl
+      have safeWrites := safe (p := 1024+n+width zs) (hi := Machine.limit n) (lo := 1024+n) x
+        (by omega) (by dsimp [Machine.limit]; omega)
+      exact ⟨_,path.next (one edge safeWrites) (ticket _),placed _ _ _ _ out⟩
+    · rw [if_neg hit]
+      have neq : ((rank x.1).val : Int) ≠ k.val := by
+        exact_mod_cast (fun e => hit (Fin.ext e) : (rank x.1).val ≠ k.val)
+      have edge : Machine.Path n (.s1 k.val (width zs) (width xs)) d
+          (.s1 k.val (width zs) (width xs+2)) d 2 := by
+        apply one (ws := [])
+        · simp only [Machine.step,if_pos (show width xs+1 < n by omega),hk,lk,if_neg neq]
+          rfl
+        · simp [Within]
+      exact ⟨d,path.next edge (ticket _),out⟩
+
+theorem passes (xs : List Row) (lim : xs.length ≤ 256) (a : Heap) (input : Rows a 1024 xs)
+    (k : Nat) (cap : k ≤ 8) :
+    let n := width xs
+    ∃ b, Prefix n a (.s0 k (width (served xs k))) b (k*(2*xs.length+2)) ∧
+      Rows b (1024+n) (served xs k) := by
+  let n := width xs
+  have size : 0 ≤ n ∧ n ≤ 512 := by dsimp [n,width]; omega
+  induction k with
+  | zero =>
+    rw [Nat.zero_mul]
+    exact ⟨a,⟨one (ws := []) rfl (by simp [Within]),oneStep Branch.path0⟩,by trivial⟩
+  | succ k ih =>
+    let r : Key := ⟨k,by omega⟩
+    obtain ⟨b,path,out⟩ := ih (by omega)
+    have room : width (served xs k) ≤ 512*(k : Int) := by
+      by_cases z : k = 0
+      · simp [z,start]
+      · rw [widthFirst]
+        have bound := monotone xs (i := k) (j := 8) (by omega) (by omega)
+        rw [endFirst] at bound
+        omega
+    obtain ⟨d,more,content⟩ := scan n a b r (served xs k) _ path size room out xs (Int.le_refl _) input
+    have together := step xs r
+    change served xs (k+1) = served xs k ++ groupRows xs r at together
+    rw [← together] at more content
+    let l := width (served xs (k+1))
+    have small : 0 ≤ l ∧ l ≤ n := by
+      have bound := monotone xs (i := k+1) (j := 8) cap (by omega)
+      rw [endFirst] at bound
+      dsimp [l,n]
+      rw [widthFirst,width]
+      have non : 0 ≤ first xs (k+1) := by unfold first; omega
+      omega
+    have edge : Machine.Path n (.s1 k l n) d (.s0 (k+1) l) d 1 :=
+      one (ws := []) (by simp [Machine.step]; omega) (by simp [Within])
+    have next := more.next edge (by apply Branch.path3 n k l n <;> omega)
+    dsimp only
+    rw [Int.natCast_succ (n := k),Nat.succ_mul,
+      show k*(2*xs.length+2)+(2*xs.length+2) = k*(2*xs.length+2)+1+2*xs.length+1 by omega]
+    exact ⟨d,next,content⟩
+
+theorem selection (xs : List Row) (lim : xs.length ≤ 256) :
+    Correct xs 4676 (16*xs.length+17) := by
+  apply conclude lim (by dsimp [Machine.limit,width]; omega)
+  intro a input
+  let n := width xs
+  have size : 0 ≤ n ∧ n ≤ 512 := by dsimp [n,width]; omega
+  obtain ⟨d,path,out⟩ := passes xs lim a input 8 (by omega)
+  rw [complete,show width (dispatch xs) = n by dsimp [n,width]; rw [(permutation xs).length_eq]] at path
+  rw [complete] at out
+  have endRun : Machine.Path n (.s0 8 n) d (.done (1024+n) n) d 1 :=
+    one (ws := []) (by simp [Machine.step]) (by simp [Within])
+  have edge : Branch ⟨price (.s0 8 n),-1,answer n,answer n,1,1,false⟩ := by
+    apply Branch.path1 n 8 n <;> omega
+  have bill := path.2 _ 1 (Run.done edge rfl)
+  have result := path.1.trans endRun
+  rw [show 8*(2*xs.length+2)+1 = 16*xs.length+17 by omega] at bill result
+  exact ⟨⟨linked,bill,fun _ => rfl⟩,d,result,out⟩
+
+#print axioms selection
+end Dispatch

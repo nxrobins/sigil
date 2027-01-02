@@ -1,0 +1,128 @@
+namespace Multiplicity
+open Broad
+
+/-- Phase 2 seeks the first hit. Phase 1 recursively counts the left
+    interval with the right interval pending. Phase 0 counts that right
+    interval. A second hit on a constrained side certifies a whole block. -/
+theorem search (m : Memory) (n key : Int)
+    (hn : 0 ≤ n ∧ n ≤ 4096) (hk : 0 ≤ key ∧ key ≤ 255)
+    (sorted : Sorted m n) (ans : Int)
+    (l r phase a b acc : Int)
+    (dom : 0 ≤ l ∧ l ≤ r ∧ r ≤ n ∧ 0 ≤ phase ∧ phase ≤ 2 ∧
+      0 ≤ a ∧ a ≤ b ∧ b ≤ n ∧ 0 ≤ acc ∧ acc+(r-l+(b-a)) ≤ n)
+    (waiting : phase ≠ 1 → a = 0 ∧ b = 0)
+    (left : phase = 1 → ∀ i, l ≤ i → i < r → val m i ≤ key)
+    (right : phase = 0 → ∀ i, l ≤ i → i < r → key ≤ val m i)
+    (pending : ∀ i, a ≤ i → i < b → key ≤ val m i)
+    (expected : ans = acc + (count m key r - count m key l) +
+                         (count m key b - count m key a)) :
+    Complete m n key [-1,l,r,phase,a,b,acc] (2*(r-l+(b-a))+phase) ans := by
+  by_cases nonempty : l < r
+  · let mid := l+(r-l)/2
+    have span : l ≤ mid ∧ mid < r := by
+      have := halves l r nonempty
+      unfold mid; omega
+    have byte : 0 ≤ val m mid ∧ val m mid ≤ 255 := by
+      have := (m (mid+1024)).toNat_lt
+      unfold val
+      omega
+    by_cases small : val m mid < key
+    · have miss := uniform (eqKey m key) l (mid+1) false (by omega) (by
+        intro i il ih
+        have := sorted i mid (by omega) (by omega) (by omega)
+        simp only [eqKey,decide_eq_false_iff_not]
+        omega)
+      rw [if_neg (by decide)] at miss
+      have e := Move.path9 m n key l r phase a b acc (val m mid)
+      repeat' specialize e (by first | rfl | omega)
+      exact more e rfl rfl (search m n key hn hk sorted ans (mid+1) r phase a b acc
+        (by omega) waiting (fun h i _ z => left h i (by omega) z)
+        (fun h i _ z => right h i (by omega) z) pending (by unfold count at *; omega))
+    by_cases big : val m mid > key
+    · have miss := uniform (eqKey m key) mid r false (by omega) (by
+        intro i il ih
+        have := sorted mid i (by omega) il (by omega)
+        simp only [eqKey,decide_eq_false_iff_not]
+        omega)
+      rw [if_neg (by decide)] at miss
+      have e := Move.path16 m n key l r phase a b acc (val m mid)
+      repeat' specialize e (by first | rfl | omega)
+      exact more e rfl rfl (search m n key hn hk sorted ans l mid phase a b acc
+        (by omega) waiting (fun h i z _ => left h i z (by omega))
+        (fun h i z _ => right h i z (by omega)) pending (by unfold count at *; omega))
+    by_cases initial : phase = 2
+    · obtain ⟨ha,hb⟩ := waiting (by omega)
+      have hit := uniform (eqKey m key) mid (mid+1) true (by omega) (by
+        intro i il ih
+        rw [show i = mid by omega]
+        simp only [eqKey,decide_eq_true_eq]
+        omega)
+      rw [if_pos rfl] at hit
+      rw [ha,hb] at expected
+      have e := Move.path23 m n key l r phase a b acc (val m mid)
+      repeat' specialize e (by first | rfl | omega)
+      refine more e rfl rfl (search m n key hn hk sorted ans l mid 1 (mid+1) r (acc+1)
+        (by omega) (by intros; omega) ?_ (by intros; omega) ?_ (by unfold count at *; omega))
+      · intro _ i il ih
+        have := sorted i mid (by omega) (by omega) (by omega)
+        omega
+      · intro i il ih
+        have := sorted mid i (by omega) (by omega) (by omega)
+        omega
+    by_cases lower : phase = 1
+    · have block := uniform (eqKey m key) mid r true (by omega) (by
+        intro i il ih
+        have := sorted mid i (by omega) il (by omega)
+        have bound := left lower i (by omega) ih
+        simp only [eqKey,decide_eq_true_eq]
+        omega)
+      rw [if_pos rfl] at block
+      have e := Move.path30 m n key l r phase a b acc (val m mid)
+      repeat' specialize e (by first | rfl | omega)
+      exact more e rfl rfl (search m n key hn hk sorted ans l mid 1 a b (acc+(r-mid))
+        (by omega) (by intros; omega) (fun _ i z _ => left lower i z (by omega))
+        (by intros; omega) pending (by unfold count at *; omega))
+    · have block := uniform (eqKey m key) l (mid+1) true (by omega) (by
+        intro i il ih
+        have := sorted i mid (by omega) (by omega) (by omega)
+        have bound := right (by omega) i il (by omega)
+        simp only [eqKey,decide_eq_true_eq]
+        omega)
+      rw [if_pos rfl] at block
+      have e := Move.path37 m n key l r phase a b acc (val m mid)
+      repeat' specialize e (by first | rfl | omega)
+      have next := search m n key hn hk sorted ans (mid+1) r 0 a b (acc+(mid-l+1))
+        (by omega) (fun _ => waiting lower) (by intros; omega)
+        (fun _ i _ z => right (by omega) i (by omega) z) pending (by unfold count at *; omega)
+      rw [Int.add_zero] at next
+      exact more e rfl rfl next
+  · rw [show r = l by omega] at expected
+    by_cases resume : phase = 1
+    · have e := Move.path1 m n key l r phase a b acc
+      repeat' specialize e (by omega)
+      have next := search m n key hn hk sorted ans a b 0 0 0 acc
+        (by omega) (by intros; omega) (by intros; omega) (fun _ => pending)
+        (by intros; omega) (by omega)
+      rw [show 2*(b-a+(0-0))+0 = (2:Int)*(b-a) by omega] at next
+      exact more e rfl rfl next
+    · have e := Move.path7 m n key l r phase a b acc
+      repeat' specialize e (by omega)
+      obtain ⟨ha,hb⟩ := waiting resume
+      rw [ha,hb] at expected
+      rw [show ans = acc by omega]
+      exact ⟨_,Visit.stop e rfl⟩
+termination_by (2*(r-l+(b-a))+phase).toNat
+decreasing_by all_goals omega
+
+theorem recursive : Contract := by
+  intro m n key hn hk sorted
+  have e := Move.path0 m n key hn hk (by omega)
+  have empty : count m key 0 = 0 := rfl
+  have run := search m n key hn hk sorted (count m key n) 0 n 2 0 0 0
+    (by omega) (by intros; omega) (by intros; omega) (by intros; omega)
+    (by intros; omega) (by omega)
+  rw [show 2*(n-0+(0-0))+2 = 2*n+2 by omega] at run
+  exact conclude m n key _ hn (more e rfl rfl run)
+
+#print axioms recursive
+end Multiplicity

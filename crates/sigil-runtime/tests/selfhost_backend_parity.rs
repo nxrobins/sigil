@@ -689,13 +689,20 @@ fn air_statement_kinds(air: &sigil_compiler::air::AirProgram) -> BTreeSet<String
 /// Every program the gate judges: the parity roots and the Z3 corpus as F, `tools/` as T, and
 /// the programs embedded in test files as X.
 fn gate_programs(root: &Path) -> Vec<Program> {
-    let mut f_dirs = parity_roots();
+    let f_dirs = parity_roots();
     assert!(
-        f_dirs.len() >= 9,
+        f_dirs.len() >= 10,
         "parsed only {} parity roots — the ROOTS parser broke",
         f_dirs.len()
     );
-    f_dirs.push("crates/sigil-compiler/tests/z3_corpus".to_string());
+    assert_eq!(
+        f_dirs
+            .iter()
+            .filter(|dir| dir.as_str() == "crates/sigil-compiler/tests/z3_corpus")
+            .count(),
+        1,
+        "parity roots must include the dedicated solver corpus exactly once"
+    );
     let mut programs = file_programs(root, &f_dirs, Corpus::F);
     programs.extend(file_programs(root, &["tools".to_string()], Corpus::T));
     programs.extend(x_programs(root));

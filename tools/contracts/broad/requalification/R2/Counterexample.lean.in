@@ -1,0 +1,61 @@
+namespace Dispatch
+open Obs Stable Records
+
+def visible (s : Option Machine.State) (a : Heap) : Option (List Int) :=
+  match s with
+  | some (.done p n) => some (read a p n.toNat)
+  | _ => none
+
+/-- Compute a candidate counterexample. The next lemma checks it against
+    every possible evaluation for the same input and budget. -/
+def probe : Nat → Machine.State → Heap → Nat → Option (List Int)
+  | 0, _, _, _ => none
+  | steps+1, s, h, budget =>
+    match Machine.step 4 s h with
+    | none => visible (some s) h
+    | some e => if e.charge ≤ budget then
+        probe steps e.target (applyAll h e.stores) (budget-e.charge)
+      else none
+
+theorem reflects {steps s a budget r b price ys}
+    (run : Eval (Machine.step 4) s a budget r b price)
+    (found : probe steps s a budget = some ys) : visible r b = some ys := by
+  induction run generalizing steps with
+  | done e =>
+    cases steps with
+    | zero => contradiction
+    | succ t => simpa only [probe,e] using found
+  | stop e short =>
+    cases steps with
+    | zero => contradiction
+    | succ t => simp only [probe,e,if_neg (Nat.not_le.mpr short),reduceCtorEq] at found
+  | more e le _ ih =>
+    cases steps with
+    | zero => contradiction
+    | succ t => exact ih (steps := t) (by simpa only [probe,e,if_pos le] using found)
+
+def sample (x y : Row) : Heap := fun i =>
+  if i = 1024 then key x else if i = 1025 then value x else
+    if i = 1026 then key y else if i = 1027 then value y else 0
+
+theorem reject (x y : Row) (seen : List Int)
+    (found : probe 35 .start (sample x y) 49 = some seen)
+    (wrong : encode (dispatch [x,y]) ≠ seen) : ∀ r cost, ¬ Correct [x,y] r cost := by
+  intro r cost h
+  have bytes : Bytes (sample x y) := by
+    have := bounds x
+    have := bounds y
+    intro i
+    unfold sample
+    repeat' first | omega | split
+  have input : Rows (sample x y) 1024 [x,y] := ⟨rfl,rfl,rfl,rfl,by trivial⟩
+  obtain ⟨d,_,_,actual,_,budget⟩ := (h.2.2 _ bytes input).2.2.2
+  specialize budget 49
+  split at budget
+  · have same := reflects budget found
+    simp only [visible,Int.toNat_natCast,actual,Option.some.injEq] at same
+    exact wrong same
+  · obtain ⟨b,run,_⟩ := budget
+    have := reflects run found
+    contradiction
+end Dispatch

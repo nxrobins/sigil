@@ -1,0 +1,165 @@
+import Std
+
+/- An independent algorithm-level lemma for the two E2 loop references.
+   The mutable insertion prefix is represented in reverse for the shift.
+   A bucket is represented by its initialized prefix, with a separate count.
+   The representation links to the two JSON machines are review obligations. -/
+namespace Stable
+abbrev Key := Fin 8
+abbrev Row := Key × UInt8
+abbrev Bins := Key → List Row
+
+def bucket (k : Key) (xs : List Row) := xs.filter (fun r => r.1 == k)
+def sorted (xs : List Row) := (List.finRange 8).flatMap fun k => bucket k xs
+
+def put (bs : Bins) (x : Row) : Bins :=
+  fun k => if x.1 == k then bs k ++ [x] else bs k
+
+def distribute (xs : List Row) := xs.foldl put (fun _ => [])
+def scatter (xs : List Row) := (List.finRange 8).flatMap (distribute xs)
+
+theorem snoc {motive : List Row → Prop} (xs : List Row) (nil : motive [])
+    (append_singleton : ∀ ys y, motive ys → motive (ys ++ [y])) : motive xs := by
+  rw [← List.reverse_reverse xs]
+  generalize xs.reverse = ys
+  induction ys with
+  | nil => exact nil
+  | cons y ys ih => rw [List.reverse_cons]; exact append_singleton _ y ih
+
+theorem contents (xs : List Row) (k : Key) : distribute xs k = bucket k xs := by
+  induction xs using snoc with
+  | nil => rfl
+  | append_singleton xs x ih =>
+    have h : distribute (xs ++ [x]) = put (distribute xs) x := by
+      simp [distribute]
+    rw [h]
+    by_cases e : x.1 = k <;> simp [put,ih,bucket,e]
+
+def shift (x : Row) : List Row → List Row
+  | [] => [x]
+  | y :: ys => if y.1 ≤ x.1 then x :: y :: ys else y :: shift x ys
+
+def insertRev (xs : List Row) := xs.foldl (fun rev x => shift x rev) []
+def insertion (xs : List Row) := (insertRev xs).reverse
+
+theorem pass (x : Row) (ys rest : List Row)
+    (larger : ∀ y ∈ ys, x.1 < y.1) :
+    shift x (ys ++ rest) = ys ++ shift x rest := by
+  induction ys with
+  | nil => rfl
+  | cons y ys ih =>
+    simp only [List.cons_append,shift,if_neg (Fin.not_le.mpr (larger y (by simp)))]
+    rw [ih (fun a ha => larger a (by simp [ha]))]
+
+theorem stop (x : Row) (ys : List Row) (smaller : ∀ y ∈ ys, y.1 ≤ x.1) :
+    shift x ys = x :: ys := by
+  cases ys with
+  | nil => rfl
+  | cons y ys => simp [shift,smaller y (by simp)]
+
+theorem key_eq {xs : List Row} {k : Key} {x : Row} (h : x ∈ bucket k xs) :
+    x.1 = k := by
+  simpa using (List.mem_filter.mp h).2
+
+def desc (ks : List Key) (xs : List Row) :=
+  ks.flatMap (fun k => (bucket k xs).reverse)
+
+theorem step (xs : List Row) (x : Row) (ks : List Key)
+    (dec : ks.Pairwise (· > ·)) (member : x.1 ∈ ks) :
+    shift x (desc ks xs) = desc ks (xs ++ [x]) := by
+  induction ks with
+  | nil => simp at member
+  | cons k ks ih =>
+    obtain ⟨lt,tail⟩ := List.pairwise_cons.mp dec
+    rcases List.mem_cons.mp member with e | e
+    · subst k
+      have all : ∀ y ∈ desc (x.1 :: ks) xs, y.1 ≤ x.1 := by
+        intro y hy
+        obtain ⟨a,ha,h⟩ := List.mem_flatMap.mp hy
+        rw [key_eq (List.mem_reverse.mp h)]
+        rcases List.mem_cons.mp ha with eq | inside
+        · exact Fin.le_of_eq eq
+        · exact Fin.le_of_lt (lt a inside)
+      have same : desc ks (xs ++ [x]) = desc ks xs := by
+        simp only [desc,List.flatMap_def]
+        apply congrArg List.flatten
+        apply List.map_congr_left
+        intro j hj
+        have ne : x.1 ≠ j := Ne.symm (Fin.ne_of_lt (lt j hj))
+        simp [bucket,List.filter_append,ne]
+      rw [stop x _ all]
+      simp only [desc,List.flatMap_cons] at same ⊢
+      rw [same]
+      simp [bucket,List.filter_append]
+    · have less := lt _ e
+      have ne := Fin.ne_of_lt less
+      have large : ∀ y ∈ (bucket k xs).reverse, x.1 < y.1 := by
+        intro y hy
+        rw [key_eq (List.mem_reverse.mp hy)]
+        exact less
+      have other : bucket k (xs ++ [x]) = bucket k xs := by
+        simp [bucket,List.filter_append,ne]
+      simp only [desc,List.flatMap_cons] at ih ⊢
+      rw [pass _ _ _ large,ih tail e,other]
+
+theorem agree (xs : List Row) : insertion xs = sorted xs ∧ scatter xs = sorted xs := by
+  have order : (List.finRange 8).reverse.Pairwise (· > ·) := by decide +kernel
+  have complete (x : Row) : x.1 ∈ (List.finRange 8).reverse := by simp
+  have eq : insertRev xs = desc (List.finRange 8).reverse xs := by
+    induction xs using snoc with
+    | nil => rfl
+    | append_singleton ys y ih =>
+      have add : insertRev (ys ++ [y]) = shift y (insertRev ys) := by simp [insertRev]
+      rw [add,ih,step ys y _ order (complete y)]
+  constructor
+  · have rev (ks : List Key) : desc ks.reverse xs = (ks.flatMap (fun k => bucket k xs)).reverse := by
+      induction ks with
+      | nil => rfl
+      | cons k ks ih =>
+        simp only [desc,List.reverse_cons,List.flatMap_append,List.flatMap_cons,List.flatMap_nil,
+          List.reverse_append,List.append_nil] at ih ⊢
+        rw [ih]
+    rw [insertion,eq,rev,List.reverse_reverse]
+    rfl
+  · simp only [scatter,sorted,show distribute xs = (fun k => bucket k xs) from funext (contents xs)]
+
+theorem preserved (xs : List Row) :
+    (sorted xs).Perm xs ∧ ∀ x, (insertion xs).count x = xs.count x ∧
+      (scatter xs).count x = xs.count x := by
+  have keep (x : Row) (ys : List Row) : (shift x ys).Perm (x :: ys) := by
+    induction ys with
+    | nil => exact .refl _
+    | cons y ys ih =>
+      rw [shift]
+      split
+      · exact .refl _
+      · exact (ih.cons y).trans (.swap x y ys)
+  have rev : (insertRev xs).Perm xs := by
+    induction xs using snoc with
+    | nil => exact .refl _
+    | append_singleton ys y ih =>
+      have add : insertRev (ys ++ [y]) = shift y (insertRev ys) := by simp [insertRev]
+      rw [add]
+      exact (keep y _).trans ((ih.cons y).trans (List.perm_append_singleton y ys).symm)
+  have same : (sorted xs).Perm xs := by
+    rw [← (agree xs).1]
+    exact (List.reverse_perm _).trans rev
+  refine ⟨same, fun x => ?_⟩
+  rw [(agree xs).1,(agree xs).2]
+  exact ⟨same.count_eq x,same.count_eq x⟩
+
+theorem capacity (xs : List Row) (small : xs.length < 256) (x : Row) :
+    let c := (distribute xs x.1).length
+    c < 256 ∧ 4096 + 512*x.1.val + 2*c + 1 < 8192 ∧
+      8192 + 2*x.1.val + 1 < 8208 ∧
+      (c+1)%256 + 256*((c+1)/256) = c+1 := by
+  have count : (distribute xs x.1).length ≤ xs.length := by
+    rw [contents]
+    exact List.length_filter_le _ _
+  dsimp
+  omega
+
+#print axioms agree
+#print axioms preserved
+#print axioms capacity
+end Stable
